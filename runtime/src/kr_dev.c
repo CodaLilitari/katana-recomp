@@ -1,0 +1,383 @@
+/* katana-recomp runtime: virtual time, interrupts and the few device behaviours that
+ * library start-up depends on.
+ *
+ * This is the register-level fallback layer (architecture.md, layer 3), kept minimal:
+ * vertical blank from virtual time, Holly's interrupt status and masks, the SH-4 timer
+ * unit, channel-2 DMA, the tile accelerator's input paths, Maple DMA answering
+ * "no device", and render-done after STARTRENDER. Library replacements take over as
+ * they arrive.
+ *
+ * Time is virtual: kr_cycles counts SH-4 cycles as estimated by the generated code
+ * (a fixed cost per function entry, the length of a loop per back edge) and by polled
+ * device reads. Nothing here looks at the host clock, so a run is deterministic.
+ *
+ * Interrupts are delivered at safe points only: function entries, loop back edges,
+ * sleep, and polled device reads. Delivery calls the code at VBR+0x600 as a function;
+ * its rte returns to here.
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#include "kr/kr.h"
+
+#include <stdio.h>
+#include <string.h>
+
+uint64_t kr_cycles;
+uint64_t kr_next_event;
+
+/* storage owned by kr_core.c */
+uint8_t *kr_p4_ptr(uint32_t a);
+uint32_t *kr_holly_ptr(uint32_t phys);
+uint8_t *kr_vram_ptr(void);
+uint32_t kr_vram64_to_32(uint32_t off);
+
+#define CPU_HZ 200000000ull
+#define LINES 525u
+#define CYCLES_PER_FRAME (CPU_HZ / 60u)
+#define CYCLES_PER_LINE (CYCLES_PER_FRAME / LINES)
+#define VBLANK_LINE 480u
+
+/* Holly system-bus registers (physical addresses) */
+#define SB_C2DSTAT 0x005F6800u
+#define SB_C2DLEN 0x005F6804u
+#define SB_C2DST 0x005F6808u
+#define SB_LMMODE0 0x005F6884u
+#define SB_LMMODE1 0x005F6888u
+#define SB_ISTNRM 0x005F6900u
+#define SB_ISTEXT 0x005F6904u
+#define SB_ISTERR 0x005F6908u
+#define SB_IML2NRM 0x005F6910u
+#define SB_IML4NRM 0x005F6920u
+#define SB_IML6NRM 0x005F6930u
+#define SB_MDSTAR 0x005F6C04u
+#define SB_MDTSEL 0x005F6C10u
+#define SB_MDEN 0x005F6C14u
+#define SB_MDST 0x005F6C18u
+#define PVR_ID 0x005F8000u
+#define PVR_REVISION 0x005F8004u
+#define PVR_STARTRENDER 0x005F8014u
+#define PVR_SPG_STATUS 0x005F810Cu
+#define PVR_TA_LIST_INIT 0x005F8144u
+#define PVR_TA_LIST_CONT 0x005F8160u
+
+/* SH-4 on-chip registers */
+#define INTEVT 0xFF000028u
+#define IPRA 0xFFD00004u
+#define TMU_TSTR 0xFFD80004u
+#define DMAC_SAR2 0xFFA00020u
+#define DMAC_DMATCR2 0xFFA00028u
+#define DMAC_CHCR2 0xFFA0002Cu
+
+/* Holly ISTNRM bits */
+enum {
+    IST_RENDER_VIDEO = 0, IST_RENDER_ISP = 1, IST_RENDER_TSP = 2,
+    IST_VBLANK_IN = 3, IST_VBLANK_OUT = 4,
+    IST_TA_OPAQUE = 7, IST_TA_OPAQUE_MOD = 8, IST_TA_TRANS = 9, IST_TA_TRANS_MOD = 10,
+    IST_MAPLE_DMA = 12, IST_CH2_DMA = 19, IST_TA_PUNCH = 21,
+};
+
+static uint64_t next_vblank_in = CYCLES_PER_LINE * VBLANK_LINE;
+static uint64_t next_vblank_out = CYCLES_PER_FRAME;
+static uint64_t render_done_at;          /* 0: none pending */
+static int in_irq;
+
+static uint32_t reg(uint32_t p) { return *kr_holly_ptr(p); }
+static void set_reg(uint32_t p, uint32_t v) { *kr_holly_ptr(p) = v; }
+static uint32_t p4_32(uint32_t a) { uint32_t v; memcpy(&v, kr_p4_ptr(a), 4); return v; }
+static void p4_set32(uint32_t a, uint32_t v) { memcpy(kr_p4_ptr(a), &v, 4); }
+static uint16_t p4_16(uint32_t a) { uint16_t v; memcpy(&v, kr_p4_ptr(a), 2); return v; }
+static void p4_set16(uint32_t a, uint16_t v) { memcpy(kr_p4_ptr(a), &v, 2); }
+
+void kr_holly_raise(uint32_t bit) {
+    set_reg(SB_ISTNRM, reg(SB_ISTNRM) | (1u << bit));
+    kr_next_event = kr_cycles;   /* check for delivery at the next safe point */
+}
+
+/* ---- SH-4 timer unit --------------------------------------------------------------------------- */
+
+static uint64_t tmu_last;
+static uint64_t tmu_frac[3];
+
+static void tmu_update(void) {
+    uint64_t elapsed = kr_cycles - tmu_last;
+    tmu_last = kr_cycles;
+    uint8_t tstr = *kr_p4_ptr(TMU_TSTR);
+    for (int ch = 0; ch < 3; ch++) {
+        if (!(tstr & (1u << ch))) continue;
+        uint32_t base = 0xFFD80008u + 12u * (uint32_t)ch;   /* TCOR, TCNT, TCR */
+        uint16_t tcr = p4_16(base + 8);
+        /* peripheral clock = CPU/4; TPSC selects /4, /16, /64, /256 or /1024 of it */
+        static const unsigned shift[8] = {2, 4, 6, 8, 10, 10, 10, 10};
+        unsigned k = 2u + shift[tcr & 7u];
+        tmu_frac[ch] += elapsed;
+        uint64_t ticks = tmu_frac[ch] >> k;
+        tmu_frac[ch] -= ticks << k;
+        if (!ticks) continue;
+        uint32_t tcnt = p4_32(base + 4), tcor = p4_32(base);
+        while (ticks) {
+            if (ticks <= tcnt) { tcnt -= (uint32_t)ticks; break; }
+            ticks -= (uint64_t)tcnt + 1;
+            tcnt = tcor;
+            tcr |= 0x0100u;                 /* UNF */
+            if (tcor == 0xFFFFFFFFu) ticks %= 0x100000000ull;
+            else if (ticks > (uint64_t)tcor + 1) ticks %= (uint64_t)tcor + 1;
+        }
+        p4_set32(base + 4, tcnt);
+        p4_set16(base + 8, tcr);
+    }
+}
+
+/* ---- interrupt delivery ------------------------------------------------------------------------ */
+
+static int holly_level(void) {
+    uint32_t st = reg(SB_ISTNRM) & 0x3FFFFFu, ext = reg(SB_ISTEXT), err = reg(SB_ISTERR);
+    static const uint32_t base[3] = {SB_IML6NRM, SB_IML4NRM, SB_IML2NRM};
+    static const int level[3] = {6, 4, 2};
+    for (int i = 0; i < 3; i++)
+        if ((st & reg(base[i])) || (ext & reg(base[i] + 4)) || (err & reg(base[i] + 8))) return level[i];
+    return 0;
+}
+
+static void take_interrupt(kr_ctx *c, uint32_t intevt) {
+    uint32_t sr = kr_get_sr(c);
+    c->ssr = sr;
+    c->spc = 0;            /* the handler returns to its C caller; there is no real PC */
+    c->sgr = c->r[15];
+    p4_set32(INTEVT, intevt);
+    kr_set_sr(c, sr | KR_SR_MD | KR_SR_BL | KR_SR_RB);
+    in_irq++;
+    kr_call(c, c->vbr + 0x600u);
+    in_irq--;
+}
+
+static void deliver(kr_ctx *c) {
+    if (in_irq || (c->sr & KR_SR_BL)) return;
+    uint32_t imask = (c->sr & KR_SR_IMASK) >> 4;
+    int lvl = holly_level();
+    if (lvl && (uint32_t)lvl > imask) {
+        take_interrupt(c, lvl == 6 ? 0x320u : lvl == 4 ? 0x360u : 0x3A0u);
+        return;
+    }
+    uint16_t ipra = p4_16(IPRA);
+    for (int ch = 0; ch < 3; ch++) {
+        uint16_t tcr = p4_16(0xFFD80010u + 12u * (uint32_t)ch);
+        uint32_t prio = (ipra >> (12 - 4 * ch)) & 0xFu;
+        if ((tcr & 0x0120u) == 0x0120u && prio > imask) {   /* UNF and UNIE */
+            take_interrupt(c, 0x400u + 0x20u * (uint32_t)ch);
+            return;
+        }
+    }
+}
+
+static void maple_dma(kr_ctx *c);
+
+void kr_event(kr_ctx *c) {
+    tmu_update();
+    if (kr_cycles >= next_vblank_in) {
+        next_vblank_in += CYCLES_PER_FRAME;
+        kr_holly_raise(IST_VBLANK_IN);
+        if ((reg(SB_MDEN) & 1u) && (reg(SB_MDTSEL) & 1u)) maple_dma(c);   /* vblank-triggered Maple */
+    }
+    if (kr_cycles >= next_vblank_out) { next_vblank_out += CYCLES_PER_FRAME; kr_holly_raise(IST_VBLANK_OUT); }
+    if (render_done_at && kr_cycles >= render_done_at) {
+        render_done_at = 0;
+        kr_holly_raise(IST_RENDER_VIDEO); kr_holly_raise(IST_RENDER_ISP); kr_holly_raise(IST_RENDER_TSP);
+    }
+    uint64_t next = next_vblank_in < next_vblank_out ? next_vblank_in : next_vblank_out;
+    if (render_done_at && render_done_at < next) next = render_done_at;
+    if (next > kr_cycles + CYCLES_PER_LINE) next = kr_cycles + CYCLES_PER_LINE;   /* keep timers fresh */
+    kr_next_event = next;
+    deliver(c);
+}
+
+void kr_sleep(kr_ctx *c, uint32_t pc) {
+    (void)pc;
+    if (kr_next_event > kr_cycles) kr_cycles = kr_next_event;
+    kr_event(c);
+}
+
+/* ---- the tile accelerator's input ------------------------------------------------------------
+ * The FIFO takes 32-byte blocks: global parameters (polygon, sprite, modifier volume), vertex
+ * parameters, and control parameters (end of list, user tile clip, object list set). Vertex
+ * parameters are 32 or 64 bytes depending on the polygon header in force; a 64-byte one
+ * arrives as two blocks. This tracker follows that framing and the list types, enough to
+ * raise the list-end interrupts; the translator parses the same stream for drawing. */
+
+static struct {
+    int open;            /* a list is open and its type latched */
+    uint32_t list;       /* 0 opaque, 1 opaque modifier, 2 translucent, 3 translucent modifier, 4 punch-through */
+    uint32_t vsize;      /* vertex parameter size for the global parameter in force */
+    int skip;            /* blocks still to come of a 64-byte parameter */
+} ta;
+
+void kr_ta_reset(void) { memset(&ta, 0, sizeof ta); }
+
+void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
+    (void)c;
+    if (ta.skip) { ta.skip--; return; }
+    uint32_t pcw = d[0];
+    switch (pcw >> 29) {
+    case 0: {                                        /* end of list */
+        static const int bit[5] = {IST_TA_OPAQUE, IST_TA_OPAQUE_MOD, IST_TA_TRANS, IST_TA_TRANS_MOD, IST_TA_PUNCH};
+        if (ta.open && ta.list < 5) kr_holly_raise((uint32_t)bit[ta.list]);
+        ta.open = 0;
+        break;
+    }
+    case 4: {                                        /* polygon or modifier volume */
+        if (!ta.open) { ta.list = (pcw >> 24) & 7u; ta.open = 1; }
+        if (ta.list == 1 || ta.list == 3) { ta.vsize = 64; break; }
+        uint32_t col = (pcw >> 4) & 3u, tex = (pcw >> 3) & 1u, off = (pcw >> 2) & 1u, vol = (pcw >> 6) & 1u;
+        if (col == 2 && (vol || (off && tex))) ta.skip = 1;   /* intensity mode 1 with offset or two volumes: 64 bytes */
+        ta.vsize = vol ? (tex ? 64u : 32u) : ((tex && col == 1) ? 64u : 32u);
+        break;
+    }
+    case 5:                                          /* sprite */
+        if (!ta.open) { ta.list = (pcw >> 24) & 7u; ta.open = 1; }
+        ta.vsize = 64;
+        break;
+    case 7:                                          /* vertex */
+        if (ta.vsize == 64) ta.skip = 1;
+        break;
+    default:                                         /* user tile clip, object list set */
+        break;
+    }
+}
+
+/* The FIFO itself. The translator replaces this; the default only tracks framing. */
+__attribute__((weak)) void kr_ta_fifo(kr_ctx *c, const uint32_t data[8]) { kr_ta_track(c, data); }
+
+/* Every 32-byte block sent to area 4 (by store queue or channel-2 DMA) arrives here. */
+void kr_ta_write(kr_ctx *c, uint32_t phys, const uint32_t data[8]) {
+    /* 0x10000000 and its mirror 0x12000000: polygon FIFO (8 MB), YUV converter (8 MB), then
+     * the direct texture path (16 MB), whose bus width SB_LMMODE0 / SB_LMMODE1 select */
+    phys &= 0x1FFFFFFFu;
+    uint32_t sub = phys & 0x01FFFFFFu;
+    if (sub < 0x00800000u) { kr_ta_fifo(c, data); return; }
+    if (sub < 0x01000000u) return;                   /* YUV converter: not yet */
+    int bus32 = (phys & 0x02000000u) ? (reg(SB_LMMODE1) & 1u) : (reg(SB_LMMODE0) & 1u);
+    uint8_t *vram = kr_vram_ptr();
+    uint32_t off = phys & 0x007FFFE0u;
+    for (int i = 0; i < 8; i++) {
+        uint32_t o = off + 4u * (uint32_t)i;
+        memcpy(vram + (bus32 ? (o & 0x007FFFFCu) : kr_vram64_to_32(o)), &data[i], 4);
+    }
+}
+
+/* ---- DMA ----------------------------------------------------------------------------------------- */
+
+static void ch2_dma(kr_ctx *c) {
+    uint32_t dst = reg(SB_C2DSTAT), len = reg(SB_C2DLEN);
+    uint32_t src = p4_32(DMAC_SAR2);
+    for (uint32_t off = 0; off + 32 <= len; off += 32) {
+        uint32_t chunk[8];
+        for (int i = 0; i < 8; i++) chunk[i] = kr_read32(c, src + off + 4u * (uint32_t)i);
+        uint32_t d = (dst & 0x1FFFFFFFu);
+        if (d >= 0x10000000u && d < 0x14000000u) kr_ta_write(c, (d & 0x01000000u) ? d + off : d, chunk);
+        else for (int i = 0; i < 8; i++) kr_write32(c, dst + off + 4u * (uint32_t)i, chunk[i]);
+    }
+    if (reg(SB_C2DSTAT) & 0x01000000u) set_reg(SB_C2DSTAT, dst + len);   /* texture path advances */
+    p4_set32(DMAC_SAR2, src + len);
+    p4_set32(DMAC_DMATCR2, 0);
+    p4_set32(DMAC_CHCR2, p4_32(DMAC_CHCR2) | 2u);   /* TE: transfer end */
+    set_reg(SB_C2DST, 0);
+    set_reg(SB_C2DLEN, 0);
+    kr_holly_raise(IST_CH2_DMA);
+}
+
+/* Maple: walk the descriptor list and answer every frame with "no device" until the
+ * peripheral library is replaced. Descriptor: control word (bit 31 last, bits 7-0 frame
+ * length in words), receive address, then the frame (header word + length words). */
+static void maple_dma(kr_ctx *c) {
+    uint32_t desc = reg(SB_MDSTAR);
+    for (int guard = 0; guard < 64; guard++) {
+        uint32_t w0 = kr_read32(c, desc), recv = kr_read32(c, desc + 4);
+        kr_write32(c, recv, 0xFFFFFFFFu);
+        desc += 12u + 4u * (w0 & 0xFFu);
+        if (w0 & 0x80000000u) break;
+    }
+    set_reg(SB_MDST, 0);
+    kr_holly_raise(IST_MAPLE_DMA);
+}
+
+/* ---- register reads and writes with behaviour --------------------------------------------- */
+
+static int in_tmu(uint32_t a) { return a >= 0xFFD80000u && a < 0xFFD80030u; }
+
+/* Returns 1 and sets *v if the read is handled here; 0 falls through to plain storage. */
+int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
+    if (in_tmu(a)) {                                  /* bring the counters up to date */
+        kr_cycles += 16;
+        tmu_update();
+        return 0;
+    }
+    if (a >= 0xE0000000u || size != 4) return 0;
+    uint32_t p = a & 0x1FFFFFFFu;
+    switch (p) {
+    case PVR_ID:                                     /* read-only chip identification: Kamui2 */
+        *v = 0x17FD11DBu;                            /* refuses to start on anything but the */
+        return 1;                                    /* production part, revision 1.1 */
+    case PVR_REVISION:
+        *v = 0x00000011u;
+        return 1;
+    case PVR_SPG_STATUS: {
+        kr_cycles += 200;                            /* a polling loop lets time pass */
+        if (kr_cycles >= kr_next_event) kr_event(c);
+        uint32_t line = (uint32_t)((kr_cycles % CYCLES_PER_FRAME) / CYCLES_PER_LINE);
+        *v = line | (line >= VBLANK_LINE ? 1u << 11 : 0) |
+             (line >= VBLANK_LINE && line < VBLANK_LINE + 3 ? 1u << 13 : 0);
+        return 1;
+    }
+    case PVR_TA_LIST_INIT:
+        *v = reg(p) & 0x7FFFFFFFu;                   /* initialisation completes at once */
+        return 1;
+    case SB_ISTNRM:
+        kr_cycles += 50;
+        if (kr_cycles >= kr_next_event) kr_event(c);
+        *v = (reg(p) & 0x3FFFFFu) | (reg(SB_ISTEXT) ? 1u << 30 : 0) | (reg(SB_ISTERR) ? 1u << 31 : 0);
+        return 1;
+    case SB_C2DST:
+    case SB_MDST:
+        kr_cycles += 50;
+        return 0;
+    }
+    return 0;
+}
+
+/* Returns 1 if the write is fully handled here, 0 to fall through to plain storage. */
+int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
+    if (in_tmu(a)) { tmu_update(); return 0; }
+    if (a >= 0xE0000000u) return 0;
+    uint32_t p = a & 0x1FFFFFFFu;
+    if (size != 4) return 0;
+    switch (p) {
+    case SB_ISTNRM:                                  /* write 1 to clear */
+    case SB_ISTERR:
+        set_reg(p, reg(p) & ~v);
+        return 1;
+    case SB_ISTEXT:                                  /* read-only */
+        return 1;
+    case SB_C2DST:
+        set_reg(p, v);
+        if (v & 1u) ch2_dma(c);
+        return 1;
+    case SB_MDST:
+        set_reg(p, v);
+        if ((v & 1u) && (reg(SB_MDEN) & 1u)) maple_dma(c);
+        return 1;
+    case PVR_STARTRENDER:
+        render_done_at = kr_cycles + CYCLES_PER_FRAME / 4;
+        if (render_done_at < kr_next_event) kr_next_event = render_done_at;
+        return 1;
+    case PVR_TA_LIST_INIT:
+    case PVR_TA_LIST_CONT:
+        set_reg(p, v);
+        if (v & 0x80000000u) kr_ta_reset();
+        return 1;
+    }
+    if (p >= SB_IML2NRM && p <= SB_IML6NRM + 8) {   /* interrupt masks changed: re-check delivery */
+        set_reg(p, v);
+        kr_next_event = kr_cycles;
+        return 1;
+    }
+    return 0;
+}

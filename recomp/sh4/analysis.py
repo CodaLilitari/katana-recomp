@@ -187,6 +187,72 @@ def _resolve_reg(b: Binary, path: list[Instr], reg: int) -> int | None:
     return _const_regs(b, path[-48:]).get(reg)
 
 
+def _store_target(b: Binary, path: list[Instr], ins: Instr) -> tuple[int, int] | None:
+    """Address and size of the memory written by store `ins`, if the path before it makes
+    the address constant; None for anything else."""
+    t = ins.entry.template
+    mn = ins.mnem
+    size = {"mov.b": 1, "mov.w": 2, "mov.l": 4, "movca.l": 4}.get(mn)
+    if mn == "fmov" and ("@r{n}" in t or "@-r{n}" in t or "@(r0,r{n})" in t):
+        size = 4          # a double store also writes the next word; the literal check covers both
+    if size is None or "@" not in t.split(",", 1)[-1]:
+        return None
+    regs = _const_regs(b, path[-48:])
+    M = 0xFFFFFFFF
+    if t.endswith("@r{n}"):
+        base = regs.get(ins.n)
+        return None if base is None else (base & M, size)
+    if t.endswith("@-r{n}"):
+        base = regs.get(ins.n)
+        return None if base is None else ((base - size) & M, size)
+    if t.endswith("@(r0,r{n})"):
+        base, r0 = regs.get(ins.n), regs.get(0)
+        return None if base is None or r0 is None else ((base + r0) & M, size)
+    if "@({d4x" in t and t.endswith(",r{n})"):
+        base = regs.get(ins.n)
+        return None if base is None else ((base + ins.disp * size) & M, size)
+    return None
+
+
+def written_literals(an: "Analysis") -> set[int]:
+    """Literal-pool slots that code stores to at a constant address.
+
+    Most literal pools are read-only, and the emitter inlines their values. Some library
+    code patches its own pools at run time (Katana's exception stubs store a handler
+    address into a pool before copying the stub to VBR, and park a register in a pool
+    slot found with mova). Loads from these slots must read memory at run time."""
+    owner: dict[int, int] = {}
+    for fn in an.functions.values():
+        for lit, size in fn.literals.items():
+            for k in range(size):
+                owner[lit + k] = lit
+    b = an.binary
+    out: set[int] = set()
+    for fn in an.functions.values():
+        order = sorted(fn.instrs)
+        for i, a in enumerate(order):
+            ins = b.instr(a)
+            if ins is None or not ins.mnem.startswith(("mov", "fmov")):
+                continue
+            path: list[Instr] = []
+            k = i - 1
+            while k >= 0 and len(path) < 48 and order[k] + 2 == order[k + 1]:
+                prev = b.instr(order[k])
+                if prev is None:
+                    break
+                path.insert(0, prev)
+                k -= 1
+            hit = _store_target(b, path, ins)
+            if hit is None:
+                continue
+            addr, size = hit
+            addr = b.canon(addr)
+            for k in range(size + (4 if ins.mnem == "fmov" else 0)):
+                if addr + k in owner:
+                    out.add(owner[addr + k])
+    return out
+
+
 def _jump_table(b: Binary, path: list[Instr], braf: Instr) -> tuple[int, int, int, list[int]] | None:
     """GCC's casesi: bound check, mova table, scaled index, mov.b/w @(r0,Rx), braf. Returns
     (table address, entry count, entry size, targets)."""

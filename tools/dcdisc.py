@@ -5,6 +5,7 @@
     python tools/dcdisc.py ls        game.chd
     python tools/dcdisc.py extract   game.chd out_dir [/1ST_READ.BIN ...]
     python tools/dcdisc.py hashes    game.chd            # TSV: lba, size, sha256, path
+    python tools/dcdisc.py tracks    game.chd out_dir    # data tracks as sector files + disc.toc
 
 `--known` takes a game project's known-files.json ({"builds": [{"name", "boot_file":
 {"sha256"}}]}) and reports whether the boot executable matches one of its builds.
@@ -20,6 +21,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from chd import UnsupportedCodec  # noqa: E402
 from gdrom import open_image, parse_ipbin  # noqa: E402
 
 
@@ -86,6 +88,39 @@ def cmd_hashes(args) -> int:
     return 0
 
 
+def cmd_tracks(args) -> int:
+    """Write the disc as track files a runtime can read by sector: trackNN.iso (2048-byte
+    user data) for each data track, and disc.toc listing every track. Audio tracks are
+    listed but not written yet (CHD stores them FLAC-compressed)."""
+    os.makedirs(args.out, exist_ok=True)
+    with open_image(args.image) as disc:
+        toc = ["# number type lba frames file"]
+        for t in disc.tracks:
+            name = "-"
+            if not t.is_audio and (not args.tracks or t.number in args.tracks):
+                name = f"track{t.number:02d}.iso"
+                dst = os.path.join(args.out, name)
+                blank = 0
+                with open(dst, "wb") as f:
+                    for k in range(t.frames):
+                        try:
+                            f.write(disc.read_sector(t.lba + k))
+                        except UnsupportedCodec:
+                            # a hunk shared with a neighbouring audio track can be FLAC-coded;
+                            # the data sectors in it are track padding in practice
+                            f.write(bytes(2048))
+                            blank += 1
+                        if k % 20000 == 0:
+                            print(f"track {t.number}: {k}/{t.frames}", file=sys.stderr, flush=True)
+                if blank:
+                    toc.append(f"# track {t.number}: {blank} sectors in FLAC-coded hunks written as zeros")
+            toc.append(f"{t.number} {'audio' if t.is_audio else 'data'} {t.lba} {t.frames} {name}")
+        with open(os.path.join(args.out, "disc.toc"), "w") as f:
+            f.write("\n".join(toc) + "\n")
+    print("\n".join(toc))
+    return 0
+
+
 def main(argv: list[str] | None = None, default_known: str | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -101,6 +136,11 @@ def main(argv: list[str] | None = None, default_known: str | None = None) -> int
     s.add_argument("out")
     s.add_argument("files", nargs="*")
     s.set_defaults(func=cmd_extract)
+    s = sub.add_parser("tracks", help="write data tracks as 2048-byte sector files, plus disc.toc")
+    s.add_argument("image")
+    s.add_argument("out")
+    s.add_argument("tracks", nargs="*", type=int, help="track numbers (default: every data track)")
+    s.set_defaults(func=cmd_tracks)
     s = sub.add_parser("hashes", help="SHA-256 of every file, as TSV")
     s.add_argument("image")
     s.set_defaults(func=cmd_hashes)

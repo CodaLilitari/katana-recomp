@@ -28,10 +28,10 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 ## Phase 3: runtime core
 
 - [x] Context, memory map with the fast RAM path, store queues with QACR and `pref` (`runtime/`)
-- [ ] BIOS calls in C
-- [ ] Interrupt delivery at safe points (vertical blank through the game's VBR handlers), timer unit
+- [x] BIOS calls in C: system info, ROM font, GD-ROM from track files (flash contents and the GD-ROM streaming calls still to come)
+- [x] Interrupt delivery at safe points (vertical blank through the game's VBR handlers), timer unit, virtual time
 - [ ] Frame timing owned by the runtime; vsync and the interrupts that libraries hook
-- [ ] Headless mode with tracing, frame stepping and state queries, for tests and agents
+- [ ] Headless mode with tracing, frame stepping and state queries, for tests and agents (tracing done)
 - [ ] Save states at frame boundaries; determinism checks
 
 ## Phase 4: library replacements

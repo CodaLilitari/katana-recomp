@@ -32,6 +32,8 @@ extern "C" {
 #define KR_FPSCR_FR 0x00200000u
 #define KR_FPSCR_MASK 0x003FFFFFu
 
+struct kr_ctx;
+
 typedef struct kr_ctx {
     uint32_t r[16];
     uint32_t rbank[8];   /* the bank not currently selected by SR.RB */
@@ -47,14 +49,27 @@ typedef struct kr_ctx {
 
 typedef void (*kr_fn)(kr_ctx *c);
 
+/* Virtual time, in SH-4 cycles. Generated code advances it at every function entry and
+ * at every loop back edge (by the loop's length); polling a device register advances it
+ * too. Interrupts and device events happen when it passes kr_next_event, so a run is a
+ * pure function of its inputs (no wall clock). Function entries and back edges are also
+ * the safe points where interrupts are delivered: no loop can spin without reaching one. */
+extern uint64_t kr_cycles;
+extern uint64_t kr_next_event;
+void kr_event(struct kr_ctx *c);
+#define KR_CYCLES_PER_CALL 24u
+#define KR_POLL(n) do { kr_cycles += (n); if (kr_cycles >= kr_next_event) kr_event(c); } while (0)
+
 /* Function-entry trace for diagnosing hangs: build with -DKR_TRACE. */
 #ifdef KR_TRACE
 extern uint32_t kr_trace_ring[256];
 extern uint32_t kr_trace_pos;
-#define KR_ENTER(a) (kr_trace_ring[(kr_trace_pos++) & 255u] = (a))
+#define KR_TRACE_ENTRY(a) (kr_trace_ring[(kr_trace_pos++) & 255u] = (a))
 #else
-#define KR_ENTER(a) ((void)0)
+#define KR_TRACE_ENTRY(a) ((void)0)
 #endif
+#define KR_ENTER(a) do { KR_TRACE_ENTRY(a); kr_cycles += KR_CYCLES_PER_CALL; \
+    if (kr_cycles >= kr_next_event) kr_event(c); } while (0)
 
 typedef struct kr_fn_entry {
     uint32_t addr;

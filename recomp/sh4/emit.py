@@ -2,12 +2,13 @@
 
 Each instruction becomes a few lines of C following the operation descriptions in
 the SH-4 software manual. PC-relative literals are inlined as constants (the boot
-executable is loaded at a fixed address and its literal pools are read-only in
-practice). Instructions whose meaning depends on FPSCR.PR or FPSCR.SZ are emitted
+executable is loaded at a fixed address), except the pool slots that code is seen
+storing to, which are read from memory at run time. Instructions whose meaning depends on FPSCR.PR or FPSCR.SZ are emitted
 with a run-time check of the mode bit; static mode tracking can remove the checks later.
 
 Control flow:
-  * branches inside a function become `goto` to labels;
+  * branches inside a function become `goto` to labels; a branch backwards is a loop
+    back edge and passes virtual time (KR_POLL), which is also where interrupts land;
   * delayed branches evaluate their condition or target first, then the delay slot;
   * calls (bsr, jsr, bsrf) set PR and call the target's C function directly when it is
     known, otherwise through `kr_call` and the dispatch table;
@@ -22,7 +23,7 @@ from __future__ import annotations
 import os
 from typing import Iterable
 
-from .analysis import Analysis, _resolve_reg
+from .analysis import Analysis, _resolve_reg, written_literals
 from .isa import Instr
 
 R = "c->r[{}]".format
@@ -44,12 +45,14 @@ def _u32(v: int) -> str:
 
 
 class FunctionEmitter:
-    def __init__(self, an: Analysis, fn, known: set[int], overrides: dict[int, str]):
+    def __init__(self, an: Analysis, fn, known: set[int], overrides: dict[int, str],
+                 mutable: set[int] | None = None):
         self.an = an
         self.b = an.binary
         self.fn = fn
         self.known = known
         self.overrides = overrides
+        self.mutable = mutable or set()   # literal slots written at run time
         self.instrs = sorted(fn.instrs)
         self.labels: set[int] = {fn.entry}
         self.slots: set[int] = set()
@@ -149,12 +152,20 @@ class FunctionEmitter:
             return f"kr_bad_jump(c, {_u32(slot.addr)}, 0); /* illegal slot: {slot.text()} */"
         return f"/* slot {slot.addr:08x}: {slot.text()} */ " + self._op(slot)
 
-    def _goto(self, target: int) -> str:
+    def _goto(self, target: int, src: int | None = None, slot: bool = True) -> str:
+        """Jump to target. A jump back inside the function is a loop back edge: it passes
+        virtual time for the loop's length and is a safe point for interrupts."""
         if target in self.fn.instrs:
+            if src is not None and target <= src:
+                return f"KR_POLL({self._loop_cost(target, src, slot)}u); goto L_{target:08x};"
             return f"goto L_{target:08x};"
         if target in self.known:
             return f"{self._callee(target)}(c); return;"
         return f"kr_call(c, {_u32(target)}); return;"
+
+    def _loop_cost(self, target: int, src: int, slot: bool) -> int:
+        """Cycles for one pass of a loop from target to the branch at src (one per instruction)."""
+        return (src - target) // 2 + (2 if slot else 1)
 
     def _call(self, target_expr: str, static: int | None, ret: int) -> str:
         if static is not None:
@@ -169,15 +180,15 @@ class FunctionEmitter:
         a = ins.addr
         if m in ("bt", "bf"):
             cond = "c->t" if m == "bt" else "!c->t"
-            if ins.target not in self.fn.instrs:
-                return [f"if ({cond}) {{ {self._goto(ins.target)} }}"]
+            if ins.target not in self.fn.instrs or ins.target <= a:
+                return [f"if ({cond}) {{ {self._goto(ins.target, a, slot=False)} }}"]
             return [f"if ({cond}) goto L_{ins.target:08x};"]
         if m in ("bt/s", "bf/s"):
             cond = "c->t" if m == "bt/s" else "!c->t"
             return ["{", f"    uint32_t cond = {cond};", "    " + self._slot(ins),
-                    f"    if (cond) {{ {self._goto(ins.target)} }}", "}"]
+                    f"    if (cond) {{ {self._goto(ins.target, a)} }}", "}"]
         if m == "bra":
-            return ["{", "    " + self._slot(ins), "    " + self._goto(ins.target), "}"]
+            return ["{", "    " + self._slot(ins), "    " + self._goto(ins.target, a), "}"]
         if m == "bsr":
             t = ins.target
             call = (f"c->pr = {_u32(a + 4)}; {self._callee(t)}(c);" if t in self.known or t in self.overrides
@@ -234,8 +245,10 @@ class FunctionEmitter:
         if key == "mov #{i8s},r{n}":
             return f"{Rn} = {_u32(imm_s)};"
         if key in ("mov.w @({lit:#x}),r{n}", "mov.l @({lit:#x}),r{n}"):
-            if not self.b.contains(ins.literal, ins.literal_size):
-                return f"{Rn} = kr_read32(c, {_u32(ins.literal)});"
+            if not self.b.contains(ins.literal, ins.literal_size) or ins.literal in self.mutable:
+                if ins.literal_size == 2:
+                    return f"{Rn} = (uint32_t)(int32_t)(int16_t)kr_read16(c, {_u32(ins.literal)});"
+                return f"{Rn} = kr_read32(c, {_u32(ins.literal)});   /* written at run time */"
             return f"{Rn} = {_u32(self._lit(ins))};"
         if key == "mova @({lit:#x}),r0":
             return f"{R0} = {_u32(ins.literal)};"
@@ -525,6 +538,7 @@ def emit_all(an: Analysis, outdir: str, overrides: dict[int, str] | None = None,
     os.makedirs(outdir, exist_ok=True)
     entries = sorted(an.functions)
     known = set(entries)
+    mutable = written_literals(an)
     header = [f'#include "{include}"', ""]
     header += [f"void {fname(e)}(kr_ctx *c);" for e in entries]
     header += [f"void {name}(kr_ctx *c);" for name in sorted(set(overrides.values()))]
@@ -539,7 +553,7 @@ def emit_all(an: Analysis, outdir: str, overrides: dict[int, str] | None = None,
             f.write("/* generated by katana-recomp: derived from a game's code, do not commit */\n")
             f.write('#include "funcs.h"\n\n')
             for e in chunk:
-                f.write(FunctionEmitter(an, an.functions[e], known, overrides).emit())
+                f.write(FunctionEmitter(an, an.functions[e], known, overrides, mutable).emit())
                 f.write("\n")
         paths.append(path)
     path = os.path.join(outdir, "dispatch.c")
@@ -555,4 +569,5 @@ def emit_all(an: Analysis, outdir: str, overrides: dict[int, str] | None = None,
 
 def emit_functions(an: Analysis, addrs: Iterable[int]) -> str:
     known = set(an.functions)
-    return "".join(FunctionEmitter(an, an.functions[a], known, {}).emit() for a in addrs)
+    mutable = written_literals(an)
+    return "".join(FunctionEmitter(an, an.functions[a], known, {}, mutable).emit() for a in addrs)
