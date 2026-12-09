@@ -1,0 +1,406 @@
+"""Function discovery for SH-4 executables (Dreamcast boot files and modules).
+
+Recursive traversal from known entry points: follows branches and delay slots,
+treats PC-relative literals as data, resolves `jsr`/`jmp` targets loaded from
+literal pools, and resolves GCC-style `braf` jump tables with a bounds check.
+Further entries come from exception vectors (`ldc Rm,vbr`), from code addresses
+stored in data, and from a prologue scan of the gaps; each function records how
+it was found (`origin`) so later stages can weigh it.
+
+The result is a code/data map, not a proof: anything unresolved is listed.
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+
+from .isa import Instr, decode
+
+__all__ = ["Binary", "Function", "Analysis", "discover"]
+
+
+class Binary:
+    def __init__(self, data: bytes, base: int):
+        self.data = data
+        self.base = base
+        self.end = base + len(data)
+        self._cache: dict[int, Instr | None] = {}
+
+    def contains(self, addr: int, size: int = 1) -> bool:
+        return self.base <= addr and addr + size <= self.end
+
+    def u8(self, addr: int) -> int:
+        return self.data[addr - self.base]
+
+    def u16(self, addr: int) -> int:
+        o = addr - self.base
+        return self.data[o] | (self.data[o + 1] << 8)
+
+    def u32(self, addr: int) -> int:
+        o = addr - self.base
+        return struct.unpack_from("<I", self.data, o)[0]
+
+    def instr(self, addr: int) -> Instr | None:
+        if addr in self._cache:
+            return self._cache[addr]
+        ins = decode(self.u16(addr), addr) if (self.contains(addr, 2) and not addr & 1) else None
+        self._cache[addr] = ins
+        return ins
+
+
+@dataclass
+class Function:
+    entry: int
+    origin: str                                       # call, tail, vector, pointer, scan, entry
+    instrs: set[int] = field(default_factory=set)     # addresses of decoded instructions
+    calls: set[int] = field(default_factory=set)      # direct or resolved call targets
+    tails: set[int] = field(default_factory=set)      # resolved tail-call targets
+    literals: dict[int, int] = field(default_factory=dict)   # literal address -> size
+    unresolved: list[tuple[int, str]] = field(default_factory=list)  # (address, what)
+    tables: list[tuple[int, int, int]] = field(default_factory=list)  # (table, entries, size)
+    bad: list[int] = field(default_factory=list)      # undecodable addresses reached
+
+    @property
+    def end(self) -> int:
+        return max(self.instrs) + 2 if self.instrs else self.entry
+
+    @property
+    def size(self) -> int:
+        return self.end - self.entry
+
+
+@dataclass
+class Analysis:
+    binary: Binary
+    functions: dict[int, Function]
+    code: set[int]
+    data: dict[int, int]          # literal and table address -> size
+    vbr: list[int]
+
+    def function_at(self, addr: int) -> Function | None:
+        f = self.functions.get(addr)
+        if f:
+            return f
+        best = None
+        for fn in self.functions.values():
+            if addr in fn.instrs and (best is None or fn.entry > best.entry):
+                best = fn
+        return best
+
+    def coverage(self) -> tuple[int, int, int]:
+        code = len(self.code) * 2
+        data = sum(self.data.values())
+        return code, data, len(self.binary.data)
+
+
+# --------------------------------------------------------------------------- helpers
+
+_NO_GPR_WRITE = {
+    "cmp/eq", "cmp/hs", "cmp/ge", "cmp/hi", "cmp/gt", "cmp/pz", "cmp/pl", "cmp/str", "tst",
+    "tst.b", "dmuls.l", "dmulu.l", "mul.l", "muls.w", "mulu.w", "div0s", "div0u", "trapa",
+    "and.b", "or.b", "xor.b", "tas.b", "clrt", "sett", "clrs", "sets", "clrmac", "nop", "pref",
+    "ocbi", "ocbp", "ocbwb", "movca.l", "sleep", "ldtlb",
+}
+
+
+def _writes(ins: Instr, reg: int) -> bool:
+    """Does `ins` write general register `reg` (including post-increment/pre-decrement)?"""
+    t = ins.entry.template
+    if "@r{m}+" in t and ins.m == reg:
+        return True
+    if "@r{n}+" in t and ins.n == reg:
+        return True
+    if "@-r{n}" in t and ins.n == reg:
+        return True
+    if ins.has("branch") or ins.mnem in _NO_GPR_WRITE:
+        return False
+    ops = t.split(" ", 1)[1] if " " in t else ""
+    dst = ops.rsplit(",", 1)[-1]
+    if dst == "r{n}":
+        return ins.n == reg
+    if dst == "r0":
+        return reg == 0
+    return False      # memory, system and floating-point destinations
+
+
+def _resolve_reg(b: Binary, path: list[Instr], reg: int) -> int | None:
+    """Value of `reg` at the end of `path` if the last write is a literal load or mova."""
+    for ins in reversed(path[-48:]):
+        if not _writes(ins, reg):
+            continue
+        lit = ins.literal
+        if lit is None or not b.contains(lit, ins.literal_size):
+            return None
+        if ins.mnem == "mova":
+            return lit
+        if ins.mnem == "mov.l":
+            return b.u32(lit)
+        if ins.mnem == "mov.w":
+            v = b.u16(lit)
+            return v - 0x10000 if v & 0x8000 else v
+        return None
+    return None
+
+
+def _jump_table(b: Binary, path: list[Instr], braf: Instr) -> tuple[int, int, int, list[int]] | None:
+    """GCC's casesi: bound check, mova table, scaled index, mov.b/w @(r0,Rx), braf. Returns
+    (table address, entry count, entry size, targets)."""
+    reg = braf.n
+    load = None
+    for ins in reversed(path[-12:]):
+        if _writes(ins, reg):
+            if ins.mnem in ("mov.b", "mov.w") and ins.entry.template.startswith(("mov.b @(r0", "mov.w @(r0")):
+                load = ins
+            elif ins.mnem in ("extu.b", "extu.w") and ins.n == reg:
+                continue
+            break
+    if load is None:
+        return None
+    size = 1 if load.mnem == "mov.b" else 2
+    unsigned = any(i.mnem in ("extu.b", "extu.w") and i.n == reg for i in path[-4:])
+    table = _resolve_reg(b, path[:path.index(load)], 0)
+    if table is None or not b.contains(table):
+        return None
+    count = None
+    for ins in reversed(path[-16:]):
+        if ins.mnem == "cmp/hi":
+            bound = _resolve_small(path[:path.index(ins)], ins.m)
+            if bound is not None:
+                count = bound + 1
+            break
+    if count is None or not 0 < count <= 1024:
+        return None
+    targets = []
+    for k in range(count):
+        a = table + k * size
+        if not b.contains(a, size):
+            return None
+        raw = b.u8(a) if size == 1 else b.u16(a)
+        if not unsigned:
+            raw -= (1 << (8 * size)) if raw >> (8 * size - 1) else 0
+        targets.append(braf.addr + 4 + raw)
+    return table, count, size, targets
+
+
+def _resolve_small(path: list[Instr], reg: int) -> int | None:
+    for ins in reversed(path[-16:]):
+        if _writes(ins, reg):
+            if ins.mnem == "mov" and ins.entry.template.startswith("mov #"):
+                v = ins.imm & 0xFF
+                return v - 256 if v & 0x80 else v
+            return None
+    return None
+
+
+# --------------------------------------------------------------------------- traversal
+
+def _is_data(data: dict[int, int], addr: int) -> bool:
+    return addr in data or data.get(addr - 2) == 4
+
+def _trace(b: Binary, fn: Function, data: dict[int, int],
+           new_entries: list[tuple[int, str]], vbr: list[int]) -> None:
+    """Trace one function. Reads the global data marks; writes only to `fn`
+    (instructions, literals, tables), so a tentative function can be thrown away."""
+    local: dict[int, int] = {}
+
+    def is_data(a: int) -> bool:
+        return _is_data(data, a) or _is_data(local, a)
+
+    work: list[tuple[int, tuple]] = [(fn.entry, ())]
+    seen_starts: set[int] = set()
+    while work:
+        start, ctx = work.pop()
+        if start in seen_starts:
+            continue
+        seen_starts.add(start)
+        path: list[Instr] = list(ctx)
+        addr = start
+        while True:
+            if addr in fn.instrs and addr != start:
+                break
+            ins = b.instr(addr)
+            if ins is None or is_data(addr):
+                fn.bad.append(addr)
+                break
+            fn.instrs.add(addr)
+            path.append(ins)
+            if ins.literal is not None and ins.mnem != "mova" and b.contains(ins.literal):
+                fn.literals[ins.literal] = ins.literal_size
+                local[ins.literal] = ins.literal_size
+            if ins.mnem == "ldc" and ins.entry.template.endswith(",vbr"):
+                v = _resolve_reg(b, path[:-1], ins.m)
+                if v is not None:
+                    vbr.append(v)
+            if not ins.has("branch"):
+                if ins.mnem in ("sleep",):
+                    pass
+                if ins.has("trap"):
+                    pass
+                addr += 2
+                continue
+
+            slot = None
+            if ins.has("delay"):
+                slot = b.instr(addr + 2)
+                if slot is None or is_data(addr + 2):
+                    fn.bad.append(addr + 2)
+                    break
+                fn.instrs.add(addr + 2)
+                if slot.literal is not None and slot.mnem != "mova" and b.contains(slot.literal):
+                    fn.literals[slot.literal] = slot.literal_size
+                    local[slot.literal] = slot.literal_size
+            after = addr + (4 if ins.has("delay") else 2)
+            m = ins.mnem
+
+            if m in ("bt", "bf", "bt/s", "bf/s"):
+                work.append((ins.target, tuple(path[-8:])))
+                addr = after
+                if slot is not None:
+                    path.append(slot)
+                continue
+            if m == "bra":
+                work.append((ins.target, tuple(path[-8:] + ([slot] if slot else []))))
+                break
+            if m in ("bsr", "jsr", "bsrf"):
+                tgt = ins.target if m == "bsr" else (_resolve_reg(b, path[:-1], ins.n) if m == "jsr" else None)
+                if tgt is not None and b.contains(tgt) and not tgt & 1:
+                    fn.calls.add(tgt)
+                    new_entries.append((tgt, "call"))
+                elif tgt is None:
+                    fn.unresolved.append((addr, m))
+                if slot is not None:
+                    path.append(slot)
+                addr = after
+                if b.instr(addr) is None:
+                    break
+                continue
+            if m in ("rts", "rte"):
+                break
+            if m == "jmp":
+                tgt = _resolve_reg(b, path[:-1], ins.n)
+                if tgt is not None and b.contains(tgt) and not tgt & 1:
+                    fn.tails.add(tgt)
+                    new_entries.append((tgt, "tail"))
+                else:
+                    fn.unresolved.append((addr, "jmp"))
+                break
+            if m == "braf":
+                jt = _jump_table(b, path[:-1], ins)
+                if jt is None:
+                    fn.unresolved.append((addr, "braf"))
+                    break
+                table, count, size, targets = jt
+                fn.tables.append((table, count, size))
+                for k in range(count):
+                    local[table + k * size] = size
+                for t in targets:
+                    if b.contains(t) and not t & 1:
+                        work.append((t, ()))
+                break
+            break
+
+
+def _looks_like_entry(b: Binary, addr: int, code: set[int], data: dict[int, int], strict: bool = True) -> bool:
+    """Plausible function start. Strict: a stack prologue (or a short leaf ending in rts)
+    within the first instructions. Loose: decodes cleanly up to its first branch."""
+    if addr & 1 or not b.contains(addr, 8) or addr in code or _is_data(data, addr):
+        return False
+    prologue = 0
+    a = addr
+    limit = 12 if strict else 48
+    for _ in range(limit):
+        ins = b.instr(a)
+        if ins is None or _is_data(data, a) or (a != addr and a in code and strict):
+            return False
+        t = ins.entry.template
+        if t in ("sts.l pr,@-r{n}", "mov.l r{m},@-r{n}") and ins.n == 15:
+            prologue += 1
+        if t == "add #{i8s},r{n}" and ins.n == 15 and ins.imm & 0x80:
+            prologue += 1
+        if ins.has("branch"):
+            if strict:
+                return prologue > 0 or ins.mnem == "rts"
+            return True
+        a += 2
+    return prologue > 0
+
+
+def _skip_padding(b: Binary, a: int, code: set[int], data: dict[int, int]) -> tuple[int, bool]:
+    """Skip nop (0x0009) and zero padding; returns (first other address, padded?)."""
+    start = a
+    while b.contains(a, 2) and a not in code and not _is_data(data, a) and b.u16(a) in (0x0009, 0x0000):
+        a += 2
+    return a, a != start
+
+
+TENTATIVE = ("pointer", "scan")
+
+
+def discover(binary: Binary, entries: list[int], scan_pointers: bool = True, scan_gaps: bool = True) -> Analysis:
+    functions: dict[int, Function] = {}
+    code: set[int] = set()
+    data: dict[int, int] = {}
+    vbr: list[int] = []
+    rejected: set[int] = set()
+    pending: list[tuple[int, str]] = [(e, "entry") for e in entries]
+
+    def accept(fn: Function) -> None:
+        functions[fn.entry] = fn
+        code.update(fn.instrs)
+        data.update(fn.literals)
+        for table, count, size in fn.tables:
+            for k in range(count):
+                data[table + k * size] = size
+
+    def run() -> None:
+        while pending:
+            addr, origin = pending.pop()
+            if addr in functions or addr in rejected or not binary.contains(addr, 2) or addr & 1:
+                continue
+            fn = Function(addr, origin)
+            new: list[tuple[int, str]] = []
+            _trace(binary, fn, data, new, vbr)
+            if origin in TENTATIVE:
+                clash = any(_is_data(data, a) for a in fn.instrs) or \
+                    any(a in code for a in fn.literals) or fn.bad
+                if clash:
+                    rejected.add(addr)
+                    continue
+            accept(fn)
+            pending.extend(new)
+            for v in list(vbr):
+                for off in (0x100, 0x400, 0x600):
+                    if binary.contains(v + off) and v + off not in functions:
+                        pending.append((v + off, "vector"))
+
+    run()
+    if scan_pointers:
+        for _ in range(2):
+            for o in range(0, len(binary.data) - 3, 4):
+                a = binary.base + o
+                if a in code:
+                    continue
+                v = binary.u32(a)
+                if binary.contains(v, 2) and v not in functions and v not in rejected and \
+                        _looks_like_entry(binary, v, code, data, strict=True):
+                    pending.append((v, "pointer"))
+            run()
+    if scan_gaps:
+        text_end = max(code) + 2 if code else binary.end
+        for _ in range(3):
+            a = binary.base
+            while a < text_end:
+                if a in code or _is_data(data, a):
+                    a += 2
+                    continue
+                prev = binary.instr(a - 4) if binary.contains(a - 4, 2) else None
+                after_return = a - 4 in code and prev is not None and prev.mnem in ("rts", "bra", "jmp")
+                after_data = _is_data(data, a - 2) or _is_data(data, a - 4)
+                cand, padded = _skip_padding(binary, a, code, data)
+                if (after_return or after_data or padded) and cand not in rejected and \
+                        _looks_like_entry(binary, cand, code, data, strict=True):
+                    pending.append((cand, "scan"))
+                    run()
+                a = max(a + 2, cand if padded else a + 2)
+    return Analysis(binary, functions, code, data, vbr)
