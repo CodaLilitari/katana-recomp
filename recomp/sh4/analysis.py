@@ -30,6 +30,14 @@ class Binary:
     def contains(self, addr: int, size: int = 1) -> bool:
         return self.base <= addr and addr + size <= self.end
 
+    def canon(self, addr: int) -> int:
+        """Main RAM is reachable through several mirrors (P0-P3; uncached P2 aliases are common
+        for cache-control code). Map a RAM alias onto the segment the binary is loaded in."""
+        if addr < 0xE0000000 and (addr & 0x1C000000) == 0x0C000000 and \
+                (self.base & 0x1C000000) == 0x0C000000:
+            return (self.base & 0xE0000000) | (addr & 0x1FFFFFFF)
+        return addr
+
     def u8(self, addr: int) -> int:
         return self.data[addr - self.base]
 
@@ -124,23 +132,59 @@ def _writes(ins: Instr, reg: int) -> bool:
     return False      # memory, system and floating-point destinations
 
 
-def _resolve_reg(b: Binary, path: list[Instr], reg: int) -> int | None:
-    """Value of `reg` at the end of `path` if the last write is a literal load or mova."""
-    for ins in reversed(path[-48:]):
-        if not _writes(ins, reg):
-            continue
+def _const_regs(b: Binary, path: list[Instr]) -> dict[int, int]:
+    """Forward constant propagation over a straight-line path: literal loads, mova, mov #imm,
+    register moves and simple ALU operations. Anything else makes its destination unknown."""
+    val: dict[int, int] = {}
+    M = 0xFFFFFFFF
+    for ins in path:
+        t = ins.entry.template
+        n, m = ins.n, ins.m
+        new = None
         lit = ins.literal
-        if lit is None or not b.contains(lit, ins.literal_size):
-            return None
         if ins.mnem == "mova":
-            return lit
-        if ins.mnem == "mov.l":
-            return b.u32(lit)
-        if ins.mnem == "mov.w":
-            v = b.u16(lit)
-            return v - 0x10000 if v & 0x8000 else v
-        return None
-    return None
+            new = (0, lit)
+        elif lit is not None and ins.mnem in ("mov.l", "mov.w") and b.contains(lit, ins.literal_size):
+            v = b.u32(lit) if ins.mnem == "mov.l" else b.u16(lit)
+            if ins.mnem == "mov.w" and v & 0x8000:
+                v |= 0xFFFF0000
+            new = (n, v)
+        elif t == "mov #{i8s},r{n}":
+            v = ins.imm & 0xFF
+            new = (n, (v | 0xFFFFFF00) if v & 0x80 else v)
+        elif t == "mov r{m},r{n}":
+            new = (n, val.get(m))
+        elif t in ("or r{m},r{n}", "and r{m},r{n}", "xor r{m},r{n}", "add r{m},r{n}"):
+            a_, b_ = val.get(n), val.get(m)
+            if a_ is None or b_ is None:
+                new = (n, None)
+            else:
+                op = t.split()[0]
+                new = (n, {"or": a_ | b_, "and": a_ & b_, "xor": a_ ^ b_, "add": (a_ + b_) & M}[op])
+        elif t == "add #{i8s},r{n}":
+            v = ins.imm & 0xFF
+            v = v - 256 if v & 0x80 else v
+            new = (n, None if val.get(n) is None else (val[n] + v) & M)
+        elif t in ("or #{i8u:#x},r0", "and #{i8u:#x},r0", "xor #{i8u:#x},r0"):
+            op = t.split()[0]
+            a_ = val.get(0)
+            new = (0, None if a_ is None else {"or": a_ | ins.imm, "and": a_ & ins.imm, "xor": a_ ^ ins.imm}[op])
+        if new is not None:
+            reg, v = new
+            if v is None:
+                val.pop(reg, None)
+            else:
+                val[reg] = v & M
+            continue
+        for r in list(val):
+            if _writes(ins, r):
+                del val[r]
+    return val
+
+
+def _resolve_reg(b: Binary, path: list[Instr], reg: int) -> int | None:
+    """Value of `reg` at the end of `path`, if constant propagation over the path knows it."""
+    return _const_regs(b, path[-48:]).get(reg)
 
 
 def _jump_table(b: Binary, path: list[Instr], braf: Instr) -> tuple[int, int, int, list[int]] | None:
@@ -264,6 +308,8 @@ def _trace(b: Binary, fn: Function, data: dict[int, int],
                 break
             if m in ("bsr", "jsr", "bsrf"):
                 tgt = ins.target if m == "bsr" else (_resolve_reg(b, path[:-1], ins.n) if m == "jsr" else None)
+                if tgt is not None:
+                    tgt = b.canon(tgt & 0xFFFFFFFF)
                 if tgt is not None and b.contains(tgt) and not tgt & 1:
                     fn.calls.add(tgt)
                     new_entries.append((tgt, "call"))
@@ -279,6 +325,8 @@ def _trace(b: Binary, fn: Function, data: dict[int, int],
                 break
             if m == "jmp":
                 tgt = _resolve_reg(b, path[:-1], ins.n)
+                if tgt is not None:
+                    tgt = b.canon(tgt & 0xFFFFFFFF)
                 if tgt is not None and b.contains(tgt) and not tgt & 1:
                     fn.tails.add(tgt)
                     new_entries.append((tgt, "tail"))
@@ -324,6 +372,19 @@ def _looks_like_entry(b: Binary, addr: int, code: set[int], data: dict[int, int]
             return True
         a += 2
     return prologue > 0
+
+
+def _at_boundary(b: Binary, addr: int, code: set[int], data: dict[int, int]) -> bool:
+    """Does `addr` sit where a function could start: after padding, after a literal pool,
+    or right after the delay slot of an unconditional branch or return?"""
+    if not b.contains(addr - 4, 4):
+        return False
+    if b.u16(addr - 2) in (0x0009, 0x0000):
+        return True
+    if _is_data(data, addr - 2) or _is_data(data, addr - 4):
+        return True
+    prev = b.instr(addr - 4)
+    return prev is not None and prev.mnem in ("rts", "rte", "bra", "jmp", "braf")
 
 
 def _skip_padding(b: Binary, a: int, code: set[int], data: dict[int, int]) -> tuple[int, bool]:
@@ -381,9 +442,11 @@ def discover(binary: Binary, entries: list[int], scan_pointers: bool = True, sca
                 a = binary.base + o
                 if a in code:
                     continue
-                v = binary.u32(a)
-                if binary.contains(v, 2) and v not in functions and v not in rejected and \
-                        _looks_like_entry(binary, v, code, data, strict=True):
+                v = binary.canon(binary.u32(a))
+                if not binary.contains(v, 2) or v in functions or v in rejected:
+                    continue
+                if _looks_like_entry(binary, v, code, data, strict=True) or \
+                        (_at_boundary(binary, v, code, data) and _looks_like_entry(binary, v, code, data, strict=False)):
                     pending.append((v, "pointer"))
             run()
     if scan_gaps:

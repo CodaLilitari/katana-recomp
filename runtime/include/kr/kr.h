@@ -1,0 +1,233 @@
+/* katana-recomp runtime: CPU context, memory access and helpers used by generated code.
+ *
+ * Instruction semantics follow the operation descriptions in Renesas' SH-4
+ * software manual. Floating-point registers are kept as raw bits; DRn is the pair
+ * FR(n) (upper word) and FR(n+1) (lower word).
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#ifndef KR_KR_H
+#define KR_KR_H
+
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* SR bits other than T, S, Q and M, which the context keeps unpacked */
+#define KR_SR_IMASK 0x000000F0u
+#define KR_SR_FD    0x00008000u
+#define KR_SR_BL    0x10000000u
+#define KR_SR_RB    0x20000000u
+#define KR_SR_MD    0x40000000u
+
+/* FPSCR bits */
+#define KR_FPSCR_RM 0x00000003u
+#define KR_FPSCR_DN 0x00040000u
+#define KR_FPSCR_PR 0x00080000u
+#define KR_FPSCR_SZ 0x00100000u
+#define KR_FPSCR_FR 0x00200000u
+#define KR_FPSCR_MASK 0x003FFFFFu
+
+typedef struct kr_ctx {
+    uint32_t r[16];
+    uint32_t rbank[8];   /* the bank not currently selected by SR.RB */
+    uint32_t t, s, q, m;
+    uint32_t sr;         /* SR without T, S, Q, M */
+    uint32_t gbr, vbr, ssr, spc, sgr, dbr;
+    uint32_t mach, macl, pr;
+    uint32_t fpscr, fpul;
+    uint32_t fr[16];     /* current floating-point bank */
+    uint32_t xf[16];     /* the other bank (XMTRX for ftrv) */
+    uint32_t sq[16];     /* store queues: SQ0 = sq[0..7], SQ1 = sq[8..15] */
+} kr_ctx;
+
+typedef void (*kr_fn)(kr_ctx *c);
+
+/* Function-entry trace for diagnosing hangs: build with -DKR_TRACE. */
+#ifdef KR_TRACE
+extern uint32_t kr_trace_ring[256];
+extern uint32_t kr_trace_pos;
+#define KR_ENTER(a) (kr_trace_ring[(kr_trace_pos++) & 255u] = (a))
+#else
+#define KR_ENTER(a) ((void)0)
+#endif
+
+typedef struct kr_fn_entry {
+    uint32_t addr;
+    kr_fn fn;
+} kr_fn_entry;
+
+/* ---- memory ------------------------------------------------------------------------ */
+
+extern uint8_t *kr_ram;              /* 16 MB main RAM */
+
+uint8_t  kr_read8_slow(kr_ctx *c, uint32_t a);
+uint16_t kr_read16_slow(kr_ctx *c, uint32_t a);
+uint32_t kr_read32_slow(kr_ctx *c, uint32_t a);
+void kr_write8_slow(kr_ctx *c, uint32_t a, uint8_t v);
+void kr_write16_slow(kr_ctx *c, uint32_t a, uint16_t v);
+void kr_write32_slow(kr_ctx *c, uint32_t a, uint32_t v);
+
+/* Main RAM is area 3 (0x0C000000-0x0FFFFFFF physical, 16 MB mirrored) through P0-P3. */
+static inline int kr_is_ram(uint32_t a) {
+    return a < 0xE0000000u && (a & 0x1C000000u) == 0x0C000000u;
+}
+
+static inline uint8_t kr_read8(kr_ctx *c, uint32_t a) {
+    if (kr_is_ram(a)) return kr_ram[a & 0x00FFFFFFu];
+    return kr_read8_slow(c, a);
+}
+static inline uint16_t kr_read16(kr_ctx *c, uint32_t a) {
+    if (kr_is_ram(a)) { uint16_t v; memcpy(&v, kr_ram + (a & 0x00FFFFFFu), 2); return v; }
+    return kr_read16_slow(c, a);
+}
+static inline uint32_t kr_read32(kr_ctx *c, uint32_t a) {
+    if (kr_is_ram(a)) { uint32_t v; memcpy(&v, kr_ram + (a & 0x00FFFFFFu), 4); return v; }
+    return kr_read32_slow(c, a);
+}
+static inline void kr_write8(kr_ctx *c, uint32_t a, uint8_t v) {
+    if (kr_is_ram(a)) { kr_ram[a & 0x00FFFFFFu] = v; return; }
+    kr_write8_slow(c, a, v);
+}
+static inline void kr_write16(kr_ctx *c, uint32_t a, uint16_t v) {
+    if (kr_is_ram(a)) { memcpy(kr_ram + (a & 0x00FFFFFFu), &v, 2); return; }
+    kr_write16_slow(c, a, v);
+}
+static inline void kr_write32(kr_ctx *c, uint32_t a, uint32_t v) {
+    if (kr_is_ram(a)) { memcpy(kr_ram + (a & 0x00FFFFFFu), &v, 4); return; }
+    kr_write32_slow(c, a, v);
+}
+
+/* ---- control flow ------------------------------------------------------------------- */
+
+void kr_call(kr_ctx *c, uint32_t target);                 /* indirect call through the dispatch table */
+void kr_bad_jump(kr_ctx *c, uint32_t from, uint32_t target);
+void kr_fell_off(kr_ctx *c, uint32_t at);                 /* execution ran past a function's known code */
+void kr_trapa(kr_ctx *c, uint32_t imm, uint32_t pc);
+void kr_sleep(kr_ctx *c, uint32_t pc);
+void kr_pref(kr_ctx *c, uint32_t a);                      /* store-queue flush, otherwise a no-op */
+void kr_set_sr(kr_ctx *c, uint32_t v);
+uint32_t kr_get_sr(const kr_ctx *c);
+void kr_set_fpscr(kr_ctx *c, uint32_t v);
+void kr_rte(kr_ctx *c);
+
+/* ---- integer helpers ---------------------------------------------------------------- */
+
+static inline void kr_div1(kr_ctx *c, int m, int n) {
+    uint32_t old_q = c->q, tmp0, tmp1, tmp2 = c->r[m];
+    c->q = (c->r[n] & 0x80000000u) != 0;
+    c->r[n] = (c->r[n] << 1) | c->t;
+    if (old_q == c->m) {
+        tmp0 = c->r[n]; c->r[n] -= tmp2; tmp1 = c->r[n] > tmp0;
+    } else {
+        tmp0 = c->r[n]; c->r[n] += tmp2; tmp1 = c->r[n] < tmp0;
+    }
+    /* Q update per the manual's case table: XOR of Q, M, old_q and the borrow/carry */
+    if (old_q == 0) {
+        if (c->m == 0) c->q = c->q ? !tmp1 : tmp1;
+        else           c->q = c->q ? tmp1 : !tmp1;
+    } else {
+        if (c->m == 0) c->q = c->q ? !tmp1 : tmp1;
+        else           c->q = c->q ? tmp1 : !tmp1;
+    }
+    c->t = (c->q == c->m);
+}
+
+static inline void kr_mac_w(kr_ctx *c, int m, int n) {
+    int32_t a = (int16_t)kr_read16(c, c->r[n]); c->r[n] += 2;
+    int32_t b = (int16_t)kr_read16(c, c->r[m]); c->r[m] += 2;
+    int64_t prod = (int64_t)a * b;
+    if (c->s) {
+        int64_t acc = (int64_t)(int32_t)c->macl + prod;
+        if (acc > 0x7FFFFFFF) { acc = 0x7FFFFFFF; c->mach |= 1; }
+        else if (acc < -0x80000000LL) { acc = -0x80000000LL; c->mach |= 1; }
+        c->macl = (uint32_t)acc;
+    } else {
+        int64_t acc = (int64_t)(((uint64_t)c->mach << 32) | c->macl) + prod;
+        c->mach = (uint32_t)((uint64_t)acc >> 32); c->macl = (uint32_t)acc;
+    }
+}
+
+static inline void kr_mac_l(kr_ctx *c, int m, int n) {
+    int64_t a = (int32_t)kr_read32(c, c->r[n]); c->r[n] += 4;
+    int64_t b = (int32_t)kr_read32(c, c->r[m]); c->r[m] += 4;
+    int64_t acc = (int64_t)(((uint64_t)c->mach << 32) | c->macl) + a * b;
+    if (c->s) {
+        const int64_t hi = 0x00007FFFFFFFFFFFLL, lo = -0x0000800000000000LL;
+        if (acc > hi) acc = hi; else if (acc < lo) acc = lo;
+    }
+    c->mach = (uint32_t)((uint64_t)acc >> 32); c->macl = (uint32_t)acc;
+}
+
+static inline uint32_t kr_shad(uint32_t rn, uint32_t rm) {
+    int32_t s = (int32_t)rm;
+    if (s >= 0) return rn << (s & 31);
+    if ((s & 31) == 0) return ((int32_t)rn < 0) ? 0xFFFFFFFFu : 0;
+    return (uint32_t)((int32_t)rn >> ((~s & 31) + 1));
+}
+static inline uint32_t kr_shld(uint32_t rn, uint32_t rm) {
+    int32_t s = (int32_t)rm;
+    if (s >= 0) return rn << (s & 31);
+    if ((s & 31) == 0) return 0;
+    return rn >> ((~s & 31) + 1);
+}
+
+/* ---- floating point --------------------------------------------------------------------- */
+
+static inline float kr_f(const kr_ctx *c, int n) { float f; memcpy(&f, &c->fr[n], 4); return f; }
+static inline void kr_setf(kr_ctx *c, int n, float f) { memcpy(&c->fr[n], &f, 4); }
+static inline float kr_xf(const kr_ctx *c, int n) { float f; memcpy(&f, &c->xf[n], 4); return f; }
+static inline double kr_d(const kr_ctx *c, int n) {
+    uint64_t v = ((uint64_t)c->fr[n] << 32) | c->fr[n + 1]; double d; memcpy(&d, &v, 8); return d;
+}
+static inline void kr_setd(kr_ctx *c, int n, double d) {
+    uint64_t v; memcpy(&v, &d, 8); c->fr[n] = (uint32_t)(v >> 32); c->fr[n + 1] = (uint32_t)v;
+}
+static inline float kr_bits_f(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }
+static inline uint32_t kr_f_bits(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
+
+/* ftrc: truncation toward zero; out-of-range and NaN saturate as the SH-4 does */
+static inline uint32_t kr_ftrc_f(float f) {
+    if (f != f) return 0x80000000u;
+    if (f >= 2147483648.0f) return 0x7FFFFFFFu;
+    if (f < -2147483648.0f) return 0x80000000u;
+    return (uint32_t)(int32_t)f;
+}
+static inline uint32_t kr_ftrc_d(double d) {
+    if (d != d) return 0x80000000u;
+    if (d >= 2147483648.0) return 0x7FFFFFFFu;
+    if (d < -2147483648.0) return 0x80000000u;
+    return (uint32_t)(int32_t)d;
+}
+
+static inline void kr_frchg(kr_ctx *c) {
+    uint32_t tmp[16];
+    memcpy(tmp, c->fr, sizeof tmp); memcpy(c->fr, c->xf, sizeof tmp); memcpy(c->xf, tmp, sizeof tmp);
+    c->fpscr ^= KR_FPSCR_FR;
+}
+
+/* 64-bit FP moves (FPSCR.SZ = 1). Register index: even = DRn (current bank), odd = XDn-1
+ * (other bank). In little-endian mode the pair's upper word, FR(n), sits at address + 4. */
+static inline uint32_t *kr_pair(kr_ctx *c, int n) { return (n & 1) ? &c->xf[n & ~1] : &c->fr[n]; }
+static inline void kr_fmov_pair(kr_ctx *c, int m, int n) {
+    uint32_t *s = kr_pair(c, m), *d = kr_pair(c, n); uint32_t hi = s[0], lo = s[1]; d[0] = hi; d[1] = lo;
+}
+static inline void kr_load_pair(kr_ctx *c, int n, uint32_t a) {
+    uint32_t *d = kr_pair(c, n); d[1] = kr_read32(c, a); d[0] = kr_read32(c, a + 4);
+}
+static inline void kr_store_pair(kr_ctx *c, int m, uint32_t a) {
+    uint32_t *s = kr_pair(c, m); kr_write32(c, a, s[1]); kr_write32(c, a + 4, s[0]);
+}
+
+void kr_fsca(kr_ctx *c, int n);   /* sin/cos of FPUL (a 16-bit fraction of a turn) into FR(n), FR(n+1) */
+void kr_fipr(kr_ctx *c, int m, int n);
+void kr_ftrv(kr_ctx *c, int n);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* KR_KR_H */

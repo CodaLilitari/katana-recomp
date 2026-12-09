@@ -19,14 +19,17 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 
 ## Phase 2: the recompiler
 
-- [ ] C emitter: delay slots, the `SR` flags, `MAC`, both FPU precisions and move sizes, store queues
-- [ ] Dispatch table for indirect jumps; hard errors with addresses for unknown targets
+- [x] C emitter: delay slots, the `SR` flags, `MAC`, both FPU precisions and move sizes (checked at run time for now), store queues (`recomp/sh4/emit.py`, `tools/recompile.py`)
+- [x] Dispatch table for indirect jumps; hard errors with addresses for unknown targets
+- [ ] Static FPU mode tracking, to drop the run-time PR/SZ checks
 - [ ] Ahead-of-time modules for code loaded at run time
 - [ ] An instruction-level reference model written from the SH-4 manual, and differential tests of the emitter against it
 
 ## Phase 3: runtime core
 
-- [ ] Context, memory map with the fast RAM path, BIOS calls in C
+- [x] Context, memory map with the fast RAM path, store queues with QACR and `pref` (`runtime/`)
+- [ ] BIOS calls in C
+- [ ] Interrupt delivery at safe points (vertical blank through the game's VBR handlers), timer unit
 - [ ] Frame timing owned by the runtime; vsync and the interrupts that libraries hook
 - [ ] Headless mode with tracing, frame stepping and state queries, for tests and agents
 - [ ] Save states at frame boundaries; determinism checks
