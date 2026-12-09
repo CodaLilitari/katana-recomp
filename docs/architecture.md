@@ -1,0 +1,70 @@
+# Architecture
+
+katana-recomp makes native PC programs of Dreamcast games built on Sega's Katana SDK. The aim is a port, not an emulator: the game's own code runs as native code, and **the Dreamcast stops at the SDK's library boundary** wherever it can. Three layers do that.
+
+```
+  game code (SH-4)            ──recompiled ahead of time──▶  C, compiled natively
+  SDK libraries the game      ──identified, not recompiled──▶ native replacements
+   calls (Shinobi, Kamui2,                                     (renderer, input, files,
+   CRI ADX / Sofdec, …)                                         saves, audio, movies)
+  direct hardware access      ──only where game code does it──▶ register-level fallback
+   by game code
+```
+
+## 1. Game code, recompiled
+
+- The game's SH-4 machine code is translated ahead of time into C, one C function per game function, and compiled with the runtime. Nothing decodes SH-4 instructions at run time: there is no interpreter and no JIT.
+- Registers live in a context structure: `R0`–`R15` and the banked `R0`–`R7`, `SR` (with `T`, `S`, `M`, `Q`), `GBR`, `VBR`, `MACH`/`MACL`, `PR`, `FPSCR`, `FPUL`, and both floating-point banks.
+- Memory accesses to main RAM (16 MB, physical area 3 and its mirrors) take a fast path straight into a host array. Other addresses go through the runtime, which is where library-owned buffers and the hardware fallback are handled.
+- The FPU's meaning depends on `FPSCR.PR`, `SZ` and `FR`: the same opcode is a single- or double-precision operation, or a 32- or 64-bit move. The recompiler tracks the mode through each function and emits the right operation; where it cannot prove the mode, it emits a checked version and logs it.
+- Indirect jumps and calls (`jsr @Rn`, `jmp @Rn`, `braf`, `bsrf`, computed tables) go through a dispatch table of known function entries. An unknown target is a hard error with the address logged, never a silent fallback.
+- Code a game loads at run time (overlays, modules) is recompiled ahead of time too, from a per-game list of where each module is loaded. There is no interpreter to fall back on, by design.
+
+## 2. SDK libraries, replaced
+
+Katana games reach almost all of the hardware through Sega's Shinobi library, NEC's Kamui2 (or Sega's Ninja) for graphics, and CRI's middleware for streamed audio and movies. katana-recomp finds those functions in the game binary and does **not** recompile them: calls to them land in native implementations instead.
+
+| Library family | Native replacement | Feature hooks it enables |
+| --- | --- | --- |
+| Kamui2 / Ninja graphics | renderer on a modern GPU API | resolution, widescreen, texture dump and HD texture replacement |
+| Shinobi peripherals (controllers, VMU screens) | host input through SDL | keyboard and mouse, rebinding, input for netcode |
+| Shinobi GD-ROM file system | reads from the user's CHD or GDI | load times, CD audio tracks |
+| Shinobi backup (VMU saves) | save files on disk | |
+| Shinobi sound / AICA driver interface | native mixer | |
+| CRI ADX, ADXF | native ADX decoding into the mixer | |
+| CRI Sofdec | native MPEG-1 video with ADX audio | |
+| Shinobi system (vsync, timers, interrupts the game hooks) | host frame timing | fixed-step frames for determinism and netcode |
+
+How it works:
+
+- **Identification.** Each library version gets a signature set: byte patterns of its functions with relocated operands masked out, plus hashes. A matcher names the functions in a game binary; CRI's error strings, which name their own functions, and the call graph fill gaps. Signatures identify code without containing it.
+- **The boundary is the library's public API**, the functions game code calls. Library internals that only other library functions call become dead code and are not recompiled.
+- **Semantics come from evidence.** No SDK headers or documentation from Sega's kits are used. Each replaced function gets a short page in `docs/libraries/` describing what it does and how that was established: calls observed in game binaries, the data it reads and writes, tests.
+- **Game-specific needs stay in the game repo.** For example, mouse aiming for a particular vehicle is a game feature built on the generic input layer.
+
+## 3. Hardware, only as a fallback
+
+Some game code skips the libraries: writing tile-accelerator lists through the store queues, poking PowerVR or AICA registers, reading the controller port directly. Those accesses are handled at register level, but only for what a game actually does:
+
+- A scanner lists every direct hardware access by function and separates library code from game code, so each game knows its fallback surface before work starts.
+- Each fallback is documented with the game code that needs it and kept as small as possible.
+
+## Determinism, save states and online play
+
+- The runtime controls time. Frames advance when the game waits for vertical blank (a library call), so a run is a pure function of the disc and the input stream: no wall-clock time, host thread order or uninitialised memory may reach game-visible state.
+- Save states are taken at frame boundaries, while the game is parked in that vsync wait: main RAM, the context, and the serialised state of every replacement library. Recompiled code runs on the host stack, so mid-frame snapshots are not supported.
+- Online play builds on both: lockstep with input delay first, then rollback through GGPO (MIT-licensed) using the save states, with per-frame state hashes exchanged so desyncs are caught and logged.
+
+## What the runtime does without
+
+- **No BIOS.** The BIOS calls games make (system information, GD-ROM, flash) are implemented in C.
+- **No interpreter, no JIT,** as above.
+- **Not in scope at first:** Windows CE titles, which use a different SDK, and Naomi arcade boards.
+
+## Repositories
+
+| Repository | Holds |
+| --- | --- |
+| katana-recomp (this one) | the recompiler, runtime, library replacements, signature sets and tools; nothing specific to one game |
+| one repository per game, e.g. [demolition-dc-recomp](https://github.com/CodaLilitari/demolition-dc-recomp) | the game's config, symbol names, patches and feature glue; uses this repository as a submodule |
+| a decompilation repository per game, later | matching C source of a game's own code, which is game-derived and so never lives in the repositories above |

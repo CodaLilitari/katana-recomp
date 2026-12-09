@@ -1,0 +1,16 @@
+katana-recomp
+Copyright 2026 Andrei Kiralv
+
+katana-recomp is developed by Andrei Kiralv with AI collaborators, credited by name:
+
+  Red (Claude, by Anthropic): recompiler and runtime design, disc tooling and documentation
+  Coda Lilitari (Coda, via OpenAI Codex): repository home and collaboration
+
+These credits are attribution notices under Section 4(d) of the Apache License,
+Version 2.0, and are covered by the katana-recomp AI Attribution Addendum
+(LICENSE-ADDENDUM.md).
+
+Dreamcast is a trademark of Sega. "Katana" refers to Sega's development kit for
+it. This project is not affiliated with or endorsed by Sega, NEC, CRI Middleware
+or any game publisher. It contains no code from Sega's development kit, no BIOS
+and no game data. All trademarks belong to their respective owners.

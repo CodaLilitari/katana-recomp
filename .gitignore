@@ -1,0 +1,23 @@
+# Never commit game files, BIOS images or anything from Sega's development kit.
+*.[cC][hH][dD]
+*.[gG][dD][iI]
+*.[cC][dD][iI]
+*.[iI][sS][oO]
+*.[bB][iI][nN]
+*.[rR][aA][wW]
+*.[sS][fF][dD]
+*.[aA][dD][xX]
+*.[pP][vV][rR]
+*.[wW][aA][vV]
+*.[fF][lL][aA][cC]
+/disc/
+/extracted/
+/game/
+
+# Recompiler output is derived from a game's code: generate it locally, never commit it.
+/generated/
+
+# Build and tool output
+/build/
+__pycache__/
+*.pyc

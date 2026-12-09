@@ -1,0 +1,45 @@
+# Roadmap
+
+The design is in [architecture.md](architecture.md). The first game is Star Wars: Demolition ([demolition-dc-recomp](https://github.com/CodaLilitari/demolition-dc-recomp)), so its libraries come first: Shinobi 1.68, Kamui2, CRI ADX/ADXF 5.55 and Sofdec 1.31.
+
+## Phase 0: disc tools (done)
+
+- [x] CHD v5 reader for GD-ROMs (`cdlz`, `cdzl`; sync and parity restored; per-hunk CRC16 check) and GDI reader
+- [x] LBA mapping across both density areas, IP.BIN, ISO 9660, a command line (`tools/dcdisc.py`)
+- [ ] FLAC (`cdfl`) audio hunks, for CD audio: in the C runtime through dr_flac or libchdr
+
+## Phase 1: analysis tools
+
+- [ ] SH-4 decoder and disassembler for the whole instruction set, FPU modes included, with tests from the SH-4 manual
+- [ ] Function discovery from the entry point: literal pools, jump tables, the call graph
+- [ ] Hardware-access scanner: every direct access to hardware registers, the tile accelerator or the store queues, by function
+- [ ] Library signature format, a matcher, and a namer that uses CRI's error strings
+
+## Phase 2: the recompiler
+
+- [ ] C emitter: delay slots, the `SR` flags, `MAC`, both FPU precisions and move sizes, store queues
+- [ ] Dispatch table for indirect jumps; hard errors with addresses for unknown targets
+- [ ] Ahead-of-time modules for code loaded at run time
+- [ ] An instruction-level reference model written from the SH-4 manual, and differential tests of the emitter against it
+
+## Phase 3: runtime core
+
+- [ ] Context, memory map with the fast RAM path, BIOS calls in C
+- [ ] Frame timing owned by the runtime; vsync and the interrupts that libraries hook
+- [ ] Headless mode with tracing, frame stepping and state queries, for tests and agents
+- [ ] Save states at frame boundaries; determinism checks
+
+## Phase 4: library replacements
+
+In the order a game needs them to reach its menus, then gameplay: system and timing, GD-ROM file system, peripherals, Kamui2 graphics, sound and ADX, backup (VMU), Sofdec. Each gets its `docs/libraries/` page and tests.
+
+## Phase 5: hardware fallback
+
+Register-level handling for what the scanner shows a game's own code doing, one documented case at a time.
+
+## Phase 6: platform features
+
+- Keyboard and mouse as first-class input, with rebinding
+- Texture dump and replacement by hash (HD texture packs)
+- Resolution, widescreen and frame-pacing hooks
+- Netcode support: GGPO integration, state hashing, a relay for players behind NAT
