@@ -8,17 +8,22 @@ Andrei started [demolition-dc-recomp](https://github.com/CodaLilitari/demolition
 
 ## Where things stand
 
-Phase 0 of the [roadmap](roadmap.md) is done; nothing else is written yet.
+Phase 0 of the [roadmap](roadmap.md) is done and phase 1 mostly; the recompiler's emitter and the runtime are not written yet.
 
 - `tools/chd.py`, `tools/gdrom.py` and `tests/test_chd_unit.py` came over from demolition-dc-recomp (its commit `4e499bd`). The CHD reader decodes the hunk map, `cdlz` and `cdzl`, restores the sync pattern and P/Q parity that chdman strips, and checks hunks against their CRC16; a sample of 17 data hunks from Demolition's disc verified. FLAC audio hunks are not decoded.
 - `tools/dcdisc.py` is the command line: `identify` (with `--known` for a game repo's hash list), `ls`, `extract`, `hashes`.
+- `recomp/sh4/isa.py`: a table-driven decoder for the whole SH-4 instruction set (209 patterns, checked for overlaps by a test), with FPU instructions rendered per `FPSCR.PR`/`SZ` mode.
+- `recomp/sh4/analysis.py` and `tools/sh4scan.py`: function discovery. Pointer and gap candidates are tentative and get rolled back if they collide with known code or data, which keeps false entries from corrupting real functions. On Demolition: 4,403 functions, one undecodable address reached.
+- `tools/hwscan.py` (with `recomp/dc/memmap.py`) and `tools/strxref.py`: hardware access by function, and strings with their references. The address classifier is strict on purpose; see its docstring for the false positives it avoids (masks, negative floats in P3, division constants).
+- What they found in Demolition is in [its code-layout notes](https://github.com/CodaLilitari/demolition-dc-recomp/blob/main/docs/code-layout.md): the game code is GCC-built and fenced between library blocks, and it drives the tile accelerator through the store queues itself.
 
 ## Open threads, roughly in order
 
-1. **SH-4 decoder and disassembler,** for the whole instruction set including the FPU's three mode bits, with tests written from the SH-4 manual. Everything else builds on it.
-2. **Function discovery** from a game's entry point, then the **hardware-access scanner**, which decides how much register-level fallback a game needs. Run both on Demolition's `1ST_READ.BIN` first.
-3. **Library signatures:** pick the format (masked byte patterns plus a hash), write the matcher, and name Demolition's Shinobi, Kamui2 and CRI functions. CRI's error strings name their own functions, which seeds the set.
-4. **The recompiler's C emitter,** then the runtime core, then the library replacements in the order Demolition needs them to boot.
+1. **The recompiler's C emitter:** one C function per discovered function, a context struct, delay slots, the `T` flag, FPU modes tracked per function, a dispatch table for indirect jumps. Generated code goes to `generated/`, never into git.
+2. **Runtime core** to run that output headless: memory with the fast RAM path, the store queues (QACR, `pref`), BIOS calls in C.
+3. **Tile-accelerator translator** (Demolition's game code needs it; see the roadmap's phase 5).
+4. **Library signatures** (format, matcher), then the library replacements in the order Demolition needs them to boot.
+5. **Better register tracking** in discovery: moves and stack slots, to resolve more of the indirect calls (600 unresolved in Demolition's game code).
 
 ## Gotchas
 

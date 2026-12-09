@@ -8,12 +8,14 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 - [x] LBA mapping across both density areas, IP.BIN, ISO 9660, a command line (`tools/dcdisc.py`)
 - [ ] FLAC (`cdfl`) audio hunks, for CD audio: in the C runtime through dr_flac or libchdr
 
-## Phase 1: analysis tools
+## Phase 1: analysis tools (mostly done)
 
-- [ ] SH-4 decoder and disassembler for the whole instruction set, FPU modes included, with tests from the SH-4 manual
-- [ ] Function discovery from the entry point: literal pools, jump tables, the call graph
-- [ ] Hardware-access scanner: every direct access to hardware registers, the tile accelerator or the store queues, by function
-- [ ] Library signature format, a matcher, and a namer that uses CRI's error strings
+- [x] SH-4 decoder and disassembler for the whole instruction set, FPU modes included, with tests from the SH-4 manual (`recomp/sh4/isa.py`)
+- [x] Function discovery from the entry point: literal pools, jump tables, the call graph, code pointers, gaps (`recomp/sh4/analysis.py`, `tools/sh4scan.py`)
+- [x] Hardware-access scanner, by function (`tools/hwscan.py`)
+- [x] A namer that uses CRI's error strings (`tools/strxref.py`)
+- [ ] Library signature format and matcher
+- [ ] Register tracking through moves and stack slots, to resolve more indirect calls
 
 ## Phase 2: the recompiler
 
@@ -35,7 +37,7 @@ In the order a game needs them to reach its menus, then gameplay: system and tim
 
 ## Phase 5: hardware fallback
 
-Register-level handling for what the scanner shows a game's own code doing, one documented case at a time.
+Register-level handling for what the scanner shows a game's own code doing, one documented case at a time. Demolition already needs one: its game code sends tile-accelerator data through the store queues, so the store queues (with QACR and `pref`) and a **tile-accelerator command translator** that turns TA parameters into GPU draw calls come early, alongside the Kamui2 replacement.
 
 ## Phase 6: platform features
 
