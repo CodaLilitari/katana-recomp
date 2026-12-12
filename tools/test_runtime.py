@@ -213,7 +213,7 @@ def check_toolchain(cc, tmp, env):
     opts = dict(KR_WATCH="8c012000,8c012020", KR_WATCH_ARGS="4", KR_CYCLES="25000", KR_TIMEOUT="10")
     result = subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/headless.py", boot,
                              "--cc", cc, "--base", "0x8c012000", "--per-file", "1", "--jobs", "2",
-                             "--scratch", tmp, "--run-timeout", "20"],
+                             "--scratch", tmp, "--discard-intermediates", "--run-timeout", "20"],
                             cwd=tmp, capture_output=True, text=True, env={**env, **opts}, timeout=180)
     log = result.stdout + result.stderr
     if result.returncode or "cycle target at virtual cycle" not in log:
@@ -225,6 +225,10 @@ def check_toolchain(cc, tmp, env):
                 for i, pr in enumerate(returns)]
     if samples != expected or not re.search(r"watch 8c012000 hits=1\b", log):
         raise RuntimeError(f"wrong synthetic entry or register sequence: {samples!r}")
+    builds = list(Path(tmp).glob("kr-headless-*"))
+    runner = "kr_headless.exe" if os.name == "nt" else "kr_headless"
+    if len(builds) != 1 or [item.name for item in builds[0].iterdir()] != [runner]:
+        raise RuntimeError("expected just the linked runner in the fresh build")
     print("SH-4 translation, link and execution test passed")
 
 

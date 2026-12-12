@@ -108,6 +108,7 @@ From the toolkit itself use `python3 -B tools/headless.py PATH/1ST_READ.BIN`. On
 ## Build and run options
 
 - Each invocation creates and prints a fresh `kr-headless-*` directory under `--scratch` or the system temporary directory. The helper checks both the supplied and resolved paths for ancestor `.git` directories and files, including submodules. It never cleans up or reuses a previous build.
+- Add `--discard-intermediates` to keep just the executable after building. The compiler still needs room for the generated C, object files and link list. They live in a fresh temporary subdirectory and are removed on normal completion or a handled compiler error. A forced stop can leave files behind. This option never examines older builds. Omit it to keep intermediate files for inspection.
 - Use `--build-only` to stop after linking. Run the printed executable directly with the same boot file and optional load address to repeat a test without rebuilding. Set `KR_DISC` to the track directory for a direct run. The helper's external deadline only applies when the helper launches the executable.
 - Use `--cc` or `CC` for a single compiler path or command name. The default is `clang` on Windows and `cc` elsewhere. The helper uses up to four compiler jobs. Set `-j 1` for a serial build.
 - `--base` sets the address for both recompilation and loading. The default is `0x8C010000`. `--per-file` sets functions per translation unit and `--overrides` takes the same CSV as `tools/recompile.py`.

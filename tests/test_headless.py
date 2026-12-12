@@ -71,6 +71,44 @@ class HeadlessTests(unittest.TestCase):
         self.assertTrue(stale.exists())
         self.assertEqual(self.binary.read_bytes(), b"\x0b\x00\x09\x00")
 
+    def test_discard_intermediates_is_limited_to_this_build(self):
+        untouched = self.parent / "kr-headless-prior"
+        untouched.mkdir()
+        keep = untouched / "objects.rsp"
+        keep.write_bytes(b"previous")
+        for options in (("--build-only",), ()):
+            def simulate(command, **kwargs):
+                result = self.simulate(command, **kwargs)
+                if "@objects.rsp" in command:
+                    output = Path(command[command.index("-o") + 1])
+                    output.write_bytes(b"runner")
+                return result
+
+            self.calls.clear()
+            self.assertEqual(self.invoke("--discard-intermediates", *options, run=simulate),
+                             0 if options else 3)
+            build_dir = self.calls[0][1]
+            run_dir = build_dir.parent
+            self.assertFalse(build_dir.exists())
+            self.assertEqual(run_dir.parent, self.parent)
+            exe, = run_dir.iterdir()
+            self.assertEqual(exe.read_bytes(), b"runner")
+            if not options:
+                self.assertEqual(self.calls[-1][0][0], exe)
+                self.assertEqual(self.calls[-1][1], run_dir)
+            self.assertEqual(keep.read_bytes(), b"previous")
+            self.assertTrue(self.binary.exists())
+
+    def test_discard_after_compiler_error(self):
+        def fail(command, **kwargs):
+            if "@objects.rsp" in command:
+                raise subprocess.CalledProcessError(7, command)
+            return self.simulate(command, **kwargs)
+
+        self.assertEqual(self.invoke("--discard-intermediates", run=fail), 7)
+        self.assertFalse(self.calls[0][1].exists())
+        self.assertTrue(self.binary.exists())
+
     def test_run_uses_load_address_disc_environment_and_deadline(self):
         tracks = self.parent / "data tracks"
         tracks.mkdir()

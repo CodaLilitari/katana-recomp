@@ -25,7 +25,7 @@ def new_build(scratch: Path) -> Path:
     return Path(tempfile.mkdtemp(prefix="kr-headless-", dir=dest))
 
 
-def build(args, work: Path, cc: Path) -> Path:
+def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     gen = work / "generated"
     env = dict(os.environ, TMPDIR=str(work), TMP=str(work), TEMP=str(work))
 
@@ -60,7 +60,7 @@ def build(args, work: Path, cc: Path) -> Path:
     # A small --per-file value can exceed the Windows command-line limit.
     objects = "".join(src.stem + ".o\n" for src in sources)
     (work / "objects.rsp").write_text(objects, encoding="utf-8")
-    exe = work / ("kr_headless.exe" if os.name == "nt" else "kr_headless")
+    exe = output_dir / ("kr_headless.exe" if os.name == "nt" else "kr_headless")
     libs = [] if os.name == "nt" else ["-lm"]
     run([cc, "@objects.rsp", *libs, "-o", exe], 90)
     return exe
@@ -91,6 +91,8 @@ def main(argv=None):
     parser.add_argument("--per-file", type=positive, default=300, help="functions per generated C file")
     parser.add_argument("--overrides", type=input_file, help="native replacement CSV for recompile.py")
     parser.add_argument("--build-only", action="store_true", help="leave the runner ready to use")
+    parser.add_argument("--discard-intermediates", action="store_true",
+                        help="only retain the runner after compiling in a fresh temporary subdirectory")
     parser.add_argument("--disc", type=Path, default=os.environ.get("KR_DISC"),
                         help="track directory containing disc.toc (default: KR_DISC)")
     parser.add_argument("--run-timeout", type=positive, help="external deadline in seconds for the run")
@@ -119,7 +121,17 @@ def main(argv=None):
     try:
         work = new_build(args.scratch or Path(tempfile.gettempdir()))
         print(f"Build directory: {work}", flush=True)
-        exe = build(args, work, Path(cc).absolute())
+        compiler = Path(cc).absolute()
+        if args.discard_intermediates:
+            # Only this invocation's temporary directory is disposable.
+            # Link directly into its fresh parent so the runner survives.
+            with tempfile.TemporaryDirectory(prefix="compile-", dir=work) as tmp:
+                directory = Path(tmp).resolve(strict=True)
+                if directory.parent != work.resolve(strict=True):
+                    raise ValueError("unexpected temporary build path")
+                exe = build(args, directory, compiler, output_dir=work)
+        else:
+            exe = build(args, work, compiler, output_dir=work)
         print(f"Built: {exe}", flush=True)
         if args.build_only:
             return 0
