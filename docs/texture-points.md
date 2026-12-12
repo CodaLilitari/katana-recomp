@@ -1,0 +1,91 @@
+# Reading a texture point
+
+The [C reader](../runtime/src/kr_texture.c) answers one question. Given
+a texture descriptor, a snapshot of memory and integer coordinates, which
+color does that texel encode? It reads the largest level and returns an
+unfiltered ARGB value. It has no dependency on a particular game.
+
+## A two-bank example
+
+For an 8 by 8 twiddled RGB texture, the first four texels occupy eight bytes.
+The V coordinate supplies the low address bit. In the runtime's 32-bit
+VRAM backing, successive four-byte groups land in different banks.
+
+| Coordinate (U, V) | Texture byte offset | Offset in the source buffer |
+| --- | ---: | ---: |
+| (0, 0) | 0 | `0x000000` |
+| (0, 1) | 2 | `0x000002` |
+| (1, 0) | 4 | `0x400000` |
+| (1, 1) | 6 | `0x400002` |
+
+This example reads the third entry. The two bytes make the little-endian
+word `0x1AB3`. The ARGB4444 layout expands it to `0x11AABB33`.
+
+```c
+#include "kr/kr_texture.h"
+#include <assert.h>
+
+static uint8_t memory[8u << 20];
+
+void check_point(void) {
+    memory[0x400000] = 0xB3;
+    memory[0x400001] = 0x1A;
+    kr_texture_source src = {.vram = memory, .vram_size = sizeof memory};
+    uint32_t argb;
+    assert(kr_texture_argb(&src, 0, 2u << 27, 1, 0, &argb) == 1);
+    assert(argb == 0x11AABB33u);
+}
+```
+
+See [the header](../runtime/include/kr/kr_texture.h) for the interface.
+The arguments after the source are a TSP instruction word, a texture
+control word from the same volume, U, V and the output pointer.
+Use a stable source buffer and supply its actual size. An unsupported
+layout, out-of-range coordinate or unavailable sample returns zero and
+leaves the output untouched. Success checks only the bytes used by this
+point. It cannot certify an entire texture or its origin.
+
+## Supported layouts
+
+| Input | Reader behavior |
+| --- | --- |
+| ARGB1555, RGB565, ARGB4444 | Linear or twiddled. Encoding 7 uses the specified 1555 fallback. |
+| 4-bit and 8-bit indexed color | Twiddled. Supply the palette as host integers and the entry count. The two low bits of `pal_ram_ctrl` select ARGB1555, RGB565, ARGB4444 or ARGB8888. |
+| Vector quantization (VQ) | Square twiddled direct color. The base points to a 2 KiB codebook, followed by indices for 2 by 2 blocks. |
+| Mipmapped textures | Largest level only. The U size sets both dimensions. VQ offsets apply to indices. The 4-bit palette table uses nibbles. |
+| YUV422 | Both luma values share U and V. Linear data uses adjacent 16-bit words. Twiddled horizontal neighbors are two words apart. |
+| Programmed stride | For a linear texture, use the low five bits of `text_control` times 32 texels. A zero or oversized row width is rejected. |
+
+The reader rejects bump maps, compressed palette or YUV layouts and
+non-square or linear VQ inputs. It does not implement blending, texture
+coordinate generation, wrap modes, filtering, depth tests or drawing.
+
+The color conversions use [System Architecture, pp. 138-150](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=138).
+Short components in twiddled storage repeat high bits. Linear RGB
+components pad with zeros. One-bit alpha always expands to all zeros
+or all ones. The YUV equations are evaluated in units of 1/32, clamped
+and truncated. Exact console rounding has not been measured.
+See [pp. 207-213](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=207)
+for size, stride, addressing and selector bits, and
+[pp. 359-361](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=359)
+for palette control and storage.
+
+## Reproduce the checks
+
+Run `python -B tools/test_runtime.py` with GCC or Clang.
+[The point tests](../tests/test_texture.c) include known offsets, palette
+banks, color expansion, the four positions of a VQ entry and truncated
+buffers. A second check packs an 8-bit palette image by recursively
+bisecting the longer side, then reads it back by interleaving coordinate
+bits. It compares 4,161,600 samples across the 64 combinations of sizes
+from 8 through 1024. The eight square cases use the documented mip offsets.
+
+[The DMA test](../tests/test_dev_dma.c) sends split synthetic YUV420
+blocks through the real [converter](yuv.md) and reads both horizontal
+neighbors and the next row from the converted YUV422 buffer. For the
+first pair, U is 0, V is 64, and the two Y values are 128 and 129. The
+expected outputs are `0xFF28D800` and `0xFF29D900`.
+
+The [texture trace](graphics-trace.md#texture-references) counts submitted
+descriptors separately. It does not sample memory or claim that a game
+uses those colors on screen.
