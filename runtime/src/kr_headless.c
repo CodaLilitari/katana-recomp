@@ -11,6 +11,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "kr/kr.h"
+#include "kr_capture.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -190,6 +191,7 @@ static void snapshot(const char *reason, int status) {
             (unsigned long long)(kr_cycles / KR_FRAME_CYCLES), ctx.pr, kr_get_sr(&ctx));
     kr_trace_devices();
     kr_trace_sq_summary();
+    if (!status && !kr_capture_report()) status = 4;
     for (unsigned i = 1; i <= watch_count; i++) {
         fprintf(stderr, "katana-recomp: watch %08x hits=%llu first=%llu last=%llu first_pr=%08x last_pr=%08x\n",
                 watches[i].address, (unsigned long long)watches[i].count,
@@ -252,6 +254,18 @@ int main(int argc, char **argv) {
     if (!parse_vectors(getenv("KR_WATCH_VEC"))) {
         fprintf(stderr, "katana-recomp: invalid KR_WATCH_VEC (expected watched PC and RAM address or r4+offset)\n");
         return 2;
+    }
+    uint64_t request = 0, rgb = 0;
+    const char *pick = getenv("KR_PREVIEW_REQUEST");
+    if (!parse_limit(pick, UINT32_MAX, &request) || (pick && !request) ||
+        !parse_limit(getenv("KR_PREVIEW_RGB"), 1, &rgb) || (rgb && !request)) {
+        fprintf(stderr, "katana-recomp: invalid KR_PREVIEW_REQUEST (positive decimal) "
+                        "or KR_PREVIEW_RGB (0 or 1, needs a request)\n");
+        return 2;
+    }
+    if (!kr_capture_configure((uint32_t)request, (int)rgb)) {
+        fprintf(stderr, "katana-recomp: cannot allocate preview recorder\n");
+        return 1;
     }
     if (seconds) deadline_ms = monotonic_ms() + seconds * 1000u;
 #endif

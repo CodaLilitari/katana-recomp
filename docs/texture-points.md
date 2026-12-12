@@ -61,7 +61,7 @@ non-square or linear VQ inputs. It requires the default memory bank
 position, and VQ requires little-endian codebook and index data. See
 [`TEXT_CONTROL`, p. 357](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=357)
 for these fields and the stride range of 32 through 992 texels. It does not implement blending, texture
-coordinate generation, wrap modes, filtering, depth tests or drawing.
+coordinate generation, wrap modes, filtering, depth tests or drawing. The [software preview](preview.md#from-the-fifo-to-the-image) uses this point reader beneath its UV and filtering code.
 
 The color conversions use [System Architecture, pp. 138-150](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=138).
 Short components in twiddled storage repeat high bits. Linear RGB

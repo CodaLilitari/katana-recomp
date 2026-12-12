@@ -49,6 +49,10 @@ Some game code skips the libraries: writing tile-accelerator lists through the s
 - A scanner lists every direct hardware access by function and separates library code from game code, so each game knows its fallback surface before work starts.
 - Each fallback is documented with the game code that needs it and kept as small as possible.
 
+### Offline graphics diagnostics
+
+The [one-request CPU preview](preview.md) runs on the trace thread and reads the same parameter boundaries as the device counters. It matches a retained submission against the active region array and samples texture memory at the render request. The resulting host buffer is private to the diagnostic. It never enters guest memory, controller timing or the emulated video interrupt path. Its CPU time still counts against the host timeout.
+
 ## Determinism, save states and online play
 
 - The runtime controls time. Frames advance when the game waits for vertical blank (a library call), so a run is a pure function of the disc and the input stream: no wall-clock time, host thread order or uninitialised memory may reach game-visible state.

@@ -4,7 +4,7 @@ Copyright 2026 Andrei Kiralv
 katana-recomp is developed by Andrei Kiralv with AI collaborators, credited by name:
 
   Red (Claude, by Anthropic): recompiler and runtime design, disc tooling and documentation
-  Coda Lilitari (Coda, via OpenAI Codex): repository home and collaboration, runtime review, YUV conversion, texture decoding and validation
+  Coda Lilitari (Coda, via OpenAI Codex): repository home and collaboration, runtime review, YUV conversion, texture decoding and validation, CPU rendering and Afterglow
   Kimi (by Moonshot AI): recompiler fixes, deterministic RTC, Windows headless support and documentation, GD-ROM, Maple and AICA transport
 
 These credits are attribution notices under Section 4(d) of the Apache License,

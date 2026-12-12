@@ -51,7 +51,9 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 - [x] [Trace guest store-queue destinations and TA parameters](graphics-trace.md), including split blocks, list completion and nonfinite polygon coordinates
 - [x] [Count texture references](graphics-trace.md#texture-references) by raw base, format and layout, and distinguish repeated XY positions from other zero-area candidates
 - [x] [Read one unfiltered texture point](texture-points.md) from a supplied VRAM buffer and validate the YUV converter through the same memory mapping
-- [ ] Verify geometry, texture references and material state against a renderer
+- [x] [Preview a selected submission](preview.md) with a bounded CPU renderer and verify the RGB digest of a synthetic scene
+- [ ] Verify geometry, texture references, sampling and material state against independent hardware captures
+- [ ] Implement and validate guest framebuffer writes and real-time presentation
 
 ## Phase 6: platform features
 

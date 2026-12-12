@@ -13,6 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ("core", "dev", "bios", "disc", "aica", "maple")
+PREVIEW = ("texture", "sample", "geometry", "material", "scene", "raster", "capture")
 SUITES = {
     "aica": ("aica",),
     "maple": ("maple",),
@@ -25,7 +26,12 @@ SUITES = {
     "integer": CORE,
     "disc_audio": CORE,
     "resume": CORE,
-    "trace": (*CORE, "texture", "headless"),
+    "sample": (*CORE, "texture", "sample"),
+    "scene": ("scene",),
+    "geometry": ("geometry",),
+    "material": ("material",),
+    "raster": (*CORE, "texture", "sample", "geometry", "material", "raster"),
+    "trace": (*CORE, *PREVIEW, "headless"),
 }
 
 
@@ -109,10 +115,61 @@ def check_trace(exe, tmp, env):
     for invalid in ("8C010001", "8C010000,", "8C010000,8c010000", "X", "8C01",
                     ",".join(f"{i * 2:08x}" for i in range(33))):
         check(2, "invalid KR_WATCH", KR_WATCH=invalid)
+    check_preview(exe, image, tmp, env)
     check(1, "could not open the disc", KR_DISC=str(Path(tmp) / "missing"))
     image.write_bytes(b"")
     check(1, "empty, unreadable or oversized")
     print("Headless trace tests passed")
+
+
+def check_preview(exe, image, tmp, env):
+    def run(status, **opts):
+        settings = dict(env, KR_FIXTURE_PREVIEW="1", KR_CYCLES="10000")
+        settings.update(opts)
+        p = subprocess.run([exe, image], cwd=tmp, env=settings, capture_output=True, timeout=10)
+        trace = p.stderr.decode("utf-8").splitlines()
+        if p.returncode != status or (p.stdout and (status or opts.get("KR_PREVIEW_RGB") != "1")):
+            raise RuntimeError(f"unexpected preview {p.returncode}, {len(p.stdout)} bytes: {trace}")
+        return trace, p.stdout
+
+    plain, _ = run(0)
+    if any("preview " in line for line in plain):
+        raise RuntimeError("preview should be opt-in")
+    for request, color in (("1", b"\x0a\x1a\x0d"), ("2", b"\x00\xff\x00")):
+        rgb = color * 1024
+        digest = 14695981039346656037
+        for byte in rgb:
+            digest = ((digest ^ byte) * 1099511628211) & 0xffffffffffffffff
+        trace, data = run(0, KR_PREVIEW_REQUEST=request, KR_PREVIEW_RGB="1")
+        if data != b"P6\n32 32\n255\n" + rgb or trace != run(0, KR_PREVIEW_REQUEST=request)[0]:
+            raise RuntimeError(f"incorrect binary output for request {request}: {trace}")
+        rows = [line for line in trace if line.startswith("katana-recomp: preview ")]
+        if (len(rows) != 1 or f"request={request} " not in rows[0] or
+                "triangles=4 sprites=1 " not in rows[0] or
+                f"alpha_fail={1024 if request == '1' else 0} " not in rows[0] or
+                not rows[0].endswith(f"touched=1024 nonblack=1024 rgb_fnv64={digest:016x}") or
+                [line for line in trace if line != rows[0]] != plain):
+            raise RuntimeError(f"preview changed the trace or reported incorrect counts: {trace}")
+    for opts, reason in ((dict(KR_PREVIEW_REQUEST="3"), "not_reached"),
+                         (dict(KR_PREVIEW_REQUEST="1", KR_FIXTURE_BAD_GRID="1"), "tile_grid"),
+                         (dict(KR_PREVIEW_REQUEST="1", KR_FIXTURE_PARTIAL="1"), "invalid_parameter")):
+        lines, _ = run(4, KR_PREVIEW_RGB="1", **opts)
+        if not any(line.endswith(f" error={reason}") for line in lines):
+            raise RuntimeError(f"wrong preview error: {lines}")
+    for value in ("", "0", "4294967296", "-1", "1s"):
+        run(2, KR_PREVIEW_REQUEST=value)
+    run(2, KR_PREVIEW_RGB="1")
+    run(2, KR_PREVIEW_REQUEST="1", KR_PREVIEW_RGB="2")
+    if os.name == "posix":
+        read, write = os.pipe()
+        os.close(read)
+        with os.fdopen(write, "wb") as closed:
+            settings = dict(env, KR_FIXTURE_PREVIEW="1", KR_CYCLES="10000",
+                            KR_PREVIEW_REQUEST="1", KR_PREVIEW_RGB="1")
+            result = subprocess.run([exe, image], cwd=tmp, env=settings, stdout=closed,
+                                    stderr=subprocess.PIPE, timeout=10)
+        if result.returncode != 4 or b"error=output" not in result.stderr:
+            raise RuntimeError("closed preview pipe was not reported")
 
 
 def check_toolchain(cc, tmp, env):
@@ -158,7 +215,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc", default=os.environ.get("CC", "clang" if os.name == "nt" else "cc"))
     args = parser.parse_args()
-    flags = ["-std=c11", "-O1", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", "-I", ROOT / "runtime/include"]
+    flags = ["-std=c11", "-O1", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
+             "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src"]
     if os.name == "nt":
         flags.append("-D_CRT_SECURE_NO_WARNINGS")
     with tempfile.TemporaryDirectory(prefix="kr-tests-") as tmp:
@@ -206,6 +264,11 @@ def main():
             else:
                 subprocess.run([exe], check=True, cwd=tmp, env=env, timeout=15)
         check_toolchain(args.cc, tmp, env)
+        # Run the full synthetic scene and pin the decoded RGB, independent
+        # of host-specific PNG compression or stdout redirection.
+        subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/preview.py", "demo", "--cc", args.cc],
+                       env=env, check=True, timeout=160, stdout=subprocess.PIPE)
+        print("Afterglow preview tests passed")
 
 
 if __name__ == "__main__":

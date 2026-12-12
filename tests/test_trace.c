@@ -118,6 +118,7 @@ static void texture_fixture(kr_ctx *c) {
     /* A reset between the halves must discard both texture fields. */
     header(c, 0x800000E8u, 0xFFFFFFFFu, 0xFFFFFFFFu);
     kr_write32(c, LIST_CONT, 0x80000000u);
+    assert(!(kr_read32(c, LIST_CONT) & 0x80000000u));
     header(c, 0x800000E8u, 0xFFFFFFFFu, 0xFFFFFFFFu);
 }
 
@@ -224,6 +225,7 @@ static void geometry_fixture(kr_ctx *c) {
     point(c, VERTEX, 0, 0, 1);
     send_block(c, LAST, 0);
     kr_write32(c, LIST_CONT, 0x80000000u);
+    assert(!(kr_read32(c, LIST_CONT) & 0x80000000u));
     send_block(c, 0x82000018u, 0);
     point(c, VERTEX, 0, 0, 1);
     point(c, VERTEX, 1, 0, 1);
@@ -248,7 +250,52 @@ static void sq_fixture(kr_ctx *c) {
     kr_pref_at(c, 0xE0000020u, 0x8C011000u);
 }
 
+static void preview_block(kr_ctx *c, const uint32_t data[8]) {
+    for (unsigned i = 0; i < 8; i++) kr_write32(c, SQ0 + i * 4, data[i]);
+    kr_pref(c, SQ0);
+}
+
+static void preview_fixture(kr_ctx *c) {
+    const uint32_t region[] = {0x80000000, 0x2000, 0x80000000, 0x80000000, 0x80000000,
+                               getenv("KR_FIXTURE_BAD_GRID") ? 0x2520u : 0x2020u};
+    for (unsigned i = 0; i < 6; i++) kr_write32(c, 0xA5001000u + i * 4, region[i]);
+    kr_write32(c, 0xFF000038u, 0x10);
+    kr_write32(c, 0x005F802Cu, 0x1000);
+    kr_write32(c, 0x005F807Cu, 1u << 21); /* six-word regions */
+    kr_write32(c, 0x005F8068u, 31u << 16);
+    kr_write32(c, 0x005F806Cu, 31u << 16);
+    kr_write32(c, 0x005F8124u, 0x2000);
+    kr_write32(c, 0x005F813Cu, getenv("KR_FIXTURE_BAD_GRID") ? 40u : 0u);
+    kr_write32(c, 0x005F8140u, 0x10001); /* opaque and punch, 32 bytes each */
+    kr_write32(c, LIST_INIT, 0x80000000u);
+    preview_block(c, (uint32_t[8]){0x80000000, 0xe0000000, 0x20900000});
+    uint32_t edge = kr_f_bits(32), q = kr_f_bits(1);
+    for (unsigned i = 0; i < 4; i++)
+        preview_block(c, (uint32_t[8]){i == 3 ? LAST : VERTEX, (i & 1) ? edge : 0,
+                      (i & 2) ? edge : 0, q, 0, 0, 0xff0a1a0d});
+    preview_block(c, (uint32_t[8]){0});
+    /* The green sprite has alpha zero. Only the second request accepts it. */
+    preview_block(c, (uint32_t[8]){0xa4000000, 0, 0x20900000, 0, 0x0000ff00});
+    q = kr_f_bits(2);
+    preview_block(c, (uint32_t[8]){LAST, 0, 0, q, edge, 0, q, edge});
+    preview_block(c, (uint32_t[8]){edge, q, 0, edge});
+    preview_block(c, (uint32_t[8]){0});
+    if (!getenv("KR_FIXTURE_PARTIAL")) {
+        /* The most recent list is not the one selected by REGION_BASE. */
+        kr_write32(c, 0x005F8124u, 0x4000);
+        kr_write32(c, LIST_INIT, 0x80000000u);
+    }
+    preview_block(c, (uint32_t[8]){0x8000002c}); /* incomplete 64-byte header */
+    uint32_t before = kr_read32(c, STATUS);
+    kr_write32(c, 0x005F8014u, 1);
+    kr_write32(c, 0x005F811Cu, 0);
+    kr_write32(c, 0x005F8014u, 1);
+    assert(kr_read32(c, STATUS) == before);
+    for (unsigned i = 0; i < 6; i++) assert(kr_read32(c, 0xA5001000u + i * 4) == region[i]);
+}
+
 static void start(kr_ctx *c) {
+    if (getenv("KR_FIXTURE_PREVIEW")) preview_fixture(c);
     if (getenv("KR_FIXTURE_SQ")) sq_fixture(c);
     if (getenv("KR_FIXTURE_TA")) ta_fixture(c);
     if (getenv("KR_FIXTURE_TEXTURE")) texture_fixture(c);

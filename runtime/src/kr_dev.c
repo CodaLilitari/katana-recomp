@@ -21,6 +21,7 @@
 #include "kr/kr_aica.h"
 #include "kr/kr_maple.h"
 #include "kr/kr_texture.h"
+#include "kr_capture.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -84,6 +85,9 @@ uint32_t kr_vram64_to_32(uint32_t off);
 #define TA_YUV_TEX_BASE 0x005F8148u
 #define TA_YUV_TEX_CTRL 0x005F814Cu
 #define TA_YUV_TEX_CNT  0x005F8150u
+#define PVR_TA_OL_BASE 0x005F8124u
+#define PVR_TA_GLOB_TILE_CLIP 0x005F813Cu
+#define PVR_TA_ALLOC_CTRL 0x005F8140u
 #define PVR_TA_LIST_INIT 0x005F8144u
 #define PVR_TA_LIST_CONT 0x005F8160u
 #define RTC_HIGH 0x00710000u
@@ -426,7 +430,13 @@ static void trace_polygon_vertex(uint32_t pcw) {
     if (pcw & (1u << 28)) finish_strip(1);
 }
 
+/* Record from the same boundaries as the interrupt and counter logic.
+ * With no preview requested the tracker still retains no block payloads. */
+static uint32_t packet[16];
+static unsigned packet_words;
+
 static void trace_parameter(void) {
+    if (kr_capture) kr_scene_submit(kr_capture, packet, packet_words, ta.open ? ta.list : 0);
     uint32_t pcw = stats.first_word;
     if (pcw >> 29 != 7 && strip.length) finish_strip(0);
     switch (pcw >> 29) {
@@ -474,6 +484,7 @@ static void trace_parameter(void) {
 
 void kr_ta_reset(void) {
 #ifdef KR_TRACE
+    if (kr_capture && (ta.skip || ta.open)) kr_scene_submit(kr_capture, NULL, 0, 0);
     if (ta.skip) stats.partial++;
     stats.has_vertices = stats.polygon = 0;
     finish_strip(0);
@@ -483,6 +494,12 @@ void kr_ta_reset(void) {
 
 void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
     (void)c;
+#ifdef KR_TRACE
+    if (kr_capture) {
+        memcpy(packet + (ta.skip ? 8 : 0), d, 8 * sizeof *d);
+        packet_words = ta.skip ? 16 : 8;
+    }
+#endif
     if (ta.skip) {
         ta.skip = 0;
         trace_parameter();
@@ -694,6 +711,7 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
         return 1;
     }
     case PVR_TA_LIST_INIT:
+    case PVR_TA_LIST_CONT:                           /* System Architecture p. 366 */
         *v = reg(p) & 0x7FFFFFFFu;                   /* initialisation completes at once */
         return 1;
     case SB_ISTNRM:
@@ -723,6 +741,9 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
     if (p >= 0x00800000u && p < 0x00A00000u &&
         kr_aica_write(p - 0x00800000u, size, v)) return 1;
     if (size != 4) return 0;
+#ifdef KR_TRACE
+    if (kr_capture && (p == 0x005F811Cu || p == 0x005F8080u)) kr_capture_write(p, v);
+#endif
     switch (p) {
     case TA_YUV_TEX_BASE:
         set_reg(p, v & 0x00FFFFF8u);
@@ -747,13 +768,23 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
         return 1;
     case PVR_STARTRENDER:
         COUNT_EVENT(render_requests);
+#ifdef KR_TRACE
+        if (kr_capture) kr_capture_render(render_requests, ta.skip || ta.open);
+#endif
         render_done_at = kr_cycles + CYCLES_PER_FRAME / 4;
         if (render_done_at < kr_next_event) kr_next_event = render_done_at;
         return 1;
     case PVR_TA_LIST_INIT:
     case PVR_TA_LIST_CONT:
         set_reg(p, v);
-        if (v & 0x80000000u) kr_ta_reset();
+        if (v & 0x80000000u) {
+            kr_ta_reset();
+#ifdef KR_TRACE
+            if (kr_capture)
+                kr_scene_begin(kr_capture, p == PVR_TA_LIST_CONT, reg(PVR_TA_OL_BASE),
+                               reg(PVR_TA_GLOB_TILE_CLIP), reg(PVR_TA_ALLOC_CTRL));
+#endif
+        }
         return 1;
     }
     if (p >= SB_IML2NRM && p <= SB_IML6NRM + 8) {   /* interrupt masks changed: re-check delivery */

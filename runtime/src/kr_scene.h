@@ -1,0 +1,30 @@
+/* Private scene recorder for the opt-in TA preview.
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#ifndef KR_SCENE_H
+#define KR_SCENE_H
+
+#include "kr_preview.h"
+
+typedef struct kr_recorder kr_recorder;
+
+kr_recorder *kr_recorder_create(void);
+void kr_recorder_free(kr_recorder *r);
+
+/* INIT replaces the recording keyed by OL. CONT adds a segment to the
+ * current recording. Latch OL, GLOB_TILE_CLIP and ALLOC_CTRL at both. */
+void kr_scene_begin(kr_recorder *r, int continuation, uint32_t ol, uint32_t glob,
+                    uint32_t alloc);
+
+/* Submit one complete parameter (8 or 16 host words) and its latched list.
+ * Pass NULL to invalidate the recording on an interrupted split packet. */
+void kr_scene_submit(kr_recorder *r, const uint32_t *data, unsigned count, unsigned list);
+
+/* Read the region array from linear 32-bit VRAM. The returned view belongs
+ * to r and is valid until the next recorder call. If supplied, *error is
+ * NULL on success, a static diagnostic on failure. */
+const kr_scene *kr_scene_select(kr_recorder *r, const uint8_t *vram, size_t bytes,
+                                uint32_t region_base, uint32_t param_cfg,
+                                uint32_t isp_feed, const char **error);
+
+#endif

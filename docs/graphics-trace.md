@@ -1,6 +1,6 @@
 # Reading a graphics trace
 
-A headless run can answer three separate questions. Which memory did the CPU write? How did the tile accelerator frame those commands? Did the guest ask to start rendering? None of these observations establishes a displayed image.
+A headless run can answer three separate questions. Which memory did the CPU write? How did the tile accelerator frame those commands? Did the guest ask to start rendering? For a visual check, [preview one render request](preview.md) and compare its geometry counts and RGB digest separately. Neither method tests live display output.
 
 ## Operand cache RAM
 

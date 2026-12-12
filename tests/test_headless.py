@@ -41,6 +41,12 @@ class HeadlessTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()), redirect_stderr(self.errors):
             return headless.main([*self.args, *options])
 
+    def test_no_binary_output_mixed_into_build_log(self):
+        with self.assertRaises(SystemExit):
+            self.invoke(KR_PREVIEW_REQUEST="1", KR_PREVIEW_RGB="01")
+        self.assertIn("preview.py capture", self.errors.getvalue())
+        self.assertEqual(self.calls, [])
+
     def test_fresh_builds_no_cleanup_or_execution(self):
         compiler = self.parent / "compiler path" / "clang"
         self.assertEqual(self.invoke("--build-only", "-j", "1", "--cc", str(compiler), CC="other"), 0)

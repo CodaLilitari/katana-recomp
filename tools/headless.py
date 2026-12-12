@@ -102,6 +102,8 @@ def main(argv=None):
         parser.error(f"compiler not found: {args.cc!r}. Set --cc to the path of GCC or Clang")
     env = os.environ.copy()
     if not args.build_only:
+        if env.get("KR_PREVIEW_RGB", "").lstrip("0") == "1":
+            parser.error("use --build-only and tools/preview.py capture for binary preview output")
         if args.disc:
             tracks = args.disc.resolve()
             if not (tracks / "disc.toc").is_file():

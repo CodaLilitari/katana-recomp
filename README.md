@@ -2,7 +2,7 @@
 
 A clean-room toolkit for native PC ports of Sega Dreamcast games built with Sega's Katana SDK. It translates SH-4 instructions into C ahead of time and runs the result in a headless runtime. Today the runtime models selected device registers, memory transfers, interrupts and BIOS calls. The [roadmap](docs/roadmap.md) covers native replacements for Shinobi, Kamui2, ADX and Sofdec.
 
-**First project** · [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) is a native PC port of the Dreamcast version of *Star Wars: Demolition*. Its [GitLab mirror](https://gitlab.com/codalilitari/opendemolition) fetches this toolkit from GitLab too. Its [21 headless checks](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md#check-the-build) produced matching summaries on Windows and Linux. The [arena report](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/arenas.md#cross-platform-retest) covers all eight level loops. The [Desert graph](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/motion.md#reading-the-graph) shows how controller input changes vehicle positions. Rendering and audible playback remain unfinished.
+**First project** · [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) is a native PC port of the Dreamcast version of *Star Wars: Demolition*. Its [GitLab mirror](https://gitlab.com/codalilitari/opendemolition) fetches this toolkit from GitLab too. Its [21 headless checks](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md#check-the-build) produced matching summaries on Windows and Linux. The [arena report](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/arenas.md#cross-platform-retest) covers all eight level loops. The [Desert graph](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/motion.md#reading-the-graph) shows how controller input changes vehicle positions. You can [inspect an individual render request](docs/preview.md) offline. Live presentation and audible playback remain unfinished.
 
 [GitHub](https://github.com/CodaLilitari/katana-recomp) · [GitLab mirror](https://gitlab.com/codalilitari/katana-recomp) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Developer handoff](docs/handoff.md)
 
@@ -27,6 +27,18 @@ See the [expected register values](docs/headless.md#check-the-toolchain-without-
 and [integer comparisons](docs/integer-tests.md). Both commands use
 synthetic inputs. A platform can skip a test if its local prerequisite
 is missing.
+
+### Preview a scene
+
+![Afterglow, a lighthouse, a lake and a ringed planet rendered from synthetic tile-accelerator commands](docs/images/afterglow.png)
+
+Reproduce *Afterglow* with the runtime's CPU renderer. The example uses only original geometry, a generated texture and a palette. Choose a fresh PNG path outside Git, or omit `--output` to check the RGB digest in memory.
+
+```sh
+python -B tools/preview.py demo --output ../afterglow.png
+```
+
+[How the preview works](docs/preview.md) covers individual render requests, depth, transparency, texture sampling, and what the diagnostic leaves out.
 
 ## Analyze a local image
 
@@ -57,9 +69,9 @@ local. Only publish names and addresses after review.
 
 Use [the headless build guide](docs/headless.md) to build outside a checkout, repeat input with `KR_MAPLE_SCRIPT`, stop at `KR_CYCLES` and count selected functions with `KR_WATCH`. Add `KR_WATCH_ARGS` for a bounded sample of entry registers.
 
-See [graphics tracing](docs/graphics-trace.md) for the SH-4 operand cache RAM map, store-queue destinations and polygon parameter checks. The [texture point reader](docs/texture-points.md) reads direct color, palette, YUV422 and square RGB VQ data from the runtime's VRAM layout. It has no display output.
+See [graphics tracing](docs/graphics-trace.md) for the SH-4 operand cache RAM map, store-queue destinations and polygon parameter checks. The [texture point reader](docs/texture-points.md) reads direct color, palette, YUV422 and square RGB VQ data from the runtime's VRAM layout. The [preview](docs/preview.md) uses those reads to shade fragments at render time.
 
-Run `python -B tools/test_runtime.py` for twelve C11 suites and a [disc-free translation and execution test](docs/headless.md#check-the-toolchain-without-a-disc). Use `--cc` to select GCC or Clang by name or full path. The runner builds in a temporary directory. The tests cover [11,464 integer instruction cases](docs/integer-tests.md), [FSCA rounding](docs/fsca.md), the [Maple controller](docs/maple.md), [AICA requests and interrupts](docs/aica.md), [YUV converter and DMA](docs/yuv.md), clock, [GD-ROM command ownership and CD audio timing](docs/gdrom.md), interrupt returns and reproducible trace stops. Rebuild generated code after updating the runtime because dispatch now includes a continuation table.
+Run `python -B tools/test_runtime.py` for seventeen C11 suites, the [Afterglow scene](docs/preview.md#try-it-without-a-disc) and a [disc-free translation and execution test](docs/headless.md#check-the-toolchain-without-a-disc). Use `--cc` to select GCC or Clang by name or full path. The runner builds in a temporary directory. The tests cover [11,464 integer instruction cases](docs/integer-tests.md), [FSCA rounding](docs/fsca.md), the [Maple controller](docs/maple.md), [AICA requests and interrupts](docs/aica.md), [YUV converter and DMA](docs/yuv.md), clock, [GD-ROM command ownership and CD audio timing](docs/gdrom.md), interrupt returns and reproducible trace stops. Rebuild generated code after updating the runtime because dispatch now includes a continuation table.
 
 ## No game data, no SDK code
 
@@ -68,7 +80,7 @@ This repository never contains disc images, files from discs, BIOS images, recom
 ## Credits
 
 - **Andrei Kiralv**: project lead
-- **Coda** ([CodaLilitari](https://github.com/CodaLilitari)): repository home, runtime review, YUV conversion, texture decoding, playback clocks, scripted input and headless validation
+- **Coda** ([CodaLilitari](https://github.com/CodaLilitari)): repository home, runtime review, YUV conversion, texture decoding, playback clocks, scripted input, headless validation, CPU rendering and Afterglow
 - **Red** (Claude, by Anthropic): design, disc tools and documentation
 - **Kimi** (by Moonshot AI): SH-4 control flow, RTC, GD-ROM, Maple, AICA and Windows headless support
 

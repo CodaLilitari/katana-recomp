@@ -130,6 +130,8 @@ Trace builds provide the following controls. They use virtual time for input and
 | `KR_WATCH_VEC` | At a watched entry, sample three aligned words from main RAM at an absolute address or R4 plus an offset. See below. Disabled by default. |
 | `KR_MAPLE_SCRIPT` | [Timed port A button changes](maple.md). For example, `90:0008,96:0000` holds Start on frames 90 through 95. |
 | `KR_TEX_PROBE` | Set to `1` for [three point reads per texture reference](texture-points.md#probe-live-memory). The default `0` skips these reads. |
+| `KR_PREVIEW_REQUEST` | Select a single [render request](preview.md) by its 1-based number for counters and a fingerprint. Omitted by default. |
+| `KR_PREVIEW_RGB` | Set to 1 on a runner with a preview request to add binary P6 on stdout. Use [the capture helper](preview.md#use-your-own-trace-build) for a verified local PNG. |
 | `KR_LOG_SQ` | When set, summarize [store-queue destinations](graphics-trace.md) by guest instruction and address window. Check the untracked count. |
 | `KR_LOG_GDROM` | When set with a disc, trace the drive calls and sector transfers to standard error. |
 | `KR_ABORT_ON_MENU` | When set, stop on a request to return to the console system menu or reset. This is separate from entering a game's menu. |
@@ -157,4 +159,4 @@ Source numbers start at zero in list order. The trace reports the first 1,024 hi
 
 ### Exit status
 
-A cycle target returns 0. Check the reported cycle, counts and input observations before interpreting it as progress. Bad watch lists or diagnostic limits return 2. Missing requested disc data at startup or a bad boot image returns 1. The headless fixture in `tests/test_trace.c` exercises two colliding entries, an unvisited entry, reproducibility and error handling through `tools/test_runtime.py`.
+A cycle target returns 0 unless a requested [preview](preview.md#runner-interface) fails, which returns 4. Check the reported cycle, counts and input observations before interpreting it as progress. Bad watch lists or diagnostic limits return 2. Missing requested disc data at startup or a bad boot image returns 1. The headless fixture in `tests/test_trace.c` exercises two colliding entries, an unvisited entry, reproducibility and error handling through `tools/test_runtime.py`.
