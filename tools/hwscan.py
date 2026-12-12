@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """List the hardware a Dreamcast executable's code touches directly, by function. Read-only.
 
-    python tools/hwscan.py 1ST_READ.BIN                    # summary by hardware block
-    python tools/hwscan.py 1ST_READ.BIN --names names.csv  # also label functions (entry,name)
-    python tools/hwscan.py 1ST_READ.BIN --tsv hw.tsv       # every site (keep local)
+    python -B tools/hwscan.py ../dc-work/boot/1ST_READ.BIN                    # summary by hardware block
+    python -B tools/hwscan.py ../dc-work/boot/1ST_READ.BIN --names ../dc-work/names.csv  # also label functions (entry,name)
+    python -B tools/hwscan.py ../dc-work/boot/1ST_READ.BIN --tsv ../dc-work/hardware.tsv       # every site (keep local)
 
 A "site" is an instruction that loads a hardware address from a literal pool
 (or an instruction such as `pref` and `movca.l` that only makes sense on
@@ -22,7 +22,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from recomp.dc.memmap import classify  # noqa: E402
-from recomp.sh4.analysis import Binary, discover  # noqa: E402
+from recomp.sh4.analysis import discover  # noqa: E402
+from recomp.sh4.files import check_outputs, read_image  # noqa: E402
 
 
 def scan(an):
@@ -52,8 +53,12 @@ def main() -> int:
     p.add_argument("--names", help="CSV of entry,name to label functions")
     p.add_argument("--tsv", help="write every site here")
     args = p.parse_args()
-    data = open(args.binary, "rb").read()
-    an = discover(Binary(data, args.base), [args.base])
+    try:
+        check_outputs([args.binary, args.names], [args.tsv])
+        b = read_image(args.binary, args.base)
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
+    an = discover(b, [args.base])
     names = {}
     if args.names:
         with open(args.names, newline="", encoding="utf-8") as f:

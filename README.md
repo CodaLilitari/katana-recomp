@@ -1,6 +1,6 @@
 # katana-recomp
 
-A clean-room toolkit for native PC ports of Sega Dreamcast games built on Sega's Katana SDK. It recompiles a game's own SH-4 code into C ahead of time and replaces the SDK's libraries (Shinobi, Kamui2, CRI's ADX and Sofdec) with native code, so the game runs as a PC program rather than on an emulated console. Register-level handling of the hardware is kept only for what a game's own code does directly.
+A clean-room toolkit for native PC ports of Sega Dreamcast games built with Sega's Katana SDK. It translates SH-4 instructions into C ahead of time and runs the result in a headless runtime. Today the runtime models selected device registers, memory transfers, interrupts and BIOS calls. The [roadmap](docs/roadmap.md) covers native replacements for Shinobi, Kamui2, ADX and Sofdec.
 
 **First project** · [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) is a native PC port of the Dreamcast version of *Star Wars: Demolition*. Its [GitLab mirror](https://gitlab.com/codalilitari/opendemolition) fetches this toolkit from GitLab too. Its [21 headless checks](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md#check-the-build) produced matching summaries on Windows and Linux. The [arena report](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/arenas.md#cross-platform-retest) covers all eight level loops. The [Desert graph](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/motion.md#reading-the-graph) shows how controller input changes vehicle positions. Rendering and audible playback remain unfinished.
 
@@ -13,21 +13,43 @@ A clean-room toolkit for native PC ports of Sega Dreamcast games built on Sega's
 - **Reusable.** Most Katana games link the same libraries, so the replacements and the signature sets that find them carry over from game to game.
 - **Built for features.** The library boundary is where HD texture packs, keyboard and mouse, widescreen and online play hook in.
 
-## Tools so far
+## Try the toolkit without a disc
 
-Use Python 3.10+ and fresh destinations outside the checkout. The tools open game images read-only. Use trusted [GDI descriptors](docs/chd.md#gdi-track-boundaries) because they supply local track paths. Only `cdfl` hunks require [a local libFLAC library](docs/chd.md).
+Run these from the toolkit root with Python 3.10 or newer. The first
+command uses the Python standard library. The second needs a C11 compiler.
 
-```
-python tools/dcdisc.py identify game.chd [--known path/to/known-files.json]
-python tools/dcdisc.py extract game.chd ../dc-work/boot /1ST_READ.BIN
-python tools/dcdisc.py tracks game.chd ../dc-work/tracks --require-cdfl
-python tools/sh4scan.py ../dc-work/boot/1ST_READ.BIN              # find functions; --dis ADDR to disassemble
-python tools/hwscan.py ../dc-work/boot/1ST_READ.BIN               # hardware touched directly, by function
-python tools/strxref.py ../dc-work/boot/1ST_READ.BIN --names n.csv  # strings, cross-references, CRI names
-python -m unittest discover tests
+```sh
+python -B -m unittest discover tests
+python -B tools/test_runtime.py
 ```
 
-Output from `sh4scan`, `hwscan` and `strxref` describes a game's code: keep it local, except names and addresses.
+See the [expected register values](docs/headless.md#check-the-toolchain-without-a-disc)
+and [integer comparisons](docs/integer-tests.md). Both commands use
+synthetic inputs. A platform can skip a test if its local prerequisite
+is missing.
+
+## Analyze a local image
+
+Use a fresh directory outside the checkout. In these examples the image
+is already in `../dc-work`. The tools open game images read-only. Use
+trusted [GDI descriptors](docs/chd.md#gdi-track-boundaries) because they
+supply local track paths. Only `cdfl` hunks require a
+[local libFLAC library](docs/chd.md).
+
+```sh
+python -B tools/dcdisc.py identify ../dc-work/game.chd
+python -B tools/dcdisc.py extract ../dc-work/game.chd ../dc-work/boot /1ST_READ.BIN
+python -B tools/dcdisc.py tracks ../dc-work/game.chd ../dc-work/tracks --require-cdfl
+python -B tools/sh4scan.py ../dc-work/boot/1ST_READ.BIN --json ../dc-work/functions.json
+python -B tools/strxref.py ../dc-work/boot/1ST_READ.BIN --names ../dc-work/names.csv
+python -B tools/hwscan.py ../dc-work/boot/1ST_READ.BIN --names ../dc-work/names.csv --tsv ../dc-work/hardware.tsv
+```
+
+The three analysis commands produce a function list, candidate names
+from strings and a hardware-access table. `strxref` **writes** the CSV.
+`hwscan` **reads** it to label the sites. The [file guide](docs/headless.md#keeping-inputs-and-outputs-separate)
+explains which outputs can be replaced. Keep reports and generated code
+local. Only publish names and addresses after review.
 
 `tools/chd.py` reads CHD v5 images of GD-ROMs (`cdlz`, `cdzl` and `cdfl`). The GD-ROM reader handles cooked `MODE1`, raw `MODE1_RAW` and `AUDIO` tracks. Use `tracks --require-cdfl` to prevent zero substitution when the library is missing. See [data-track exports and CRC checks](docs/chd.md). `tools/gdrom.py` maps LBAs for CHD and GDI images and reads IP.BIN and the ISO 9660 file system. `recomp/sh4/isa.py` decodes the whole SH-4 instruction set, and `recomp/sh4/analysis.py` finds functions, literal pools and jump tables.
 

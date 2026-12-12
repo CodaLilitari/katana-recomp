@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Find the functions in an SH-4 executable and report what was found. Read-only.
 
-    python tools/sh4scan.py 1ST_READ.BIN                         # summary (base 0x8C010000)
-    python tools/sh4scan.py 1ST_READ.BIN --json functions.json   # full function list
-    python tools/sh4scan.py 1ST_READ.BIN --dis 0x8C010000        # disassemble one function
-    python tools/sh4scan.py 1ST_READ.BIN --dis 0x8C010000:40     # or N instructions linearly
+    python -B tools/sh4scan.py ../dc-work/boot/1ST_READ.BIN                         # summary (base 0x8C010000)
+    python -B tools/sh4scan.py ../dc-work/boot/1ST_READ.BIN --json ../dc-work/functions.json   # full function list
+    python -B tools/sh4scan.py ../dc-work/boot/1ST_READ.BIN --dis 0x8C010000        # disassemble one function
+    python -B tools/sh4scan.py ../dc-work/boot/1ST_READ.BIN --dis 0x8C010000:40     # or N instructions linearly
 
-The JSON output is derived from the game's code: keep it local, do not commit it.
+Keep the JSON report local because it describes the game's code.
 """
 
 from __future__ import annotations
@@ -19,7 +19,8 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from recomp.sh4.analysis import Binary, discover  # noqa: E402
+from recomp.sh4.analysis import discover  # noqa: E402
+from recomp.sh4.files import check_outputs, read_image  # noqa: E402
 
 
 def _int(s: str) -> int:
@@ -64,10 +65,11 @@ def main() -> int:
     p.add_argument("--dis", help="disassemble a function (ADDR) or a range (ADDR:COUNT)")
     p.add_argument("--no-scan", action="store_true", help="skip the pointer and gap scans")
     args = p.parse_args()
-
-    with open(args.binary, "rb") as f:
-        data = f.read()
-    b = Binary(data, args.base)
+    try:
+        check_outputs([args.binary], [args.json])
+        b = read_image(args.binary, args.base)
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
     an = discover(b, args.entry or [args.base], scan_pointers=not args.no_scan, scan_gaps=not args.no_scan)
 
     if args.dis:

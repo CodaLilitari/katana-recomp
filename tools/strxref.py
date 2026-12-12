@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Strings in an SH-4 executable and the functions that reference them. Read-only.
 
-    python tools/strxref.py 1ST_READ.BIN --names names.csv    # names from CRI-style error strings
-    python tools/strxref.py 1ST_READ.BIN --grep KAMUI          # who references matching strings
-    python tools/strxref.py 1ST_READ.BIN --map                 # string classes per 64 KB of code
+    python -B tools/strxref.py ../dc-work/boot/1ST_READ.BIN --names ../dc-work/names.csv    # names from CRI-style error strings
+    python -B tools/strxref.py ../dc-work/boot/1ST_READ.BIN --grep KAMUI          # who references matching strings
+    python -B tools/strxref.py ../dc-work/boot/1ST_READ.BIN --map                 # string classes per 64 KB of code
 
 CRI's middleware prints errors such as "E9040803:can't get FAD of '%s'.(ADXF_LoadPartition)":
 the name in parentheses is the function reporting the error, which names the
@@ -22,6 +22,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from recomp.sh4.analysis import Binary, discover  # noqa: E402
+from recomp.sh4.files import check_outputs, read_image  # noqa: E402
 
 PRINTABLE = re.compile(rb"[\x20-\x7e\t\r\n]{5,}\x00")
 CRI_NAME = re.compile(r"\(([A-Za-z_][A-Za-z0-9_]{2,})\)\s*$")
@@ -56,7 +57,12 @@ def main() -> int:
     p.add_argument("--grep", help="regular expression: show matching strings and their referencing functions")
     p.add_argument("--map", action="store_true", help="string classes by 64 KB of code")
     args = p.parse_args()
-    an = discover(Binary(open(args.binary, "rb").read(), args.base), [args.base])
+    try:
+        check_outputs([args.binary], [args.names])
+        b = read_image(args.binary, args.base)
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
+    an = discover(b, [args.base])
     strs = strings(an.binary)
     refs = xrefs(an, strs)
     print(f"{len(strs)} strings, {len(refs)} referenced from {len({f for s in refs.values() for f in s})} functions")

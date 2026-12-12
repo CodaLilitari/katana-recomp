@@ -47,6 +47,44 @@ unresolved. The generated code still dispatches using the live register.
 and gap scans so a second discovery route cannot mask a missed call.
 See section 9.10 of the manual linked above.
 
+## Keeping inputs and outputs separate
+
+Use a separate local work directory for each executable or compiler
+configuration. Keep the original image, program and any CSV inputs
+outside the output directory. The [analysis sequence](../README.md#analyze-a-local-image)
+can run without compiling the generated code.
+
+| Command | Reads | Writes |
+| --- | --- | --- |
+| `sh4scan.py` | Executable | Optional `--json` function list |
+| `strxref.py` | Executable | Optional `--names` candidate CSV |
+| `hwscan.py` | Executable and optional `--names` CSV | Optional `--tsv` site list |
+| `recompile.py` | Executable and optional `--overrides` CSV | `funcs.h`, numbered C files and `dispatch.c` in `--out` |
+
+Supply an even 32-bit `--base`. The image must contain at least two bytes
+and fit between that address and the end of the address space. Choose a
+positive `--per-file` for recompilation.
+
+For example, to inspect generated sources without invoking a compiler,
+start in the Katana root after extracting the boot file.
+
+```sh
+python -B tools/recompile.py ../dc-work/boot/1ST_READ.BIN --out ../dc-work/generated
+```
+
+These commands **can replace an ordinary existing report or generated
+source**. They [check file identity](../recomp/sh4/files.py) before writing
+so an output that aliases an input through an existing hard link or
+symbolic link is rejected. Recompilation checks all planned names before
+writing the header. The [tests](../tests/test_output_paths.py) exercise
+collisions with an input, with another output and with a directory. Use
+a private work directory that other processes are not modifying during
+a run.
+
+Prefer a fresh destination when the function count or chunk size changes.
+The standalone recompiler leaves any surplus C files from the previous
+run in place. The `headless.py` build helper always uses a fresh directory.
+
 ## First build from a game checkout
 
 If your CHD contains FLAC-compressed hunks, see [CHD data tracks](chd.md). Add `--require-cdfl` to `tracks` to stop if the decoder is missing. Otherwise the exporter can substitute zeros for unreadable `cdfl` sectors and records the count in `disc.toc`.

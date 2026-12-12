@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Recompile an SH-4 executable to C under generated/ (never commit the output).
+"""Recompile an SH-4 executable to C outside the checkout. Keep the output local.
 
-    python tools/recompile.py 1ST_READ.BIN --out generated/swd
-    python tools/recompile.py 1ST_READ.BIN --out generated/swd --overrides overrides.csv
+    python -B tools/recompile.py ../dc-work/boot/1ST_READ.BIN --out ../dc-work/generated
+    python -B tools/recompile.py ../dc-work/boot/1ST_READ.BIN --out ../dc-work/with-overrides --overrides ../dc-work/overrides.csv
 
 --overrides takes a CSV of `address,function` naming native replacements: calls to
 those addresses go to the named C function instead of the recompiled code.
@@ -18,7 +18,8 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from recomp.sh4.analysis import Binary, discover  # noqa: E402
+from recomp.sh4.analysis import discover  # noqa: E402
+from recomp.sh4.files import read_image  # noqa: E402
 from recomp.sh4.emit import emit_all  # noqa: E402
 
 
@@ -31,13 +32,23 @@ def main() -> int:
     p.add_argument("--per-file", type=int, default=300)
     args = p.parse_args()
     t0 = time.time()
-    an = discover(Binary(open(args.binary, "rb").read(), args.base), [args.base])
+    if args.per_file <= 0:
+        p.error("--per-file must be positive")
+    try:
+        binary = read_image(args.binary, args.base)
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
+    an = discover(binary, [args.base])
     overrides = {}
     if args.overrides:
         with open(args.overrides, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
                 overrides[int(row["address"], 16)] = row["function"]
-    paths = emit_all(an, args.out, overrides, per_file=args.per_file)
+    try:
+        paths = emit_all(an, args.out, overrides, per_file=args.per_file,
+                         protected_inputs=(args.binary, args.overrides))
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
     size = sum(os.path.getsize(p) for p in paths)
     print(f"{len(an.functions)} functions -> {len(paths)} C files, {size / 1e6:.1f} MB in {time.time() - t0:.1f}s")
     return 0
