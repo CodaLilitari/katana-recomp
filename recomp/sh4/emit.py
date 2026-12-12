@@ -463,7 +463,7 @@ class FunctionEmitter:
         if mn == "trapa":
             return f"kr_trapa(c, {imm_u}u, {_u32(ins.addr)});"
         if mn == "pref":
-            return f"kr_pref(c, {Rn});"
+            return f"kr_pref_at(c, {Rn}, {_u32(ins.addr)});"
         sysreg = {"sr": None, "gbr": "c->gbr", "vbr": "c->vbr", "ssr": "c->ssr", "spc": "c->spc",
                   "dbr": "c->dbr", "sgr": "c->sgr", "mach": "c->mach", "macl": "c->macl", "pr": "c->pr",
                   "fpul": "c->fpul", "fpscr": None}

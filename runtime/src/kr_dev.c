@@ -29,11 +29,13 @@ uint64_t kr_next_event;
 
 #ifdef KR_TRACE
 static uint64_t yuv_textures, ta_blocks, render_requests;
+static void trace_ta_summary(void);
 
 void kr_trace_devices(void) {
     fprintf(stderr, "katana-recomp: yuv_textures=%llu ta_blocks=%llu render_requests=%llu\n",
             (unsigned long long)yuv_textures, (unsigned long long)ta_blocks,
             (unsigned long long)render_requests);
+    trace_ta_summary();
 }
 #define COUNT_EVENT(x) ((void)++(x))
 #else
@@ -253,18 +255,108 @@ static struct {
     int skip;            /* blocks still to come of a 64-byte parameter */
 } ta;
 
-void kr_ta_reset(void) { memset(&ta, 0, sizeof ta); }
+#ifdef KR_TRACE
+/* Use the same parameter boundaries as the interrupt tracker. No guest
+ * memory, vertex data or texture contents are retained by diagnostics. */
+static struct {
+    uint64_t polygons, sprites, modifiers, textured, vertices, lists[5];
+    uint64_t orphans, invalid, partial, reserved, nonfinite, strips, short_strips;
+    uint64_t strip_length;
+    uint32_t first_word;
+    int has_vertices, polygon, bad_xyz;
+} stats;
+
+static void trace_ta_summary(void) {
+    fprintf(stderr, "katana-recomp: ta polygons=%llu sprites=%llu modifiers=%llu textured=%llu "
+            "vertices=%llu strips=%llu lists=%llu,%llu,%llu,%llu,%llu\n",
+            (unsigned long long)stats.polygons, (unsigned long long)stats.sprites,
+            (unsigned long long)stats.modifiers, (unsigned long long)stats.textured,
+            (unsigned long long)stats.vertices, (unsigned long long)stats.strips,
+            (unsigned long long)stats.lists[0], (unsigned long long)stats.lists[1],
+            (unsigned long long)stats.lists[2], (unsigned long long)stats.lists[3],
+            (unsigned long long)stats.lists[4]);
+    fprintf(stderr, "katana-recomp: ta orphans=%llu invalid_lists=%llu partial=%llu "
+            "reserved=%llu nonfinite_xyz=%llu short_strips=%llu pending=%d\n",
+            (unsigned long long)stats.orphans, (unsigned long long)stats.invalid,
+            (unsigned long long)stats.partial, (unsigned long long)stats.reserved,
+            (unsigned long long)stats.nonfinite, (unsigned long long)stats.short_strips, ta.skip);
+}
+
+static void trace_parameter(void) {
+    uint32_t pcw = stats.first_word;
+    switch (pcw >> 29) {
+    case 0:
+        if (ta.open && ta.list < 5 && stats.has_vertices) stats.lists[ta.list]++;
+        stats.has_vertices = stats.polygon = 0;
+        stats.strip_length = 0;
+        break;
+    case 4: case 5:
+        stats.strip_length = 0;
+        stats.polygon = 0;
+        if (ta.list >= 5) { stats.invalid++; break; }
+        if (pcw >> 29 == 5) stats.sprites++;
+        else if (ta.list == 1 || ta.list == 3) { stats.modifiers++; break; }
+        else { stats.polygons++; stats.polygon = 1; }
+        if (pcw & 8u) stats.textured++;
+        break;
+    case 7:
+        if (!ta.open) { stats.orphans++; break; }
+        if (ta.list >= 5) break;
+        stats.vertices++;
+        stats.has_vertices = 1;
+        if (stats.polygon) {
+            if (stats.bad_xyz) stats.nonfinite++;
+            stats.strip_length++;
+            if (pcw & (1u << 28)) {
+                stats.strips++;
+                if (stats.strip_length < 3) stats.short_strips++;
+                stats.strip_length = 0;
+            }
+        }
+        break;
+    case 3: case 6:
+        stats.reserved++;
+        break;
+    }
+}
+#else
+#define trace_parameter() ((void)0)
+#endif
+
+void kr_ta_reset(void) {
+#ifdef KR_TRACE
+    if (ta.skip) stats.partial++;
+    stats.has_vertices = stats.polygon = 0;
+    stats.strip_length = 0;
+#endif
+    memset(&ta, 0, sizeof ta);
+}
 
 void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
     (void)c;
-    if (ta.skip) { ta.skip--; return; }
+    if (ta.skip) {
+        ta.skip = 0;
+        trace_parameter();
+        return;
+    }
     uint32_t pcw = d[0];
+#ifdef KR_TRACE
+    stats.first_word = pcw;
+    if (pcw >> 29 == 7 && stats.polygon) {
+        /* Inspect exponent bits without evaluating guest floats on the host. */
+        stats.bad_xyz = 0;
+        for (unsigned i = 1; i <= 3; i++)
+            if ((d[i] & 0x7F800000u) == 0x7F800000u) stats.bad_xyz = 1;
+    }
+#endif
     switch (pcw >> 29) {
     case 0: {                                        /* end of list */
         static const int bit[5] = {IST_TA_OPAQUE, IST_TA_OPAQUE_MOD, IST_TA_TRANS, IST_TA_TRANS_MOD, IST_TA_PUNCH};
+        trace_parameter();
         if (ta.open && ta.list < 5) kr_holly_raise((uint32_t)bit[ta.list]);
         ta.open = 0;
-        break;
+        ta.vsize = 0;
+        return;
     }
     case 4: {                                        /* polygon or modifier volume */
         if (!ta.open) { ta.list = (pcw >> 24) & 7u; ta.open = 1; }
@@ -284,6 +376,7 @@ void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
     default:                                         /* user tile clip, object list set */
         break;
     }
+    if (!ta.skip) trace_parameter();
 }
 
 /* The FIFO itself. The translator replaces this; the default only tracks framing. */
@@ -360,7 +453,13 @@ void kr_ta_write(kr_ctx *c, uint32_t phys, const uint32_t data[8]) {
 static void ch2_dma(kr_ctx *c) {
     uint32_t dst = reg(SB_C2DSTAT), len = reg(SB_C2DLEN);
     uint32_t src = p4_32(DMAC_SAR2);
-    for (uint32_t off = 0; off + 32 <= len; off += 32) {
+    /* Channel 2 supports 1..0x80000 blocks (System Architecture, p. 52).
+     * An invalid start transfers nothing and raises no completion event. */
+    if (!len || (len & 31u) || len > (16u << 20)) {
+        set_reg(SB_C2DST, 0);
+        return;
+    }
+    for (uint32_t off = 0; off < len; off += 32) {
         uint32_t chunk[8];
         for (int i = 0; i < 8; i++) chunk[i] = kr_read32(c, src + off + 4u * (uint32_t)i);
         uint32_t d = (dst & 0x1FFFFFFFu);

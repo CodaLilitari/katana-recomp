@@ -8,7 +8,7 @@ Andrei started [demolition-dc-recomp](https://github.com/CodaLilitari/demolition
 
 ## Where things stand
 
-**Headless execution now reaches a repeated level loop.** The US V1.001 test covers three logo movies, memory-unit retry, three shell handlers, streaming, loading and a separate confirmation after loading. Windows Clang and Linux GCC agree on the counters and virtual-cycle stops in [six cases](https://github.com/CodaLilitari/demolition-dc-recomp/blob/main/docs/startup.md). These traces do not establish visible graphics, audible playback or correct gameplay.
+**Headless execution now reaches a repeated level loop.** The US V1.001 test covers three logo movies, memory-unit retry, three shell handlers, streaming, loading, a separate confirmation, pause and resume. Windows Clang and Linux GCC agree on the counters and virtual-cycle stops in [eight cases](https://github.com/CodaLilitari/demolition-dc-recomp/blob/main/docs/startup.md). These traces do not establish visible graphics, audible playback or correct gameplay.
 
 - **Disc tools.** `tools/chd.py`, `tools/gdrom.py` and `tests/test_chd_unit.py` came over from demolition-dc-recomp (its commit `4e499bd`). The CHD reader handles the hunk map, `cdlz` and `cdzl` with optional parity reconstruction, and [`cdfl` with libFLAC](chd.md). Use `tools/dcdisc.py tracks image.chd ../fresh-output --require-cdfl` to export 2048-byte data sectors and a track map without any zero substitution. Missing requested files, conflicting names and existing targets are errors. Audio tracks appear in the map but their samples are not exported.
 - **Recompiler.** `recomp/sh4/isa.py` decodes the whole SH-4 instruction set; `recomp/sh4/analysis.py` (`tools/sh4scan.py`) discovers functions, with pointer and gap candidates kept tentative; `recomp/sh4/emit.py` (`tools/recompile.py`) writes C.
@@ -21,6 +21,7 @@ Andrei started [demolition-dc-recomp](https://github.com/CodaLilitari/demolition
   - **Loop back edges poll virtual time with their exact target PC** (`KR_POLL_AT`). Losing `0x8C054026` in `0x8C053FE0` had led to a null return in `0x8C0543E0`. A pending resume uses the canonical RAM address and checks continuation labels before ordinary entries. A loop back to the entry can therefore bypass the entry poll. Device reads advance time but defer interrupts to a resumable point. A wake-up resumes after `sleep`. See `tests/test_resume.c` and `tests/test_sh4_emit.py`.
   - **Literal-pool slots that code writes are read at run time** (`written_literals` in the analysis). Katana's exception stubs patch their own pools before being copied to VBR; Demolition has 23 such slots.
 - **Runtime** (`runtime/`):
+  - [Operand cache RAM and graphics tracing](graphics-trace.md) cover the two 4 KiB banks, store-queue destination windows, completed TA parameters and nonfinite positions. Trace with `KR_LOG_SQ=1` after regenerating C.
   - `kr_core.c`: memory outside RAM (video memory now in its real 32-bit layout, with the 64-bit path interleaved), store queues, dispatch, SR and FPSCR. `kr_call` also runs **code copied at run time**: an address with no function of its own is matched by content against the known functions (the interrupt stub at VBR+0x600 resolves this way), and a copied `rte; nop` (Katana's VBR+0 return stub) returns from the exception. `kr_rte` restores `SSR` and schedules a nonzero `SPC` as the pending continuation.
   - `kr_dev.c`: **virtual time and interrupts.** Only SH-4 cycles advance the guest clock. Vertical blank in/out, the timer unit, Holly's interrupt status and masks, channel-2 DMA, the tile accelerator's input paths, Maple DMA, render-done and the PowerVR2 chip ID registers are handled. Interrupt entry records the supplied safe-point PC in `SPC`. The RTC at `0x00710000`/`0x00710004` returns a fixed 2000-01-01 epoch plus virtual seconds, as zero-extended 16-bit halves for both 16- and 32-bit reads.
   - The [YUV converter](yuv.md) writes packed 422 data to texture memory and raises event 6 after a full texture. Channel-2 DMA completion remains event 19.
@@ -32,7 +33,7 @@ Andrei started [demolition-dc-recomp](https://github.com/CodaLilitari/demolition
 ## Open threads, roughly in order
 
 1. **Validate other audio paths.** Check additional command types, especially `0xAD`, and GD-ROM subcode consumers. Audio event timing, mixing, drive timing and the command busy response need independent comparison with hardware.
-2. **Keep the different stages observable.** A command accepted, a texture written and a render requested are distinct. Inspect TA geometry and texture state before implementing the renderer.
+2. **Keep the different stages observable.** A command accepted, a texture written and a render requested are distinct. The measured run contains short strips. Investigate them before inferring triangle counts. Trace texture addresses and formats independently.
 3. **Flash memory contents** (system settings partition) if a game insists on them; today every flash call fails, which Katana libraries treat as "use defaults".
 4. **CD audio.** The offline `cdfl` reader covers mixed hunks. Audio track export, playback and mixing still need separate work.
 5. **Tile-accelerator translator** (Demolition's game code needs it; see the roadmap's phase 5). `kr_ta_fifo` is the hook; `kr_ta_track` already follows the parameter framing.
@@ -43,7 +44,7 @@ Andrei started [demolition-dc-recomp](https://github.com/CodaLilitari/demolition
 
 Follow [the headless guide](headless.md). It keeps generated code outside the checkout, limits compiler concurrency and sets an external deadline. Use `KR_CYCLES` for a comparable stop across machines and `KR_WATCH` for function hits. The default wall-clock timeout is only a diagnostic guard.
 
-On 12 December 2026 the disc-free checks passed with `python -B -m unittest discover tests` and `python -B tools/test_runtime.py`. The latter covers seven C11 suites. All seven also passed with GCC AddressSanitizer and UndefinedBehaviorSanitizer. A US V1.001 scan found 4,480 functions and resolved all 192 distinct relative branch sites it reached. Two undecodable marks and unresolved register-indirect calls and jumps remain.
+On 12 December 2026 the disc-free checks passed with `python -B -m unittest discover tests` and `python -B tools/test_runtime.py`. The latter covers eight C11 suites. All eight also passed with GCC AddressSanitizer and UndefinedBehaviorSanitizer. A US V1.001 scan found 4,480 functions and resolved all 192 distinct relative branch sites it reached. Two undecodable marks and unresolved register-indirect calls and jumps remain.
 
 ## Gotchas
 

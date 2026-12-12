@@ -19,6 +19,7 @@ uint8_t *kr_ram;
 static uint8_t *kr_vram;        /* 8 MB */
 static uint8_t *kr_aica_ram;    /* 2 MB */
 static uint8_t *kr_rom;         /* area 0: boot ROM (2 MB, blank) and flash (128 KB) */
+static uint8_t kr_ocram[8192];  /* SH7750 operand cache in RAM mode */
 static uint8_t *kr_p4;           /* on-chip registers 0xFF000000-0xFFFFFFFF as plain storage (16 MB, sparse) */
 static uint32_t kr_holly[0x1000];   /* 0x005F6800-0x005F9FFF */
 
@@ -35,7 +36,54 @@ uint8_t *kr_p4_ptr(uint32_t a) { return kr_p4 + (a & 0x00FFFFFFu); }
 uint32_t *kr_holly_ptr(uint32_t phys) { return &kr_holly[(phys - 0x005F6800u) >> 2]; }
 uint8_t *kr_vram_ptr(void) { return kr_vram; }
 
+#ifdef KR_TRACE
+/* Group by guest instruction and aligned 8 MiB bus window, never by data.
+ * Bounded open addressing keeps the cost independent of the trace length. */
+#define SQ_SLOTS 256u
+static struct sq_site {
+    uint32_t pc, low, high;
+    uint64_t count[2];
+} sites[SQ_SLOTS];
+static int log_sq;
+static uint64_t sq_untracked;
+
+static void trace_flush(uint32_t pc, uint32_t dest, uint32_t q) {
+    uint32_t window = dest >> 23;
+    uint32_t start = (pc >> 1) ^ (window * 31u);
+    for (unsigned i = 0; i < SQ_SLOTS; i++) {
+        struct sq_site *site = &sites[(start + i) % SQ_SLOTS];
+        if (!(site->count[0] | site->count[1])) {
+            site->pc = pc;
+            site->low = site->high = dest;
+        } else if (site->pc != pc || (site->low >> 23) != window) continue;
+        if (dest < site->low) site->low = dest;
+        if (dest > site->high) site->high = dest;
+        site->count[q]++;
+        return;
+    }
+    sq_untracked++;
+}
+
+void kr_trace_sq_summary(void) {
+    if (!log_sq) return;
+    for (unsigned i = 0; i < SQ_SLOTS; i++) {
+        const struct sq_site *site = &sites[i];
+        if (!(site->count[0] | site->count[1])) continue;
+        fprintf(stderr, "katana-recomp: sq pc=%08x low=%08x high=%08x q0=%llu q1=%llu\n",
+                site->pc, site->low, site->high,
+                (unsigned long long)site->count[0], (unsigned long long)site->count[1]);
+    }
+    fprintf(stderr, "katana-recomp: sq untracked=%llu\n", (unsigned long long)sq_untracked);
+}
+#endif
+
 void kr_runtime_init(void) {
+#ifdef KR_TRACE
+    log_sq = getenv("KR_LOG_SQ") != NULL;
+    sq_untracked = 0;
+    memset(sites, 0, sizeof sites);
+#endif
+    memset(kr_ocram, 0, sizeof kr_ocram);
     kr_ram = calloc(1, 16u << 20);
     kr_vram = calloc(1, 8u << 20);
     kr_aica_ram = calloc(1, 2u << 20);
@@ -68,6 +116,18 @@ uint32_t kr_vram64_to_32(uint32_t off) {
 
 /* Map an address outside main RAM to backing storage, or NULL. */
 static uint8_t *backing(uint32_t a, uint32_t size) {
+    if (a >= 0x7C000000u && a < 0x80000000u) {
+        /* SH7750 hardware manual 4.3.6. Check the virtual address before
+         * physical aliasing. OCE and ORA enable two 4 KiB RAM banks.
+         * OIX selects bit 25 instead of bit 13 for the bank index. */
+        uint32_t ccr;
+        memcpy(&ccr, kr_p4 + 0x1Cu, sizeof ccr);
+        if ((ccr & 0x21u) != 0x21u) return NULL;
+        uint32_t bank = (a >> ((ccr & 0x80u) ? 25 : 13)) & 1u;
+        uint32_t offset = a & 0xFFFu;
+        if (offset + size > 4096u) return NULL;
+        return kr_ocram + (bank << 12) + offset;
+    }
     if (a >= 0xFF000000u) return kr_p4 + (a & 0x00FFFFFFu);
     if (a >= 0xF0000000u && a < 0xF8000000u) { memset(kr_scratch, 0, sizeof kr_scratch); return kr_scratch; }
     if (a >= 0xE0000000u) return NULL;
@@ -137,11 +197,18 @@ void kr_write32_slow(kr_ctx *c, uint32_t a, uint32_t v) {
 
 /* pref on a store-queue address sends that queue's 32 bytes to the external address
  * formed from QACR0/QACR1 (bits 4:2 give address bits 28:26). */
-void kr_pref(kr_ctx *c, uint32_t a) {
+void kr_pref(kr_ctx *c, uint32_t a) { kr_pref_at(c, a, 0); }
+
+void kr_pref_at(kr_ctx *c, uint32_t a, uint32_t pc) {
     if (a < 0xE0000000u || a >= 0xE4000000u) return;
     uint32_t q = (a >> 5) & 1u;
     uint32_t qacr; memcpy(&qacr, kr_p4 + 0x38u + 4u * q, 4);
     uint32_t ext = ((qacr & 0x1Cu) << 24) | (a & 0x03FFFFE0u);
+#ifdef KR_TRACE
+    if (log_sq) trace_flush(pc, ext, q);
+#else
+    (void)pc;
+#endif
     const uint32_t *src = &c->sq[q * 8u];
     if (ext >= 0x10000000u && ext < 0x14000000u) { kr_ta_write(c, ext, src); return; }
     for (int i = 0; i < 8; i++) kr_write32(c, ext + 4u * (uint32_t)i, src[i]);

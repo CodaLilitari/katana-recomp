@@ -116,6 +116,7 @@ static void snapshot(const char *reason, int status) {
             reason, (unsigned long long)kr_cycles,
             (unsigned long long)(kr_cycles / KR_FRAME_CYCLES), ctx.pr, kr_get_sr(&ctx));
     kr_trace_devices();
+    kr_trace_sq_summary();
     for (unsigned i = 1; i <= watch_count; i++) {
         fprintf(stderr, "katana-recomp: watch %08x hits=%llu first=%llu last=%llu first_pr=%08x last_pr=%08x\n",
                 watches[i].address, (unsigned long long)watches[i].count,

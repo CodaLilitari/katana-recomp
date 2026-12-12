@@ -5,7 +5,80 @@
  */
 #include "kr/kr.h"
 
+#include <assert.h>
+#include <stdlib.h>
+
+#define LIST_INIT 0x005F8144u
+#define STATUS    0x005F6900u
+#define VERTEX    0xE0000000u
+#define LAST      0xF0000000u
+
+static void send_block(kr_ctx *c, uint32_t word, uint32_t x) {
+    c->sq[0] = word;
+    c->sq[1] = x;
+    kr_pref(c, 0xE0000000u);
+}
+
+static void ta_fixture(kr_ctx *c) {
+    kr_write32(c, 0xFF000038u, 0x10); /* SQ0 to polygon FIFO */
+    send_block(c, 0x8000002Cu, 0);    /* 64-byte intensity header */
+    send_block(c, 0, 0);               /* continuation, not a list end */
+    assert(!(kr_read32(c, STATUS) & (1u << 7)));
+    send_block(c, VERTEX, 0x3F800000u);
+    send_block(c, VERTEX, 0x40000000u);
+    send_block(c, LAST, 0x7FC00000u);
+    send_block(c, 0, 0);
+    assert(kr_read32(c, STATUS) & (1u << 7));
+
+    send_block(c, 0x82000018u, 0);    /* textured floating color, two blocks per vertex */
+    send_block(c, LAST, 0);
+    send_block(c, 0, 0);               /* second half */
+    assert(!(kr_read32(c, STATUS) & (1u << 9)));
+    send_block(c, 0, 0);
+    assert(kr_read32(c, STATUS) & (1u << 9));
+    send_block(c, LAST, 0);            /* orphan after a 64-byte vertex */
+
+    send_block(c, 0xA4000008u, 0);    /* sprite */
+    send_block(c, LAST, 0);
+    send_block(c, 0xFFFFFFFFu, 0);
+    send_block(c, 0, 0);
+    send_block(c, 0x81000000u, 0);    /* opaque modifier */
+    send_block(c, LAST, 0);
+    send_block(c, 0, 0);
+    send_block(c, 0, 0);
+    send_block(c, 0x83000000u, 0);    /* empty translucent modifier */
+    send_block(c, 0, 0);
+
+    send_block(c, 0x85000000u, 0);    /* reserved list */
+    send_block(c, 0, 0);
+    send_block(c, 0xC0000000u, 0);    /* reserved parameter type */
+    send_block(c, 0x8000002Cu, 0);    /* interrupted header */
+    kr_write32(c, LIST_INIT, 0x80000000u);
+    send_block(c, 0xA0000000u, 0);
+    send_block(c, LAST, 0);            /* interrupted vertex */
+    kr_write32(c, LIST_INIT, 0x80000000u);
+    send_block(c, 0x8000002Cu, 0);    /* half a header at the trace stop */
+}
+
+static void sq_fixture(kr_ctx *c) {
+    kr_write32(c, 0xFF000038u, 0x0C);
+    kr_write32(c, 0xFF00003Cu, 0x0C);
+    c->sq[8] = 0x12345678u;
+    kr_pref_at(c, 0x8C000000u, 0x8C011000u); /* ordinary prefetch */
+    kr_pref_at(c, 0xE0000040u, 0x8C011000u);
+    kr_pref_at(c, 0xE0000000u, 0x8C011000u);
+    kr_pref_at(c, 0xE0000020u, 0x8C011000u);
+    assert(kr_read32(c, 0x8C000020u) == 0x12345678u);
+    kr_pref_at(c, 0xE0800000u, 0x8C011000u);
+    kr_pref_at(c, 0xE0000040u, 0x8C011200u); /* same initial hash bucket */
+    for (unsigned i = 0; i < 254; i++)
+        kr_pref_at(c, 0xE0000000u, 0x8C020000u + i * 2);
+    kr_pref_at(c, 0xE0000020u, 0x8C011000u);
+}
+
 static void start(kr_ctx *c) {
+    if (getenv("KR_FIXTURE_SQ")) sq_fixture(c);
+    if (getenv("KR_FIXTURE_TA")) ta_fixture(c);
     KR_ENTER(0x8C010000u);
     c->pr = 0x8C01000Cu;
     KR_ENTER(0x8C014000u);

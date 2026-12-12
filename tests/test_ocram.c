@@ -1,0 +1,76 @@
+/* SH7750 operand cache RAM-mode data accesses. No disc or firmware needed.
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#include "kr/kr.h"
+
+#include <assert.h>
+#include <stdio.h>
+
+void kr_runtime_init(void);
+
+const kr_fn_entry kr_fn_table[] = {{0, 0}}, kr_continuation_table[] = {{0, 0}};
+const uint32_t kr_fn_count = 0, kr_continuation_count = 0;
+
+#define CCR  0xFF00001Cu
+#define OCE  0x01u
+#define ORA  0x20u
+#define OIX  0x80u
+#define BASE 0x7C000000u
+
+static void test_disabled(kr_ctx *c) {
+    const uint32_t modes[] = {0, OCE, ORA, OCE | OIX};
+    for (unsigned i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        kr_write32(c, CCR, modes[i]);
+        kr_write32(c, BASE, 0xAAAAAAAAu);
+        assert(kr_read32(c, BASE) == 0);
+    }
+}
+
+static void test_normal(kr_ctx *c) {
+    kr_write32(c, CCR, OCE | ORA);
+    assert(kr_read32(c, BASE) == 0);
+    kr_write32(c, BASE + 0x1000, 0x12345678u);
+    kr_write32(c, BASE + 0x2000, 0x89ABCDEFu);
+    assert(kr_read32(c, BASE) == 0x12345678u);
+    assert(kr_read32(c, BASE + 0x4000) == 0x12345678u);
+    assert(kr_read32(c, BASE + 0x3000) == 0x89ABCDEFu);
+    assert(kr_read32(c, BASE + 0x02006000) == 0x89ABCDEFu);
+
+    kr_write8(c, BASE + 0x1FFF, 0x12);
+    kr_write16(c, BASE + 0x2FFE, 0xABCD);
+    assert(kr_read8(c, BASE + 0xFFF) == 0x12);
+    assert(kr_read16(c, 0x7FFFFFFEu) == 0xABCD);
+    kr_write32(c, 0x7FFFFFFEu, 0);  /* invalid, crosses a bank boundary */
+    assert(kr_read16(c, BASE + 0x2FFE) == 0xABCD);
+
+    /* Paired floating-point moves split into two longword transfers. */
+    c->fr[4] = 0x01020304u;
+    c->fr[5] = 0x40400000u;
+    kr_store_pair(c, 4, BASE + 0x2FF8);
+    kr_load_pair(c, 6, BASE + 0x3FF8);
+    assert(c->fr[6] == c->fr[4] && c->fr[7] == c->fr[5]);
+
+    /* A physical low-bit match in another virtual area is not RAM mode. */
+    kr_write32(c, 0x1C000000u, 1);
+    assert(kr_read32(c, BASE) == 0x12345678u);
+}
+
+static void test_index_mode(kr_ctx *c) {
+    kr_write32(c, CCR, OCE | ORA | OIX);
+    kr_write32(c, BASE + 0x2000, 1);
+    kr_write32(c, 0x7E000000u, 2);
+    assert(kr_read32(c, BASE) == 1);
+    assert(kr_read32(c, 0x7DFFF000u) == 1);
+    assert(kr_read32(c, 0x7E002000u) == 2);
+    assert(kr_read32(c, 0x7FFFF000u) == 2);
+}
+
+int main(void) {
+    kr_ctx c = {0};
+    kr_runtime_init();
+    test_disabled(&c);
+    test_normal(&c);
+    test_index_mode(&c);
+    puts("Operand cache RAM tests passed");
+    return 0;
+}

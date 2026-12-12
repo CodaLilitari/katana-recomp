@@ -78,6 +78,7 @@ extern uint32_t kr_trace_pos;
 extern uint8_t kr_watch_heads[8192];
 void kr_trace_hit(uint32_t address, uint32_t pr);
 void kr_trace_devices(void);
+void kr_trace_sq_summary(void);
 #define KR_TRACE_ENTRY(a) do { kr_trace_ring[(kr_trace_pos++) & 255u] = (a); \
     if (kr_watch_heads[KR_WATCH_BUCKET(a)]) kr_trace_hit((a), c->pr); } while (0)
 #else
@@ -139,6 +140,7 @@ void kr_bad_jump(kr_ctx *c, uint32_t from, uint32_t target);
 void kr_fell_off(kr_ctx *c, uint32_t at);                 /* execution ran past a function's known code */
 void kr_trapa(kr_ctx *c, uint32_t imm, uint32_t pc);
 void kr_sleep(kr_ctx *c, uint32_t pc);
+void kr_pref_at(kr_ctx *c, uint32_t a, uint32_t pc);
 void kr_pref(kr_ctx *c, uint32_t a);                      /* store-queue flush, otherwise a no-op */
 void kr_set_sr(kr_ctx *c, uint32_t v);
 uint32_t kr_get_sr(const kr_ctx *c);

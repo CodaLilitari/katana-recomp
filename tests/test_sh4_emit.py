@@ -12,6 +12,12 @@ from recomp.sh4.emit import FunctionEmitter  # noqa: E402
 
 
 class EntryBlocks(unittest.TestCase):
+    def test_pref_records_instruction_pc_in_a_delay_slot(self):
+        binary = Binary(struct.pack("<HH", 0x000B, 0x0483), 0x1000)  # rts, pref @r4
+        analysis = discover(binary, [binary.base], scan_pointers=False, scan_gaps=False)
+        source = FunctionEmitter(analysis, analysis.functions[binary.base], {binary.base}, {}).emit()
+        self.assertIn("kr_pref_at(c, c->r[4], 0x00001002u);", source)
+
     def test_reserved_entry_emits_a_trap_instead_of_an_undefined_label(self):
         binary = Binary(b"\x00\x00", 0x1000)
         analysis = discover(binary, [binary.base], scan_pointers=False, scan_gaps=False)

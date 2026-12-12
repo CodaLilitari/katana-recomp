@@ -29,6 +29,7 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 
 ## Phase 3: runtime core
 
+- [x] Map SH7750 operand cache RAM in both index modes and test the 4 KiB bank aliases
 - [x] Context, memory map with the fast RAM path, store queues with QACR and `pref` (`runtime/`)
 - [x] BIOS calls in C: system info, ROM font, GD-ROM from track files (flash contents and the GD-ROM streaming calls still to come)
 - [x] Interrupt delivery at safe points (vertical blank through the game's VBR handlers), timer unit, virtual time
@@ -44,6 +45,9 @@ In the order a game needs them to reach its menus, then gameplay: system and tim
 ## Phase 5: hardware fallback
 
 Register-level handling for what the scanner shows a game's own code doing, one documented case at a time. Demolition already needs one: its game code sends tile-accelerator data through the store queues, so the store queues (with QACR and `pref`) and a **tile-accelerator command translator** that turns TA parameters into GPU draw calls come early, alongside the Kamui2 replacement.
+
+- [x] [Trace guest store-queue destinations and TA parameters](graphics-trace.md), including split blocks, list completion and nonfinite polygon coordinates
+- [ ] Verify geometry, texture references and material state against a renderer
 
 ## Phase 6: platform features
 

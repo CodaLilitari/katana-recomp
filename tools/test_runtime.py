@@ -16,6 +16,7 @@ SUITES = {
     "dev_rtc": ("dev", "aica", "maple"),
     "gdrom_getscd": ("disc",),
     "dev_dma": CORE,
+    "ocram": CORE,
     "resume": CORE,
     "trace": (*CORE, "headless"),
 }
@@ -39,6 +40,16 @@ def check_trace(exe, tmp, env):
                    KR_WATCH=watches, KR_CYCLES="10000")
     if output != check(0, KR_WATCH=watches, KR_CYCLES="10000"):
         raise RuntimeError("non-reproducible cycle stop")
+    check(0, "ta_blocks=28 render_requests=0",
+          "ta polygons=2 sprites=2 modifiers=2 textured=3 vertices=6 strips=2 lists=1,1,1,0,1",
+          "ta orphans=1 invalid_lists=1 partial=2 reserved=1 nonfinite_xyz=1 short_strips=1 pending=1",
+          KR_CYCLES="10000", KR_FIXTURE_TA="1")
+    if "sq pc=" in check(0, KR_CYCLES="10000", KR_FIXTURE_SQ="1"):
+        raise RuntimeError("unexpected store queue logging")
+    check(0, "sq pc=8c011000 low=0c000000 high=0c000040 q0=2 q1=2",
+          "sq pc=8c011000 low=0c800000 high=0c800000 q0=1 q1=0",
+          "sq pc=8c011200 low=0c000040 high=0c000040 q0=1 q1=0", "sq untracked=1\n",
+          KR_CYCLES="10000", KR_FIXTURE_SQ="1", KR_LOG_SQ="1")
     for invalid in ("-1", "1s", "18446744073709551616"):
         check(2, "invalid KR_TIMEOUT or KR_CYCLES", KR_CYCLES=invalid)
     for invalid in ("8C010001", "8C010000,", "8C010000,8c010000", "X", "8C01",

@@ -44,6 +44,23 @@ static void dma(kr_ctx *c, uint32_t src, uint32_t dst, uint32_t len, int complet
     assert(kr_read32(c, SB_ISTNRM) == (IST_CH2_DMA | (completed ? IST_YUV : 0)));
 }
 
+static void test_invalid_length(kr_ctx *c) {
+    const uint32_t invalid[] = {0, 1, 31, 33, 0x01000020, 0xFFFFFFE0, UINT32_MAX};
+    for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        kr_write32(c, SB_ISTNRM, UINT32_MAX);
+        kr_write32(c, SB_C2DSTAT, FIFO);
+        kr_write32(c, SB_C2DLEN, invalid[i]);
+        kr_write32(c, DMAC_SAR2, SRC);
+        kr_write32(c, DMAC_CHCR2, 0);
+        kr_write32(c, SB_C2DST, 1);
+        assert(kr_read32(c, SB_C2DST) == 0);
+        assert(kr_read32(c, DMAC_SAR2) == SRC);
+        assert(kr_read32(c, SB_C2DLEN) == invalid[i]);
+        assert(!(kr_read32(c, DMAC_CHCR2) & 2u));
+        assert(!kr_read32(c, SB_ISTNRM));
+    }
+}
+
 static void test_split_420(kr_ctx *c) {
     /* Two blocks per row and two rows. Six distinct 8x8 input planes. */
     kr_write32(c, YUV_BASE, 0x400000u);
@@ -147,6 +164,7 @@ static void test_sound_response_line(kr_ctx *c) {
 int main(void) {
     kr_ctx c = {0};
     kr_runtime_init();
+    test_invalid_length(&c);
     dma(&c, SRC, 0x10000000u, 32, 0);
     test_split_420(&c);
     test_422_tiles_and_reset(&c);
