@@ -66,6 +66,7 @@ class PreviewTests(unittest.TestCase):
         path = self.tmp / "local picture.png"
         preview.save(path, fields, pixels)
         self.assertEqual(read_png(path.read_bytes()), (32, 32, pixels))
+        self.assertEqual(path.read_bytes(), preview.png_bytes(fields, pixels))
         with self.assertRaises(FileExistsError):
             preview.save(path, fields, pixels)
         other = self.tmp / "other.png"
@@ -103,6 +104,19 @@ class PreviewTests(unittest.TestCase):
                      self.tmp / "x:stream.png", self.tmp / "absent/x.png"):
             with self.subTest(path=path), self.assertRaises((ValueError, OSError)):
                 preview.destination(path)
+
+    def test_report_destination(self):
+        report = self.tmp / "report.html"
+        self.assertEqual(preview.destination(report, ".html"), report)
+        with self.assertRaises(ValueError):
+            preview.destination(report)
+        with self.assertRaises(ValueError):
+            preview.destination(self.tmp / "report.txt", ".txt")
+        with self.assertRaises(ValueError):
+            preview.destination(preview.ROOT / "docs/report.html", ".html")
+        report.touch()
+        with self.assertRaises(FileExistsError):
+            preview.destination(report, ".html")
 
     def test_links(self):
         repo = self.tmp / "repo"

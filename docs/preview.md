@@ -29,6 +29,8 @@ python -B tools/preview.py capture ../work/kr_headless ../work/boot.bin --disc .
 
 Omit `--disc` for a standalone program. Use `--script` for a [Maple script](maple.md), `--base` for a nondefault boot address and `--timeout` for a host deadline in seconds. Use a trusted local build. The helper clears inherited `KR_*` options and runs the program in a temporary working directory. Without `--output` it only prints metadata. It rejects a missing parent directory, an existing destination, a non-PNG suffix and paths in a source checkout. Keep private captures and input files outside the repository.
 
+For a local report, import [`tools/preview.py`](../tools/preview.py) and pass runner stderr text, stdout bytes and a request number to `decode`. Its result is a pair of fields and RGB bytes. `png_bytes(fields, rgb)` checks the RGB digest again and returns an in-memory PNG. `destination(path, ".html")` applies the same outside-checkout checks to a proposed report name. Open that path in exclusive creation mode only after all frames pass.
+
 ### Runner interface
 
 For a custom harness, set `KR_CYCLES` and the following environment variables on the **runner**. They only exist in `KR_TRACE` builds.

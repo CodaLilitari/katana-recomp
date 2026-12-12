@@ -70,12 +70,12 @@ def decode(log, payload, request):
     return fields, rgb
 
 
-def destination(path):
+def destination(path, suffix=".png"):
     """Resolve an existing directory before creating a new local output."""
     path = Path(path)
-    if (path.suffix.lower() != ".png" or ":" in path.name or
+    if (suffix not in (".png", ".html") or path.suffix.lower() != suffix or ":" in path.name or
             (os.name == "nt" and re.fullmatch(r"(?i)(con|prn|aux|nul|lpt\d|com\d)(?:\..*)?", path.name))):
-        raise ValueError("choose a new .png filename")
+        raise ValueError(f"choose a new {suffix} filename")
     folder = path.parent.resolve(strict=True)
     if not folder.is_dir():
         raise ValueError("output parent must be a directory")
@@ -89,8 +89,8 @@ def destination(path):
     return target
 
 
-def save(path, fields, rgb):
-    """Write a truecolor PNG with no ancillary metadata or input filenames."""
+def png_bytes(fields, rgb):
+    """Encode a verified frame without any filenames or ancillary metadata."""
     def chunk(name, data):
         return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
 
@@ -98,7 +98,6 @@ def save(path, fields, rgb):
     if not (1 <= w <= 1280 and 1 <= h <= 480 and len(rgb) == w*h*3 and
             hashlib.sha256(rgb).hexdigest() == fields["rgb_sha256"]):
         raise ValueError("unverified RGB buffer")
-    target = destination(path)
     stride = w*3
     rows = bytearray()
     for pos in range(0, len(rgb), stride):
@@ -107,8 +106,14 @@ def save(path, fields, rgb):
         rows.extend(row[:3])
         rows.extend((x-y) & 255 for x, y in zip(row[3:], row))
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) +
-           chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) +
+            chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
+def save(path, fields, rgb):
+    """Create a new local PNG. Never overwrite an existing output."""
+    target = destination(path)
+    png = png_bytes(fields, rgb)
     with target.open("xb") as f:
         f.write(png)
 
