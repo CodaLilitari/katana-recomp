@@ -47,19 +47,28 @@ static struct {
 static unsigned watch_count;
 static uint64_t watch_args;
 
+static int parse_word(const char **cursor, uint32_t *out) {
+    const char *p = *cursor;
+    uint32_t word = 0;
+    for (int i = 0; i < 8; i++) {
+        char c = *p++;
+        word <<= 4;
+        if (c >= '0' && c <= '9') word |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') word |= (unsigned)(c - 'a') + 10u;
+        else if (c >= 'A' && c <= 'F') word |= (unsigned)(c - 'A') + 10u;
+        else return 0;
+    }
+    *cursor = p;
+    *out = word;
+    return 1;
+}
+
 static int parse_watches(const char *p) {
     if (!p) return 1;
     for (;;) {
         if (watch_count == MAX_WATCHES) return 0;
-        uint32_t address = 0;
-        for (int i = 0; i < 8; i++) {
-            char c = *p++;
-            address <<= 4;
-            if (c >= '0' && c <= '9') address |= (unsigned)(c - '0');
-            else if (c >= 'a' && c <= 'f') address |= (unsigned)(c - 'a') + 10u;
-            else if (c >= 'A' && c <= 'F') address |= (unsigned)(c - 'A') + 10u;
-            else return 0;
-        }
+        uint32_t address;
+        if (!parse_word(&p, &address)) return 0;
         if (address & 1u) return 0;
         unsigned bucket = KR_WATCH_BUCKET(address);
         for (unsigned i = kr_watch_heads[bucket]; i; i = watches[i].next)
@@ -73,6 +82,61 @@ static int parse_watches(const char *p) {
     }
 }
 
+/* Sample three adjacent aligned words directly from main RAM. A watch is
+ * explicit, bounded and never routed through a device read or guest code. */
+#define MAX_VECTORS 4
+#define VECTOR_HITS 1024u
+static struct vector_watch {
+    uint32_t pc, source;
+    int relative;
+} vectors[MAX_VECTORS];
+static unsigned n_vectors;
+
+static int valid_vector(uint32_t address) {
+    return kr_is_ram(address) && !(address & 3u) && (address & 0xFFFFFFu) <= 0x1000000u - 12u;
+}
+
+static int parse_vectors(const char *p) {
+    if (!p) return 1;
+    for (;;) {
+        if (n_vectors == MAX_VECTORS) return 0;
+        struct vector_watch *v = &vectors[n_vectors];
+        if (!parse_word(&p, &v->pc) || *p++ != ':') return 0;
+        unsigned i = kr_watch_heads[KR_WATCH_BUCKET(v->pc)];
+        while (i && watches[i].address != v->pc) i = watches[i].next;
+        if (!i) return 0;
+        v->relative = strncmp(p, "r4+", 3) == 0;
+        if (v->relative) p += 3;
+        if (!parse_word(&p, &v->source) || (v->source & 3u)) return 0;
+        if (v->relative ? v->source > 0x1000000u - 12u : !valid_vector(v->source)) return 0;
+        for (unsigned j = 0; j < n_vectors; ++j)
+            if (vectors[j].pc == v->pc && vectors[j].relative == v->relative &&
+                vectors[j].source == v->source) return 0;
+        n_vectors++;
+        if (!*p) return 1;
+        if (*p++ != ',') return 0;
+    }
+}
+
+static void sample_vectors(uint32_t pc, const kr_ctx *c, uint64_t hit) {
+    for (unsigned j = 0; j < n_vectors; ++j) {
+        const struct vector_watch *v = &vectors[j];
+        if (v->pc != pc) continue;
+        uint32_t base = v->relative ? c->r[4] : 0;
+        uint32_t address = base + v->source;
+        fprintf(stderr, "katana-recomp: vec %u pc=%08x hit=%llu cycle=%llu pr=%08x address=%08x",
+                j, pc, (unsigned long long)hit, (unsigned long long)kr_cycles, c->pr, address);
+        if (!valid_vector(address) || (v->relative && (!kr_is_ram(base) ||
+                (base & 0xFFFFFFu) + v->source >= 0x1000000u))) {
+            fprintf(stderr, " unavailable\n");
+            continue;
+        }
+        uint32_t w[3];
+        memcpy(w, kr_ram + (address & 0xFFFFFFu), sizeof w);
+        fprintf(stderr, " words=%08x,%08x,%08x\n", w[0], w[1], w[2]);
+    }
+}
+
 void kr_trace_hit(uint32_t address, const kr_ctx *c) {
     for (unsigned i = kr_watch_heads[KR_WATCH_BUCKET(address)]; i; i = watches[i].next) {
         if (watches[i].address != address) continue;
@@ -82,6 +146,8 @@ void kr_trace_hit(uint32_t address, const kr_ctx *c) {
         }
         watches[i].last = kr_cycles;
         watches[i].last_pr = c->pr;
+        if (n_vectors && watches[i].count <= VECTOR_HITS)
+            sample_vectors(address, c, watches[i].count);
         if (watches[i].count <= watch_args) {
             fprintf(stderr, "katana-recomp: args %08x hit=%llu cycle=%llu pr=%08x "
                     "r4=%08x r5=%08x r6=%08x r7=%08x\n", address,
@@ -175,6 +241,10 @@ int main(int argc, char **argv) {
     }
     if (!parse_watches(getenv("KR_WATCH"))) {
         fprintf(stderr, "katana-recomp: invalid KR_WATCH (up to 32 unique even addresses, 8 hex digits each)\n");
+        return 2;
+    }
+    if (!parse_vectors(getenv("KR_WATCH_VEC"))) {
+        fprintf(stderr, "katana-recomp: invalid KR_WATCH_VEC (expected watched PC and RAM address or r4+offset)\n");
         return 2;
     }
     if (seconds) deadline_ms = monotonic_ms() + seconds * 1000u;

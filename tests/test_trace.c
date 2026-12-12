@@ -87,8 +87,18 @@ static void start(kr_ctx *c) {
     c->pr = 0x8C01000Cu;
     KR_ENTER(0x8C014000u);
     c->r[4] = 0x12345678u;
+    if (getenv("KR_FIXTURE_VEC")) {
+        c->r[4] = 0x8C001000u;
+        kr_write32(c, c->r[4] + 4, 0x3F800000u);
+        kr_write32(c, c->r[4] + 8, 0xBF000000u);
+        kr_write32(c, c->r[4] + 12, 0x80000000u);
+    }
     c->pr = 0x8C010020u;
     KR_ENTER(0x8C014000u);
+    if (getenv("KR_FIXTURE_VEC")) {
+        c->r[4] = 0x8CFFFFF4u;  /* three words at R4+4 would cross the end of RAM */
+        for (unsigned i = 0; i < 1023; ++i) KR_ENTER(0x8C014000u);
+    }
     for (;;) KR_POLL(1024);
 }
 

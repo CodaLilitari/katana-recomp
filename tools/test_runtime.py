@@ -53,6 +53,19 @@ def check_trace(exe, tmp, env):
     check(0, first, second, KR_WATCH=watches, KR_CYCLES="10000", KR_WATCH_ARGS="64")
     for invalid in ("-1", "2.0", "65", "18446744073709551616"):
         check(2, "invalid KR_WATCH_ARGS", KR_WATCH_ARGS=invalid)
+    vectors = "8c014000:r4+00000004,8c014000:8c001004"
+    samples = check(0, "watch 8c014000 hits=1025", "vec 0 pc=8c014000 hit=1 cycle=24 pr=8c01000c "
+                    "address=00000003 unavailable", "address=8cfffff8 unavailable",
+                    KR_WATCH=watches, KR_CYCLES="100000", KR_FIXTURE_VEC="1", KR_WATCH_VEC=vectors)
+    for slot in (0, 1):
+        line = (f"vec {slot} pc=8c014000 hit=2 cycle=48 pr=8c010020 address=8c001004 "
+                "words=3f800000,bf000000,80000000")
+        if line not in samples or samples.count(f"vec {slot} pc=") != 1024:
+            raise RuntimeError("invalid RAM vector sample or bound")
+    for invalid in ("8c010002:8c001000", "8c014000:8cfffff8", "8c014000:005f6900", "8c014000:8c000001",
+                    "8c014000:r4+1", "8c014000:r4+01000000", vectors + ",", vectors + "," + vectors,
+                    ",".join(f"8c014000:8c00{i * 4:04x}" for i in range(5))):
+        check(2, "invalid KR_WATCH_VEC", KR_WATCH=watches, KR_WATCH_VEC=invalid)
     check(0, "ta_blocks=28 render_requests=0",
           "ta polygons=2 sprites=2 modifiers=2 textured=3 vertices=6 strips=2 lists=1,1,1,0,1",
           "ta orphans=1 invalid_lists=1 partial=2 reserved=1 nonfinite_xyz=1 short_strips=1 pending=1",

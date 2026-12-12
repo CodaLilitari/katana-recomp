@@ -44,6 +44,7 @@ Trace builds provide the following controls. They use virtual time for input and
 | `KR_CYCLES` | Stop successfully at the first device event at or beyond this unsigned decimal cycle number. Zero or unset disables it. The stop can overshoot the requested number. |
 | `KR_WATCH` | Comma-separated guest function entries, each eight hexadecimal digits with no prefix. Up to 32 distinct even addresses. Reports counts, first and last cycle, and corresponding return addresses. |
 | `KR_WATCH_ARGS` | Decimal 0 to 64. Log the first N hits of each watched address with cycle, PR and hexadecimal R4 through R7. Zero or unset disables this output. |
+| `KR_WATCH_VEC` | At a watched entry, sample three aligned words from main RAM at an absolute address or R4 plus an offset. See below. Disabled by default. |
 | `KR_MAPLE_SCRIPT` | [Timed port A button changes](maple.md). For example, `90:0008,96:0000` holds Start on frames 90 through 95. |
 | `KR_LOG_SQ` | When set, summarize [store-queue destinations](graphics-trace.md) by guest instruction and address window. Check the untracked count. |
 | `KR_LOG_GDROM` | When set with a disc, trace the drive calls and sector transfers to standard error. |
@@ -58,5 +59,18 @@ katana-recomp: args 8c014000 hit=2 cycle=48 pr=8c010020 r4=12345678 r5=00000005 
 ```
 
 R4 through R7 are the guest's live register words. Determine which ones are arguments from the call site. The trace never follows a pointer. Keep logs private because register values may contain input data. Recompile and relink older trace builds when updating the watch hook.
+
+### Sampling a position
+
+For an entry already in `KR_WATCH`, set `KR_WATCH_VEC` to a comma-separated list of up to four unique sources. Use eight hexadecimal digits for the entry and the absolute address or unsigned byte offset. Use lowercase `r4+` for a relative source. The following example matches the synthetic [trace fixture](../tests/test_trace.c).
+
+```text
+KR_WATCH=8c014000
+KR_WATCH_VEC=8c014000:r4+00000004,8c014000:8c001004
+```
+
+Source numbers start at zero in list order. The trace reports the first 1,024 hits per source, independently of `KR_WATCH_ARGS`. Each line identifies the entry, hit number, cycle, PR, effective address and three hexadecimal words. Interpret the words as floats only when the caller and field layout justify that. The sampler reads main RAM directly. It never follows a second pointer or touches a device register. Invalid absolute sources fail at startup. A relative source with an invalid base, bad alignment or a span crossing the RAM boundary reports `unavailable`. Keep raw traces local.
+
+### Exit status
 
 A cycle target returns 0. Check the reported cycle, counts and input observations before interpreting it as progress. Bad watch lists or diagnostic limits return 2. Missing requested disc data at startup or a bad boot image returns 1. The headless fixture in `tests/test_trace.c` exercises two colliding entries, an unvisited entry, reproducibility and error handling through `tools/test_runtime.py`.
