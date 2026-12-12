@@ -49,7 +49,7 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 Follow [the headless guide](headless.md). It keeps generated code outside the checkout, limits compiler concurrency and sets an external deadline. Use `KR_CYCLES` for a comparable stop across machines and `KR_WATCH` for function hits. `KR_WATCH_ARGS` adds a bounded per-function sample of R4 through R7 and PR. `KR_WATCH_VEC` can compare an R4-relative triplet with an absolute RAM triplet at the same call. Rebuild all trace objects after the watch hook change. The default wall-clock timeout is only a diagnostic guard.
 
-On 12 December 2026 the disc-free checks passed with `python -B -m unittest discover tests` and `python -B tools/test_runtime.py`. The latter covers eleven C11 suites and a [38-byte translation test](headless.md#check-the-toolchain-without-a-disc). They also passed with GCC AddressSanitizer and UndefinedBehaviorSanitizer. A US V1.001 scan found 4,480 functions and resolved all 192 distinct relative branch sites it reached. Two undecodable marks and unresolved register-indirect calls and jumps remain.
+On 12 December 2026 the disc-free checks passed with `python -B -m unittest discover tests` and `python -B tools/test_runtime.py`. The latter covers twelve C11 suites including [integer differential checks](integer-tests.md), and a [38-byte translation test](headless.md#check-the-toolchain-without-a-disc). They also passed with GCC AddressSanitizer and UndefinedBehaviorSanitizer. A US V1.001 scan found 4,480 functions and resolved all 192 distinct relative branch sites it reached. Two undecodable marks and unresolved register-indirect calls and jumps remain.
 
 ## Gotchas
 

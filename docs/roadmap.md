@@ -26,7 +26,8 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 - [x] Dispatch table for indirect jumps; hard errors with addresses for unknown targets
 - [ ] Static FPU mode tracking, to drop the run-time PR/SZ checks
 - [ ] Ahead-of-time modules for code loaded at run time
-- [ ] An instruction-level reference model written from the SH-4 manual, and differential tests of the emitter against it
+- [x] Compare [17 integer instruction forms](integer-tests.md) against an independent calculation using synthetic inputs
+- [ ] Extend the instruction reference model to additional integer operations, branches and floating-point modes
 
 ## Phase 3: runtime core
 

@@ -170,30 +170,50 @@ static inline void kr_div1(kr_ctx *c, int m, int n) {
     c->t = (c->q == c->m);
 }
 
+/* Interpret an unsigned 16- or 32-bit operand without narrowing a value
+ * outside the signed type's range. Flip the sign bit, then remove its bias. */
+static inline int64_t kr_mac_signed(uint32_t value, uint32_t sign) {
+    return (int64_t)(value ^ sign) - sign;
+}
+
+/* With SR.S clear both multiply-accumulates wrap modulo 2^64.
+ * The signed product fits in int64_t but adding the accumulator may not. */
+static inline void kr_mac_add(kr_ctx *c, int64_t product) {
+    uint64_t acc = ((uint64_t)c->mach << 32) | c->macl;
+    acc += (uint64_t)product;
+    c->mach = (uint32_t)(acc >> 32);
+    c->macl = (uint32_t)acc;
+}
+
 static inline void kr_mac_w(kr_ctx *c, int m, int n) {
-    int32_t a = (int16_t)kr_read16(c, c->r[n]); c->r[n] += 2;
-    int32_t b = (int16_t)kr_read16(c, c->r[m]); c->r[m] += 2;
-    int64_t prod = (int64_t)a * b;
+    int64_t a = kr_mac_signed(kr_read16(c, c->r[n]), 0x8000u); c->r[n] += 2;
+    int64_t b = kr_mac_signed(kr_read16(c, c->r[m]), 0x8000u); c->r[m] += 2;
+    int64_t prod = a * b;
     if (c->s) {
-        int64_t acc = (int64_t)(int32_t)c->macl + prod;
+        int64_t acc = kr_mac_signed(c->macl, 0x80000000u) + prod;
         if (acc > 0x7FFFFFFF) { acc = 0x7FFFFFFF; c->mach |= 1; }
         else if (acc < -0x80000000LL) { acc = -0x80000000LL; c->mach |= 1; }
         c->macl = (uint32_t)acc;
     } else {
-        int64_t acc = (int64_t)(((uint64_t)c->mach << 32) | c->macl) + prod;
-        c->mach = (uint32_t)((uint64_t)acc >> 32); c->macl = (uint32_t)acc;
+        kr_mac_add(c, prod);
     }
 }
 
 static inline void kr_mac_l(kr_ctx *c, int m, int n) {
-    int64_t a = (int32_t)kr_read32(c, c->r[n]); c->r[n] += 4;
-    int64_t b = (int32_t)kr_read32(c, c->r[m]); c->r[m] += 4;
-    int64_t acc = (int64_t)(((uint64_t)c->mach << 32) | c->macl) + a * b;
-    if (c->s) {
-        const int64_t hi = 0x00007FFFFFFFFFFFLL, lo = -0x0000800000000000LL;
-        if (acc > hi) acc = hi; else if (acc < lo) acc = lo;
+    int64_t a = kr_mac_signed(kr_read32(c, c->r[n]), 0x80000000u); c->r[n] += 4;
+    int64_t b = kr_mac_signed(kr_read32(c, c->r[m]), 0x80000000u); c->r[m] += 4;
+    if (!c->s) {
+        kr_mac_add(c, a * b);
+        return;
     }
-    c->mach = (uint32_t)((uint64_t)acc >> 32); c->macl = (uint32_t)acc;
+    /* SH-4 Software Manual 9.54: only the low 48 bits participate.
+     * Keep MACH[31:16] and avoid shifting a negative signed value. */
+    int64_t high = kr_mac_signed(c->mach & 0xFFFFu, 0x8000u);
+    int64_t acc = high * 0x100000000LL + c->macl + a * b;
+    const int64_t hi = 0x00007FFFFFFFFFFFLL, lo = -0x0000800000000000LL;
+    if (acc > hi) acc = hi; else if (acc < lo) acc = lo;
+    c->mach = (c->mach & 0xFFFF0000u) | ((uint32_t)((uint64_t)acc >> 32) & 0xFFFFu);
+    c->macl = (uint32_t)acc;
 }
 
 static inline uint32_t kr_shad(uint32_t rn, uint32_t rm) {

@@ -302,7 +302,8 @@ class FunctionEmitter:
             if key.endswith("@r{m},r{n}"):
                 return f"{Rn} = {rd.format(Rm)};"
             if key.endswith("r{m},@-r{n}"):
-                return f"{Rn} -= {step}; " + wr.format(Rn, Rm)
+                # MOV.B/W/L Rm,@-Rn stores the original value, even for Rm == Rn.
+                return wr.format(f"{Rn} - {step}u", Rm) + f" {Rn} -= {step}u;"
             if key.endswith("@r{m}+,r{n}"):
                 if m == n:
                     return f"{Rn} = {rd.format(Rm)};"

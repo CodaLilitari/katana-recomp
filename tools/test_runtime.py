@@ -22,6 +22,7 @@ SUITES = {
     "ocram": CORE,
     "texture": (*CORE, "texture"),
     "fsca": CORE,
+    "integer": CORE,
     "disc_audio": CORE,
     "resume": CORE,
     "trace": (*CORE, "texture", "headless"),
@@ -168,6 +169,10 @@ def main():
             sources += [ROOT / "runtime/src" / f"kr_{m}.c" for m in modules]
             libs = [] if os.name == "nt" else ["-lm"]
             extra = ["-DKR_TRACE"] if name == "trace" else []
+            if name == "integer":
+                subprocess.run([sys.executable, "-I", "-B", ROOT / "tests/sh4_vectors.py"],
+                               check=True, cwd=tmp, env=env, timeout=30)
+                extra = ["-I", tmp]
             subprocess.run([args.cc, *flags, *extra, *sources, *libs, "-o", exe],
                            check=True, cwd=tmp, timeout=90)
             if name == "disc_audio":
