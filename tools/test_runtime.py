@@ -17,6 +17,7 @@ SUITES = {
     "gdrom_getscd": ("disc",),
     "dev_dma": CORE,
     "ocram": CORE,
+    "fsca": CORE,
     "disc_audio": CORE,
     "resume": CORE,
     "trace": (*CORE, "headless"),
@@ -91,7 +92,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc", default=os.environ.get("CC", "clang" if os.name == "nt" else "cc"))
     args = parser.parse_args()
-    flags = ["-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-I", ROOT / "runtime/include"]
+    flags = ["-std=c11", "-O1", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", "-I", ROOT / "runtime/include"]
     if os.name == "nt":
         flags.append("-D_CRT_SECURE_NO_WARNINGS")
     with tempfile.TemporaryDirectory(prefix="kr-tests-") as tmp:

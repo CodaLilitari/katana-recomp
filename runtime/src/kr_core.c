@@ -381,10 +381,33 @@ void kr_rte(kr_ctx *c) {
 
 /* ---- vector instructions ------------------------------------------------------------------ */
 
+/* Reduce the integer phase before converting to radians. Host libm
+ * results can differ by a binary32 step under FE_TOWARDZERO. The sine
+ * series through x^19 on [0, pi/2] has remainder below 3e-16 before
+ * rounding. Explicit endpoints keep whole quarter turns exact. */
+static float turn_sine(uint32_t phase) {
+    unsigned step = phase & 0x3FFFu;
+    if (phase & 0x4000u) step = 0x4000u - step;
+    if (!step) return 0.0f;
+    if (step == 0x4000u) return (phase & 0x8000u) ? -1.0f : 1.0f;
+    double x = step * (6.283185307179586 / 65536.0);
+    double z = x * x;
+    double p = -1.0 / 121645100408832000.0;
+    p =  1.0 / 355687428096000.0 + z * p;
+    p = -1.0 / 1307674368000.0 + z * p;
+    p =  1.0 / 6227020800.0 + z * p;
+    p = -1.0 / 39916800.0 + z * p;
+    p =  1.0 / 362880.0 + z * p;
+    p = -1.0 / 5040.0 + z * p;
+    p =  1.0 / 120.0 + z * p;
+    p = -1.0 / 6.0 + z * p;
+    float value = (float)(x * (1.0 + z * p));
+    return (phase & 0x8000u) ? -value : value;
+}
+
 void kr_fsca(kr_ctx *c, int n) {
-    double angle = (double)(c->fpul & 0xFFFFu) * (6.283185307179586 / 65536.0);
-    kr_setf(c, n, (float)sin(angle));
-    kr_setf(c, n + 1, (float)cos(angle));
+    kr_setf(c, n, turn_sine(c->fpul));
+    kr_setf(c, n + 1, turn_sine(c->fpul + 0x4000u));
 }
 
 void kr_fipr(kr_ctx *c, int m, int n) {

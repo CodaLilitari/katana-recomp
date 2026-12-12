@@ -40,11 +40,15 @@ Andrei started [demolition-dc-recomp](https://github.com/CodaLilitari/demolition
 6. **Library signatures** (format, matcher), then the library replacements in the order Demolition needs them.
 7. **Better register tracking** in discovery: stack slots and struct loads, to resolve more indirect calls. Every "call to unknown function" abort names a function discovery missed; fix discovery for its pattern rather than listing addresses by hand.
 
+### Floating point
+
+[FSCA](fsca.md) uses integer phase reduction and a polynomial approximation. Test both rounding modes when changing this path. The old host math calls produced platform-dependent results under truncation.
+
 ### Build and validation
 
 Follow [the headless guide](headless.md). It keeps generated code outside the checkout, limits compiler concurrency and sets an external deadline. Use `KR_CYCLES` for a comparable stop across machines and `KR_WATCH` for function hits. `KR_WATCH_ARGS` adds a bounded per-function sample of R4 through R7 and PR. `KR_WATCH_VEC` can compare an R4-relative triplet with an absolute RAM triplet at the same call. Rebuild all trace objects after the watch hook change. The default wall-clock timeout is only a diagnostic guard.
 
-On 12 December 2026 the disc-free checks passed with `python -B -m unittest discover tests` and `python -B tools/test_runtime.py`. The latter covers nine C11 suites. All nine also passed with GCC AddressSanitizer and UndefinedBehaviorSanitizer. A US V1.001 scan found 4,480 functions and resolved all 192 distinct relative branch sites it reached. Two undecodable marks and unresolved register-indirect calls and jumps remain.
+On 12 December 2026 the disc-free checks passed with `python -B -m unittest discover tests` and `python -B tools/test_runtime.py`. The latter covers ten C11 suites. All ten also passed with GCC AddressSanitizer and UndefinedBehaviorSanitizer. A US V1.001 scan found 4,480 functions and resolved all 192 distinct relative branch sites it reached. Two undecodable marks and unresolved register-indirect calls and jumps remain.
 
 ## Gotchas
 
