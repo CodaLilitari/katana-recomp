@@ -9,9 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define DESC 0x8C000100u
+#define RECV 0x8C000400u
+#define FRAME_CYCLES (200000000ull / 60u)
+
 enum {
-    DESC = 0x8C000100u,
-    RECV = 0x8C000400u,
     PORT_A = 0x20u,
     CONTROLLER = 0x01000000u,
     START = 0x0008u
@@ -20,6 +22,7 @@ enum {
 /* Synthetic guest RAM; unused non-RAM accesses are stubbed for linking. */
 static uint8_t ram[64u << 10];
 uint8_t *kr_ram = ram;
+uint64_t kr_cycles;
 
 uint8_t kr_read8_slow(kr_ctx *c, uint32_t a) {
     (void)c; (void)a; assert(0 && "unexpected slow read8"); return 0;
@@ -40,13 +43,20 @@ void kr_write32_slow(kr_ctx *c, uint32_t a, uint32_t v) {
     (void)c; (void)a; (void)v; assert(0 && "unexpected slow write32");
 }
 
-static void start_environment(int enabled) {
+static void set_environment(const char *name, const char *value) {
 #ifdef _WIN32
-    _putenv(enabled ? "KR_MAPLE_START=1" : "KR_MAPLE_START=");
+    int result = _putenv_s(name, value ? value : "");
 #else
-    if (enabled) setenv("KR_MAPLE_START", "1", 1);
-    else unsetenv("KR_MAPLE_START");
+    int result = value ? setenv(name, value, 1) : unsetenv(name);
 #endif
+    assert(result == 0);
+}
+
+static void reset_input(const char *script, int start) {
+    set_environment("KR_MAPLE_SCRIPT", script);
+    set_environment("KR_MAPLE_START", start ? "1" : NULL);
+    kr_cycles = 0;
+    kr_maple_reset();
 }
 
 static uint32_t frame_word(uint32_t logical) {
@@ -100,8 +110,7 @@ static void test_extended_device_info(kr_ctx *c) {
 }
 
 static void test_scripted_start_is_one_poll(kr_ctx *c) {
-    kr_maple_set_buttons(0);
-    start_environment(1);
+    reset_input(NULL, 1);
 
     /* A missing function word must not borrow the next descriptor or consume Start.
      * Reject conflicting lengths and an oversized Get Condition as well. */
@@ -126,7 +135,91 @@ static void test_scripted_start_is_one_poll(kr_ctx *c) {
     assert(request(c, 0x09, PORT_A, 0, CONTROLLER) == frame_word(0x08002003u));
     assert(kr_read32(c, RECV + 8) == 0x0000FFFFu);
     assert(kr_read32(c, RECV + 12) == 0x80808080u);
-    start_environment(0);
+    reset_input(NULL, 0);
+}
+
+static uint16_t pressed_at(kr_ctx *c, uint64_t cycles) {
+    kr_cycles = cycles;
+    assert(request(c, 0x09, PORT_A, 0, CONTROLLER) == frame_word(0x08002003u));
+    return (uint16_t)~kr_read32(c, RECV + 8);
+}
+
+/* Must run before the first runtime reset. */
+static void test_standalone_input(kr_ctx *c) {
+    set_environment("KR_MAPLE_SCRIPT", "0:2");
+    set_environment("KR_MAPLE_START", "1");
+    kr_maple_set_buttons(0x0040u);
+    assert(pressed_at(c, 0) == 0x004Au);
+    assert(pressed_at(c, 0) == 0x0042u);
+}
+
+static void test_script_transitions(kr_ctx *c) {
+    reset_input("90:0008,96:0000,300:0008,306:0000", 0);
+    assert(pressed_at(c, 90 * FRAME_CYCLES - 1) == 0);
+    assert(pressed_at(c, 90 * FRAME_CYCLES) == START);
+    assert(pressed_at(c, 90 * FRAME_CYCLES) == START);
+    assert(pressed_at(c, 96 * FRAME_CYCLES - 1) == START);
+    assert(pressed_at(c, 96 * FRAME_CYCLES) == 0);
+    assert(pressed_at(c, 305 * FRAME_CYCLES) == START);
+    assert(pressed_at(c, 306 * FRAME_CYCLES) == 0);
+
+    /* Missed polls do not queue stale presses. The last mask holds indefinitely. */
+    reset_input("1:8,2:0,4:aBcD", 0);
+    assert(pressed_at(c, 3 * FRAME_CYCLES) == 0);
+    assert(pressed_at(c, UINT64_MAX) == 0xABCDu);
+    assert(pressed_at(c, FRAME_CYCLES) == START);
+}
+
+static void test_script_and_host_reset(kr_ctx *c) {
+    reset_input("0:0004,1:0", 1);
+    kr_maple_set_buttons(0x0010u);
+    assert(pressed_at(c, 0) == 0x001Cu);
+    /* Guest Reset is a controller command, not runtime reinitialization. */
+    assert(request(c, 0x03, PORT_A, 0, 0) == frame_word(0x07002000u));
+    assert(pressed_at(c, 0) == 0x0014u);
+    assert(pressed_at(c, FRAME_CYCLES) == 0x0010u);
+
+    /* Reinitializing clears host state, reloads the script and re-arms Start. */
+    set_environment("KR_MAPLE_SCRIPT", "0:2");
+    assert(pressed_at(c, FRAME_CYCLES) == 0x0010u);
+    kr_maple_reset();
+    assert(pressed_at(c, 0) == 0x000Au);
+    assert(pressed_at(c, 0) == 0x0002u);
+    reset_input(NULL, 0);
+    assert(pressed_at(c, 0) == 0);
+}
+
+static void test_invalid_scripts(kr_ctx *c) {
+    static const char *const bad[] = {
+        ":1", "-1:2", " 0:1", "0:1,", "0:1,,2:4", "0:1,2:", "0:1,2x4",
+        "0:1,2:0x8", "0:1,2:8z", "0:1,2:10000", "0:1,0:2", "0:1,3:2,2:0",
+        "0:1,18446744073709551616:2", "0:1,5534023775516:2"
+    };
+    /* Last reachable virtual frame, floor(UINT64_MAX / FRAME_CYCLES). */
+    reset_input("0:FFFF,5534023775515:0001", 0);
+    assert(pressed_at(c, 0) == 0xFFFFu);
+    assert(pressed_at(c, UINT64_MAX) == 1);
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        reset_input(bad[i], 1);
+        kr_maple_set_buttons(0x0040u);
+        assert(pressed_at(c, 0) == (0x0040u | START));
+        assert(pressed_at(c, UINT64_MAX) == 0x0040u);
+    }
+
+    char many[8192];
+    size_t used = 0;
+    for (unsigned i = 0; i <= 1024; i++) {
+        int n = snprintf(many + used, sizeof many - used, "%s%u:1", i ? "," : "", i);
+        assert(n > 0 && (size_t)n < sizeof many - used);
+        used += (size_t)n;
+        if (i == 1023) {
+            reset_input(many, 0);
+            assert(pressed_at(c, 0) == 1);
+        }
+    }
+    reset_input(many, 0);
+    assert(pressed_at(c, 0) == 0);
+    reset_input(NULL, 0);
 }
 
 static void test_host_buttons(kr_ctx *c) {
@@ -181,12 +274,16 @@ static void test_observed_dma_byte_order(kr_ctx *c) {
 
 int main(void) {
     kr_ctx c = {0};
-    start_environment(0);
+    test_standalone_input(&c);
+    reset_input(NULL, 0);
     test_device_info(&c);
     test_extended_device_info(&c);
     test_no_response_and_errors(&c);
     test_response_recipient(&c);
     test_scripted_start_is_one_poll(&c);
+    test_script_transitions(&c);
+    test_script_and_host_reset(&c);
+    test_invalid_scripts(&c);
     test_host_buttons(&c);
     test_observed_dma_byte_order(&c);
     puts("Maple controller tests passed");

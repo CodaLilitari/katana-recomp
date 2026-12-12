@@ -11,36 +11,39 @@ AICA RAM is 2 MiB. During initial driver setup at `0x8C0D3C04`, the host reads i
 | `0xC8` | request doorbell offset | `0x0000B400` |
 | `0xD0` | request-ring offset | `0x0000B200` |
 | `0xE4` | response-stream offset | `0x00000BEC` |
+| `0xE8` | table of 64 channel cursors | `0x00000C34` |
+| `0xEC` | first free sound RAM byte | zero before startup, `0x00030040` after release |
 
-The runtime accepts aligned, non-overlapping ring and doorbell offsets within RAM, beyond the observed header ending at `0xE8` (exclusive). This bounds check is a conservative implementation choice. The request ring has 32 entries of 16 bytes. A zero low 16-bit word means that an entry is free; a nonzero value is its command/occupied status. The host writes four words to an entry and then writes 32-bit `0xFFFFFFFF` to the doorbell. The native consumer accepts entries in order, clears only the low 16-bit status, and preserves all payload bytes.
+The runtime accepts aligned, non-overlapping ring and doorbell offsets within RAM, beyond the observed header ending at `0xF0` (exclusive). This bounds check is a conservative implementation choice. The request ring has 32 entries of 16 bytes. A zero low 16-bit word means that an entry is free; a nonzero value is its command/occupied status. The host writes four words to an entry and then writes 32-bit `0xFFFFFFFF` to the doorbell. The native consumer accepts entries in order, clears only the low 16-bit status, and preserves all payload bytes.
 
 Initially observed commands are CD pan `0x36` (`0x7F000036`) and CD volume `0x35` (`0x60600035`). Sofdec digital-audio setup subsequently uses `0x90` (open), `0x30` (loop points), and other requests including `0x91`, `0x96`, `0x97`, `0x9D`, and `0xAC`. Transport completion is implemented for every command; unknown command effects produce bounded diagnostics rather than fabricated responses.
 
-## Replacement driver images
+## Reset and the sound heap
 
-The initial image copy is `0x4AEC` bytes from the ARM initialization path at `0x8C0D3CC2`. A later `0x17DC8`-byte image copy returns to `0x8C05B2C8`. The latter overwrites the live request ring with image data. It also leaves the published `0xD0` value as zero and changes `0xE4` to `0x0000BC84`, while the host continues using its cached doorbell `0xB400`, ring `0xB200`, and next producer position.
+The host sets bit 0 of physical `0x00702C00`, copies the driver and clears the bit. Writes during reset are ordinary RAM stores. The native implementation recognizes the measured AUDIO64 interface by its doorbell, ring, response and cursor offsets and requires an unset heap word. On release it publishes `0x30040` and clears the 64 cursors. Other layouts do not get this reservation. A new reset or a write to the request, doorbell or position header invalidates the active cursor state.
 
-There is no second ARM reset/release sequence after this later copy. The only observed ARM-control sequence is in `0x8C0D3C04`: the generic accessors at `0x8C0D320A` and `0x8C0D327A` access physical `0x00702C00`, set bit 0 before the initial firmware copy, and clear it afterward.
+**How the boundary was measured.** On 12 December 2026 a private black-box test loaded the US disc's 19,180-byte `AUDIO64.DRV` (SHA-256 `5f99adacb1af9c0648d9b64fdf48a4a6dc17d566bbafa105577da48ce891cb51`) at address zero in Unicorn 2.1.4 ARM little-endian mode. The fixture supplied 2 MiB of zeroed RAM and flat register storage at ARM `0x800000`–`0x80FFFF`, with a two-million-instruction limit. A memory-write hook observed a 32-bit write of `0x30040` at `0xEC` from PC `0x154`. The runtime has no dependency on that tool, the driver binary or an ARM interpreter. This is a measurement of one driver layout.
 
-The native transport therefore models the host-visible replacement behavior directly:
+**Correction to the initial trace.** The later `0x17DC8`-byte copy at `0x8C05B2C8` is the allocated `/SHELL/SOUNDS.SND` bank (LBA 375489, 97,736 bytes). The earlier “replacement driver” interpretation was wrong. The allocator reads the first free byte after reset at `0x8C0D3CFA`. When that field was zero it returned the start of sound RAM, overwriting the request ring and changing the cursor offset from `0xC34` to the unaligned `0x4449`. The corrected run records `0xA0830040` at both the heap base `0x8C1B44F8` and destination `0x8C202910`. This removes the former workaround that cleared status bytes during arbitrary uploads.
 
-1. A 32-bit write at AICA RAM offset zero after interface initialization begins a sequential image upload.
-2. As sequential image writes overwrite request-status words, only their low 16 bits are cleared. This makes every slot free by the time the host performs its post-copy occupancy check.
-3. The cached interface, producer/consumer position, and non-status image bytes are retained.
-4. A sequential all-ones word is still image data, including at the doorbell address. The first non-sequential write ends upload tracking. Doorbells then consume from the preserved position. Outside an upload, even a partial rewrite of an interface offset selects a fresh generation.
+## Playback position
 
-This behavior is based on the observed host protocol. It is not presented as complete AICA hardware semantics.
+The read path at `0x8C0D0CE6` uses the word at `0xE8` plus four times the channel number. At `0x8C0D3230` the host rejects an unaligned source. Restoring the table alone allowed polling but left the decoder in state 4 after two YUV textures. Timed cursors advanced the stream without an input script. A diagnostic trace saw the inner player reach 6 and the outer player reach 3 at the end of the first logo.
 
-## Startup observations
+| Request | Cursor behavior | Host evidence |
+| --- | --- | --- |
+| `0x90`, `0x91` | Open or clear a channel. Open carries channel byte 2, sound address or offset, byte length, format and a high-byte-first pitch word. | `0x8C0D1A4E`, `0x8C03EA54` |
+| `0x30` | Loop in samples from start inclusive to end exclusive. The observed PCM16 buffer has 16,384 bytes and 8,192 samples. | `0x8C0D1206`, `0x8C03E644` |
+| `0x9C`, `0x9D` | Start or stop a mask. Word at +4 selects channels 32–63 and +8 selects 0–31. | `0x8C0D179C`, `0x8C03E7DA`, `0x8C03E892` |
+| `0xAC` | Apply the old pitch up to this tick, then change fraction and octave. | `0x8C0D1B40`, `0x8C0D1644` |
+| `0x96`, `0x97` | Acknowledge level and pan requests. These do not move the cursor. | `0x8C03EB66`, request trace |
 
-In Kimi’s initial trace without the transport, request submission failed at `0x8C0D2E54`, leading to `E2012 mwPlyCreate:can't create SFD`, two guest fatal checks, and a null call at virtual cycle `188326193` (frame 56). With the transport, that error and the queue-full loop are gone. Requests complete through ring wraparound. The original run then stalled in a poll at `0x8C0CA6D8`. With the [YUV converter](yuv.md) enabled, the headless run leaves that poll and reaches a later wait during startup.
+Each tick is derived from absolute SH-4 virtual cycles at 200 MHz and the 44,100 Hz output clock. Pitch scales the sample step by `(1024 + fine) / 1024 × 2^octave`. The encoded octave is a signed four-bit value. An 18-bit fractional phase preserves the finest step down to octave −8. See the [AICA channel overview](https://iamsh4.github.io/dc-manatee/channel.html) and the conversion constants at `0x8C0D176C` and `0x8C0D177C`. See also the [Dreamcast memory map](https://mc.pp.se/dc/memory.html).
 
-`tests/test_aica.c` covers captured packets, first initialization, spurious writes, transport-complete commands, ordered wraparound, interface changes, same-address rewrites, sequential replacement images with changed header values, preservation of producer position and payload, invalid offsets, and unchanged response bytes. It builds with strict C11 warnings and passes.
+The position is updated lazily on aligned cursor reads, pitch changes and key-off. Channel formats determine length only. The runtime does not decode or mix audio. Stop freezes the position and restart begins at zero. This is a deterministic model of the observed host interface. It does not claim hardware-exact timing.
 
-## Still pending
+## Coverage and limits
 
-- Audio effects of digital-open, loop, mixer, stream, and other requests; no audio output is claimed.
-- The response stream advertised at `0xE4`, response generation, and the external interrupt mechanism. No responses are synthesized.
-- Functional behavior for physical `0x00702C00`, `0x007028B4`, `0x007028BC`, and the `0x00703xxx` register range.
-- CD audio decoding and FLAC-coded CHD audio hunks.
-- The remaining movie startup wait. The role of AICA responses in this wait is unknown.
+`tests/test_aica.c` checks reset isolation, invalid offsets and spans, partial header rewrites, command order, wraparound, stereo synchronization, high channel masks, pitch changes, loop offsets, long time jumps and unchanged response bytes. `tools/test_runtime.py` runs it without game files.
+
+The response ring at `0xE4`, stream callbacks, the external interrupt, additional requests such as `0x92`, `0x94` and `0xAD`, DSP registers and audible output remain open.

@@ -11,6 +11,27 @@ from recomp.sh4.analysis import Binary, _jump_table, discover  # noqa: E402
 
 
 class JumpTables(unittest.TestCase):
+    def test_taken_delayed_branch_carries_slot_write_to_switch_bound(self):
+        for branch in (0x8D02, 0x8F02):  # bt/s and bf/s to offset 0x0a
+            for slot in (0xE101, 0x6143):  # mov #1,r1 or mov r4,r1
+                with self.subTest(branch=branch, slot=slot):
+                    ops = [
+                        0xE105, branch, slot, 0x000B, 0x0009,  # stale bound, branch, slot, rts, nop
+                        0x3216, 0x890A,  # cmp/hi r1,r2 and bt default
+                        0xC703, 0x322C, 0x032D,  # mova table,r0; add r2,r2; mov.w @(r0,r2),r3
+                        0x0323, 0x0009,  # braf r3; nop
+                        0x000B, 0x0009, 8, 0,  # case 1 and table at 0x1c
+                        0x000B, 0x0009, 0x000B, 0x0009,  # case 0 and default
+                    ]
+                    binary = Binary(struct.pack("<" + "H" * len(ops), *ops), 0x1000)
+                    fn = discover(binary, [0x1000], scan_pointers=False, scan_gaps=False).functions[0x1000]
+                    if slot == 0xE101:
+                        self.assertEqual(fn.braf_targets, {0x1014: [0x1020, 0x1018]})
+                        self.assertEqual(fn.tables, [(0x101C, 2, 2)])
+                    else:
+                        self.assertFalse(fn.braf_targets)
+                        self.assertIn((0x1014, "braf"), fn.unresolved)
+
     def test_braf_uses_only_extension_after_the_load(self):
         # mov #1,r1; cmp/hs r1,r0; mov r0,r1. The offset is either -128 or +128.
         for before in (False, True):
@@ -27,6 +48,21 @@ class JumpTables(unittest.TestCase):
                 table = _jump_table(b, path, branch)
                 self.assertIsNotNone(table)
                 self.assertEqual(table[3], [branch.addr + 4 + (-128 if before else 128)])
+
+    def test_copy_between_indexed_load_and_relative_branch(self):
+        # The signed offset goes through a register move. A later write of
+        # an unrelated value to that register must kill the inference.
+        for last in (0x0009, 0xE400):
+            with self.subTest(last=last):
+                ops = [0xE101, 0x3212, 0xC703, 0x322C, 0x032D, 0x6433,
+                       last, 0x0423, 0x0009, 0x0009, 0xFFEE]
+                b = Binary(struct.pack("<" + "H" * len(ops), *ops), 0x1000)
+                path = [b.instr(0x1000 + 2 * i) for i in range(7)]
+                table = _jump_table(b, path, b.instr(0x100E))
+                if last == 0x0009:
+                    self.assertEqual(table, (0x1014, 1, 2, [0x1000]))
+                else:
+                    self.assertIsNone(table)
 
     def test_unsigned_bound_comparisons(self):
         base = 0x1000

@@ -1,0 +1,50 @@
+# Headless builds
+
+Use your own boot executable and keep the generated C, executable, disc tracks and logs local. The runner uses Python 3.10+ with the standard library and a C11 compiler. GCC and Clang use the same command line. On Windows, use the LLVM `clang.exe` driver with the Windows SDK and MSVC build tools installed.
+
+## First build from a game checkout
+
+Start at the root of a game checkout that includes the `katana-recomp` submodule. The example assumes a fresh directory named `dc-work` outside **all** Git checkouts. Replace `../dc-work` if that location is unsuitable. The disc tools write files at the named locations, so use new output directories and keep the original image separate.
+
+```sh
+python3 -B katana-recomp/tools/dcdisc.py extract "../dc-work/game.chd" "../dc-work/boot" /1ST_READ.BIN
+python3 -B katana-recomp/tools/dcdisc.py tracks "../dc-work/game.chd" "../dc-work/tracks"
+python3 -B katana-recomp/tools/headless.py "../dc-work/boot/1ST_READ.BIN" --disc "../dc-work/tracks" --scratch "../dc-work/builds"
+```
+
+On Windows use `python` or `py -3` in place of `python3`. For example, once the boot file and tracks exist, run this in PowerShell.
+
+```powershell
+python -B katana-recomp/tools/headless.py "../dc-work/boot/1ST_READ.BIN" --disc "../dc-work/tracks" --scratch "../dc-work/builds" --cc "C:\Program Files\LLVM\bin\clang.exe"
+```
+
+From the toolkit itself use `python3 -B tools/headless.py PATH/1ST_READ.BIN`. On POSIX, `sh tools/headless.sh PATH/1ST_READ.BIN` forwards the same arguments. Without a disc directory the runner only has the boot file, which limits how far startup can proceed.
+
+## Build and run options
+
+- Each invocation creates and prints a fresh `kr-headless-*` directory under `--scratch` or the system temporary directory. The helper checks both the supplied and resolved paths for ancestor `.git` directories and files, including submodules. It never cleans up or reuses a previous build.
+- Use `--build-only` to stop after linking. Run the printed executable directly with the same boot file and optional load address to repeat a test without rebuilding. Set `KR_DISC` to the track directory for a direct run. The helper's external deadline only applies when the helper launches the executable.
+- Use `--cc` or `CC` for a single compiler path or command name. The default is `clang` on Windows and `cc` elsewhere. The helper uses up to four compiler jobs. Set `-j 1` for a serial build.
+- `--base` sets the address for both recompilation and loading. The default is `0x8C010000`. `--per-file` sets functions per translation unit and `--overrides` takes the same CSV as `tools/recompile.py`.
+- Runtime `KR_*` variables pass through. `--disc` overrides `KR_DISC` and must point to a directory containing `disc.toc`. Relative disc paths are resolved from the invoking directory. The runner itself works in the new build directory.
+- The trace build checks `KR_TIMEOUT` in seconds at device events. Its default is 20. Zero disables that check. The helper also enforces an independent run deadline of at least 30 seconds or `KR_TIMEOUT` plus ten seconds, whichever is larger. Use `--run-timeout SECONDS` to choose a different external deadline, including when `KR_TIMEOUT=0`.
+
+The helper forwards ordinary process exit codes. A trace stop or diagnostic timeout returns 3. Check the diagnostic line for the reason. The helper returns 124 if it has to terminate a subprocess on its own deadline. Recompilation and linking each have 90 seconds, and each compiler invocation has 240 seconds. Compiler and runtime diagnostics appear on the console.
+
+For a reproducible report record the input hash, toolkit revision, compiler version, options, runtime variables and final diagnostic. A wall-clock deadline can stop different machines at different guest cycles. A linked executable or a long run alone does not demonstrate working graphics, audio or gameplay.
+
+## Repeat a guest-time checkpoint
+
+Trace builds provide the following controls. They use virtual time for input and observations. Only the independent timeout uses the host clock.
+
+| Variable | Behavior |
+| --- | --- |
+| `KR_CYCLES` | Stop successfully at the first device event at or beyond this unsigned decimal cycle number. Zero or unset disables it. The stop can overshoot the requested number. |
+| `KR_WATCH` | Comma-separated guest function entries, each eight hexadecimal digits with no prefix. Up to 32 distinct even addresses. Reports counts, first and last cycle, and corresponding return addresses. |
+| `KR_MAPLE_SCRIPT` | [Timed port A button changes](maple.md). For example, `90:0008,96:0000` holds Start on frames 90 through 95. |
+| `KR_LOG_GDROM` | When set with a disc, trace the drive calls and sector transfers to standard error. |
+| `KR_ABORT_ON_MENU` | When set, stop on a request to return to the console system menu or reset. This is separate from entering a game's menu. |
+
+A watch counts `KR_ENTER` before the entry's cycle increment. A continuation that bypasses the prologue does not count again. Equal bucket indices never combine two addresses. A count of zero means no entry was observed. The trace also counts completed YUV textures, 32-byte TA FIFO writes and render-start requests. None of these counters indicates that an image was displayed.
+
+A cycle target returns 0. Check the reported cycle, counts and input observations before interpreting it as progress. Bad watch lists or diagnostic limits return 2. Missing requested disc data at startup or a bad boot image returns 1. The headless fixture in `tests/test_trace.c` exercises two colliding entries, an unvisited entry, reproducibility and error handling through `tools/test_runtime.py`.

@@ -27,15 +27,28 @@
 uint64_t kr_cycles;
 uint64_t kr_next_event;
 
+#ifdef KR_TRACE
+static uint64_t yuv_textures, ta_blocks, render_requests;
+
+void kr_trace_devices(void) {
+    fprintf(stderr, "katana-recomp: yuv_textures=%llu ta_blocks=%llu render_requests=%llu\n",
+            (unsigned long long)yuv_textures, (unsigned long long)ta_blocks,
+            (unsigned long long)render_requests);
+}
+#define COUNT_EVENT(x) ((void)++(x))
+#else
+#define COUNT_EVENT(x) ((void)0)
+#endif
+
 /* storage owned by kr_core.c */
 uint8_t *kr_p4_ptr(uint32_t a);
 uint32_t *kr_holly_ptr(uint32_t phys);
 uint8_t *kr_vram_ptr(void);
 uint32_t kr_vram64_to_32(uint32_t off);
 
-#define CPU_HZ 200000000ull
+#define AICA_ARM_CONTROL 0x00702C00u
 #define LINES 525u
-#define CYCLES_PER_FRAME (CPU_HZ / 60u)
+#define CYCLES_PER_FRAME KR_FRAME_CYCLES
 #define CYCLES_PER_LINE (CYCLES_PER_FRAME / LINES)
 #define VBLANK_LINE 480u
 
@@ -304,6 +317,7 @@ static void yuv_write(const uint32_t data[8]) {
     set_reg(TA_YUV_TEX_CNT, ++yuv.block);
     if (yuv.block == columns * rows) {
         yuv.block = 0;
+        COUNT_EVENT(yuv_textures);
         kr_holly_raise(IST_YUV);
     }
 }
@@ -314,7 +328,7 @@ void kr_ta_write(kr_ctx *c, uint32_t phys, const uint32_t data[8]) {
      * the direct texture path (16 MB), whose bus width SB_LMMODE0 / SB_LMMODE1 select */
     phys &= 0x1FFFFFFFu;
     uint32_t sub = phys & 0x01FFFFFFu;
-    if (sub < 0x00800000u) { kr_ta_fifo(c, data); return; }
+    if (sub < 0x00800000u) { COUNT_EVENT(ta_blocks); kr_ta_fifo(c, data); return; }
     if (sub < 0x01000000u) { yuv_write(data); return; }
     int bus32 = (phys & 0x02000000u) ? (reg(SB_LMMODE1) & 1u) : (reg(SB_LMMODE0) & 1u);
     uint8_t *vram = kr_vram_ptr();
@@ -375,8 +389,16 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
     }
     if (a >= 0xE0000000u) return 0;
     uint32_t p = a & 0x1FFFFFFFu;
+    if (p == AICA_ARM_CONTROL) {
+        *v = kr_aica_control_read();
+        return 1;
+    }
+    if (p >= 0x00800000u && p < 0x00A00000u) {
+        kr_aica_before_read(p - 0x00800000u, size);
+        return 0;
+    }
     if ((size == 2 || size == 4) && (p == RTC_HIGH || p == RTC_LOW)) {
-        uint32_t seconds = RTC_START + (uint32_t)(kr_cycles / CPU_HZ);
+        uint32_t seconds = RTC_START + (uint32_t)(kr_cycles / KR_CPU_HZ);
         *v = p == RTC_HIGH ? seconds >> 16 : seconds & 0xFFFFu;
         return 1;                                      /* 16-bit registers, zero-extended on 32-bit reads */
     }
@@ -415,6 +437,10 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
     if (in_tmu(a)) { tmu_update(); return 0; }
     if (a >= 0xE0000000u) return 0;
     uint32_t p = a & 0x1FFFFFFFu;
+    if (p == AICA_ARM_CONTROL) {
+        kr_aica_control_write(v);
+        return 1;
+    }
     if (p >= 0x00800000u && p < 0x00A00000u &&
         kr_aica_write(p - 0x00800000u, size, v)) return 1;
     if (size != 4) return 0;
@@ -441,6 +467,7 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
         if ((v & 1u) && (reg(SB_MDEN) & 1u)) maple_dma(c);
         return 1;
     case PVR_STARTRENDER:
+        COUNT_EVENT(render_requests);
         render_done_at = kr_cycles + CYCLES_PER_FRAME / 4;
         if (render_done_at < kr_next_event) kr_next_event = render_done_at;
         return 1;

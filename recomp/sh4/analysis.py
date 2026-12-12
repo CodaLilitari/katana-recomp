@@ -267,6 +267,9 @@ def _jump_table(b: Binary, path: list[Instr], braf: Instr) -> tuple[int, int, in
         if _writes(ins, reg):
             if ins.mnem in ("mov.b", "mov.w") and ins.entry.template.startswith(("mov.b @(r0", "mov.w @(r0")):
                 load = ins
+            elif ins.entry.template == "mov r{m},r{n}":
+                reg = ins.m
+                continue
             elif ins.mnem in ("extu.b", "extu.w") and extension is None:
                 # Follow the source of this extension back to its actual table load.
                 extension = ins.mnem
@@ -417,7 +420,9 @@ def _trace(b: Binary, fn: Function, data: dict[int, int],
             m = ins.mnem
 
             if m in ("bt", "bf", "bt/s", "bf/s"):
-                work.append((ins.target, tuple(path[-8:])))
+                # The delay slot runs on both edges. A bound loaded or
+                # overwritten there must also reach the taken successor.
+                work.append((ins.target, tuple(path[-8:] + ([slot] if slot else []))))
                 addr = after
                 if slot is not None:
                     path.append(slot)

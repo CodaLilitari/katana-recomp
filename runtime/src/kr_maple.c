@@ -16,9 +16,97 @@
 #define MAPLE_FUNCTION     0x01000000u /* controller function code in host memory */
 #define MAPLE_START        0x0008u
 #define MAPLE_NO_RESPONSE  0xFFFFFFFFu
+#define MAPLE_MAX_CHANGES  1024u
 
 static uint16_t buttons;
 static int start_once = -1;
+static struct {
+    uint64_t frame;
+    uint16_t pressed;
+} script[MAPLE_MAX_CHANGES];
+static unsigned script_count;
+#ifdef KR_TRACE
+static unsigned last_change;
+#endif
+
+static unsigned script_error(unsigned entry, const char *reason) {
+    fprintf(stderr, "katana-recomp: ignoring KR_MAPLE_SCRIPT at entry %u (%s)\n",
+            entry, reason);
+    return 0;
+}
+
+/* Publish a nonzero count only after validating the entire schedule. */
+static unsigned parse_script(const char *p) {
+    unsigned count = 0;
+    if (!p) return 0;
+    for (;;) {
+        unsigned entry = count + 1;
+        if (count == MAPLE_MAX_CHANGES)
+            return script_error(entry, "too many changes");
+        if (*p < '0' || *p > '9')
+            return script_error(entry, "expected decimal frame");
+        uint64_t frame = 0;
+        do {
+            unsigned digit = (unsigned)(*p++ - '0');
+            if (frame > (UINT64_MAX / KR_FRAME_CYCLES - digit) / 10u)
+                return script_error(entry, "frame exceeds virtual clock range");
+            frame = frame * 10u + digit;
+        } while (*p >= '0' && *p <= '9');
+        if (count && frame <= script[count - 1].frame)
+            return script_error(entry, "frames must be strictly increasing");
+        if (*p != ':') return script_error(entry, "expected ':' after frame");
+        p++;
+
+        unsigned mask = 0, digits = 0;
+        while (*p && *p != ',') {
+            unsigned digit;
+            if (*p >= '0' && *p <= '9') digit = (unsigned)(*p - '0');
+            else if (*p >= 'a' && *p <= 'f') digit = (unsigned)(*p - 'a') + 10u;
+            else if (*p >= 'A' && *p <= 'F') digit = (unsigned)(*p - 'A') + 10u;
+            else return script_error(entry, "expected hexadecimal button mask");
+            if (++digits > 4) return script_error(entry, "mask exceeds four hex digits");
+            mask = mask * 16u + digit;
+            p++;
+        }
+        if (!digits) return script_error(entry, "missing button mask");
+        script[count].frame = frame;
+        script[count].pressed = (uint16_t)mask;
+        count++;
+        if (!*p) return count;
+        p++;
+    }
+}
+
+static void load_inputs(void) {
+    start_once = getenv("KR_MAPLE_START") != NULL;
+    script_count = parse_script(getenv("KR_MAPLE_SCRIPT"));
+#ifdef KR_TRACE
+    last_change = 0;
+#endif
+}
+
+void kr_maple_reset(void) {
+    buttons = 0;
+    load_inputs();
+}
+
+/* Find the last change at or before this frame, independent of poll order. */
+static uint16_t scripted_buttons(void) {
+    uint64_t frame = kr_cycles / KR_FRAME_CYCLES;
+    unsigned lo = 0, hi = script_count;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (script[mid].frame <= frame) lo = mid + 1;
+        else hi = mid;
+    }
+#ifdef KR_TRACE
+    if (lo && lo != last_change)
+        fprintf(stderr, "katana-recomp: Maple frame %llu sampled script entry %u (0x%04X)\n",
+                (unsigned long long)frame, lo, (unsigned)script[lo - 1].pressed);
+    last_change = lo;
+#endif
+    return lo ? script[lo - 1].pressed : 0;
+}
 
 void kr_maple_set_buttons(uint16_t pressed) {
     buttons = pressed;
@@ -115,7 +203,8 @@ void kr_maple_frame(kr_ctx *c, uint32_t desc) {
         }
 
         uint16_t sample = buttons;
-        if (start_once < 0) start_once = getenv("KR_MAPLE_START") != NULL;
+        if (start_once < 0) load_inputs(); /* standalone use without runtime init */
+        if (script_count) sample |= scripted_buttons();
         if (start_once) {
             sample |= MAPLE_START;
 #ifdef KR_TRACE

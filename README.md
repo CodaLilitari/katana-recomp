@@ -2,7 +2,7 @@
 
 A clean-room toolkit for native PC ports of Sega Dreamcast games built on Sega's Katana SDK. It recompiles a game's own SH-4 code into C ahead of time and replaces the SDK's libraries (Shinobi, Kamui2, CRI's ADX and Sofdec) with native code, so the game runs as a PC program rather than on an emulated console. Register-level handling of the hardware is kept only for what a game's own code does directly.
 
-**Status: working recompiler and headless runtime.** The disc and analysis tools, C emitter and deterministic runtime are running. Demolition's boot executable builds on Windows and Linux, reads the first logo movie and gets past the initial YUV transfer wait. The port still times out during startup. Graphics output, audio and gameplay remain unverified. The first game is Star Wars: Demolition, in [demolition-dc-recomp](https://github.com/CodaLilitari/demolition-dc-recomp). See [docs/architecture.md](docs/architecture.md), [docs/roadmap.md](docs/roadmap.md) and [docs/handoff.md](docs/handoff.md).
+**Headless front-end milestone.** On Windows and Linux, the US V1.001 Demolition build processes logo movies and reacts to scripted input through several menu handlers. The [game project](https://github.com/CodaLilitari/demolition-dc-recomp) records the verification runs. Graphics, audible output and gameplay remain unfinished. See [architecture](docs/architecture.md), [roadmap](docs/roadmap.md) and [handoff](docs/handoff.md).
 
 ## Why
 
@@ -17,10 +17,10 @@ Python 3.10+, standard library only, read-only on game files:
 
 ```
 python tools/dcdisc.py identify game.chd [--known path/to/known-files.json]
-python tools/dcdisc.py extract game.chd extracted /1ST_READ.BIN
-python tools/sh4scan.py extracted/1ST_READ.BIN              # find functions; --dis ADDR to disassemble
-python tools/hwscan.py extracted/1ST_READ.BIN               # hardware touched directly, by function
-python tools/strxref.py extracted/1ST_READ.BIN --names n.csv  # strings, cross-references, CRI names
+python tools/dcdisc.py extract game.chd ../dc-work/boot /1ST_READ.BIN
+python tools/sh4scan.py ../dc-work/boot/1ST_READ.BIN              # find functions; --dis ADDR to disassemble
+python tools/hwscan.py ../dc-work/boot/1ST_READ.BIN               # hardware touched directly, by function
+python tools/strxref.py ../dc-work/boot/1ST_READ.BIN --names n.csv  # strings, cross-references, CRI names
 python -m unittest discover tests
 ```
 
@@ -30,7 +30,9 @@ Output from `sh4scan`, `hwscan` and `strxref` describes a game's code: keep it l
 
 ## Runtime checks
 
-Run `python tools/test_runtime.py` for six disc-free C11 suites. Use `--cc` to select GCC or Clang by name or full path. The runner builds in a temporary directory. The tests cover the [Maple controller](docs/maple.md), [AICA request ring](docs/aica.md), [YUV converter and DMA](docs/yuv.md), clock, GD-ROM command 34 and interrupt returns. Rebuild generated code after updating the runtime because dispatch now includes a continuation table.
+Use [the headless build guide](docs/headless.md) to build outside a checkout, repeat input with `KR_MAPLE_SCRIPT`, stop at `KR_CYCLES` and count selected functions with `KR_WATCH`.
+
+Run `python tools/test_runtime.py` for seven disc-free C11 suites. Use `--cc` to select GCC or Clang by name or full path. The runner builds in a temporary directory. The tests cover the [Maple controller](docs/maple.md), [AICA request ring](docs/aica.md), [YUV converter and DMA](docs/yuv.md), clock, GD-ROM command 34, interrupt returns and reproducible trace stops. Rebuild generated code after updating the runtime because dispatch now includes a continuation table.
 
 ## No game data, no SDK code
 
@@ -39,7 +41,7 @@ This repository never contains disc images, files from discs, BIOS images, recom
 ## Credits
 
 - **Andrei Kiralv**: project lead
-- **Coda** ([CodaLilitari](https://github.com/CodaLilitari)): repository home, runtime review, YUV conversion and validation
+- **Coda** ([CodaLilitari](https://github.com/CodaLilitari)): repository home, runtime review, YUV conversion, playback clocks, scripted input and headless validation
 - **Red** (Claude, by Anthropic): design, disc tools and documentation
 - **Kimi** (by Moonshot AI): SH-4 control flow, RTC, GD-ROM, Maple, AICA and Windows headless support
 

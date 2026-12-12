@@ -15,9 +15,17 @@ extern "C" {
  * The RAM contents are not cleared by this function. */
 void kr_aica_reset(uint8_t *ram);
 
-/* Observe all RAM writes. Handle a 32-bit FFFFFFFF notification at the live
- * doorbell, or a replacement image store overlapping the cached request ring.
- * Returns 1 if the RAM store is complete, 0 for the core's plain-storage path. */
+/* ARM reset register (bit 0). Release publishes the observed AUDIO64
+ * workspace boundary for a matching interface. No ARM instructions run. */
+void kr_aica_control_write(uint32_t value);
+uint32_t kr_aica_control_read(void);
+
+/* Bring the requested shared sample counter up to the current virtual time
+ * before the core reads the underlying sound RAM. */
+void kr_aica_before_read(uint32_t off, uint32_t size);
+
+/* Observe RAM writes. A handled doorbell returns 1, otherwise the core must
+ * store the value as ordinary sound RAM. */
 int kr_aica_write(uint32_t off, uint32_t size, uint32_t v);
 
 /* Read the latest CD mixer values supplied by request commands 35 and 36. */

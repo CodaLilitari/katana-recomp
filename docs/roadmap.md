@@ -31,7 +31,7 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 - [x] BIOS calls in C: system info, ROM font, GD-ROM from track files (flash contents and the GD-ROM streaming calls still to come)
 - [x] Interrupt delivery at safe points (vertical blank through the game's VBR handlers), timer unit, virtual time
 - [ ] Frame timing owned by the runtime; vsync and the interrupts that libraries hook
-- [ ] Headless mode with tracing, frame stepping and state queries, for tests and agents (tracing done)
+- [ ] Headless mode with tracing, frame stepping and state queries, for tests and agents (cycle stops, entry counts, device counters and timed input now work, see [headless builds](headless.md))
 - [ ] Save states at frame boundaries; determinism checks
 
 ## Phase 4: library replacements

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr_aica.h"
+#include "kr/kr.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -11,24 +12,35 @@
 #define AICA_RAM_SIZE       (2u << 20)
 #define IF_DOORBELL         0xC8u
 #define IF_REQUEST_RING     0xD0u
-#define IF_END              0xE8u  /* through the response offset at 0xE4 */
+#define IF_RESPONSE         0xE4u
+#define IF_POSITIONS        0xE8u
+#define IF_FIRST_FREE       0xECu
+#define IF_END              0xF0u
+#define CHANNELS            64u
 #define RING_ENTRIES        32u
 #define RING_ENTRY_SIZE     16u
 #define RING_SIZE           (RING_ENTRIES * RING_ENTRY_SIZE)
 #define DOORBELL_VALUE      0xFFFFFFFFu
 #define UNKNOWN_DIAG_LIMIT  8u
 
+typedef struct {
+    uint64_t tick;
+    uint32_t position, phase, step;
+    uint32_t length, start, end;
+    int loop, playing;
+} voice;
+
 static struct {
     uint8_t *ram;
     uint32_t doorbell;
     uint32_t ring;
-    uint32_t upload_cursor;
+    uint32_t positions;
+    unsigned reset;
+    voice voices[CHANNELS];
     unsigned consumer;
     unsigned unknown_diagnostics;
     int interface_valid;
-    int retain_interface;
     int clear_on_doorbell;
-    int driver_reloading;
     uint8_t cd_volume[2];
     uint8_t cd_pan[2];
 } aica;
@@ -61,8 +73,121 @@ static void clear_ring_except_consumer(void) {
     }
 }
 
+/* AICA output ticks from absolute virtual time. Splitting seconds off first
+ * avoids overflow even when the cycle counter is close to UINT64_MAX. */
+static uint64_t audio_tick(void) {
+    return kr_cycles / KR_CPU_HZ * 44100u + kr_cycles % KR_CPU_HZ * 44100u / KR_CPU_HZ;
+}
+
+/* One sample at natural pitch = 1024 fine steps, shifted by eight to
+ * preserve fractional phase even at octave -8. */
+#define PHASE_ONE (1u << 18)
+
+static uint32_t pitch_step(unsigned octave, unsigned fine) {
+    return (1024u + (fine & 1023u)) << ((octave & 15u) ^ 8u);
+}
+
+static void advance(voice *v) {
+    if (!v->playing) return;
+    uint64_t now = audio_tick();
+    uint64_t elapsed = now - v->tick;
+    v->tick = now;
+    uint64_t phase = (elapsed % PHASE_ONE) * v->step + v->phase;
+    uint64_t next = v->position + (elapsed / PHASE_ONE) * v->step + phase / PHASE_ONE;
+    v->phase = (uint32_t)(phase % PHASE_ONE);
+    if (next >= v->end) {
+        if (v->loop) {
+            next = v->start + (next - v->end) % (v->end - v->start);
+        } else {
+            next = v->end;
+            v->playing = 0;
+        }
+    }
+    v->position = (uint32_t)next;
+}
+
+void kr_aica_before_read(uint32_t off, uint32_t size) {
+    if (!aica.positions || off < aica.positions ||
+        off >= aica.positions + CHANNELS * 4u || !size || size > 4u) return;
+    unsigned channel = (off - aica.positions) / 4u;
+    voice *v = &aica.voices[channel];
+    advance(v);
+    store32(aica.ram + aica.positions + 4u * channel, v->position);
+}
+
+static void invalidate_interface(void) {
+    aica.positions = 0;
+    aica.interface_valid = 0;
+    aica.clear_on_doorbell = 1;
+    memset(aica.voices, 0, sizeof aica.voices);
+}
+
+uint32_t kr_aica_control_read(void) {
+    return aica.reset;
+}
+
+void kr_aica_control_write(uint32_t value) {
+    unsigned was_reset = aica.reset;
+    aica.reset = value & 1u;
+    if (aica.reset) {
+        invalidate_interface();
+        return;
+    }
+    if (!was_reset || !aica.ram) return;
+    /* Only the measured AUDIO64 layout has a known workspace extent.
+     * Do not assume other drivers share its table or allocation boundary. */
+    uint8_t *ram = aica.ram;
+    if (load32(ram + IF_DOORBELL) != 0xB400u ||
+        load32(ram + IF_REQUEST_RING) != 0xB200u ||
+        load32(ram + IF_RESPONSE) != 0xBECu ||
+        load32(ram + IF_POSITIONS) != 0xC34u ||
+        load32(ram + IF_FIRST_FREE) != 0) return;
+    store32(ram + IF_FIRST_FREE, 0x30040u);
+    aica.positions = load32(ram + IF_POSITIONS);
+    memset(ram + aica.positions, 0, CHANNELS * 4u);
+}
+
+static void open_voice(voice *v, const uint8_t *packet) {
+    memset(v, 0, sizeof *v);
+    uint32_t bytes = load32(packet + 8);
+    /* Native banks supply an offset. Movie streams supply an SH-4 alias. */
+    uint32_t addr = load32(packet + 4);
+    if (addr >= AICA_RAM_SIZE) {
+        if (addr >= 0xE0000000u) return;
+        addr &= 0x1FFFFFFFu;
+        if (addr < 0x00800000u) return;
+        addr -= 0x00800000u;
+    }
+    if (!bytes || bytes > AICA_RAM_SIZE || addr > AICA_RAM_SIZE - bytes) return;
+    switch (packet[12]) {
+    case 0: v->length = bytes / 2u; break;    /* PCM16 */
+    case 1: v->length = bytes; break;         /* PCM8 */
+    case 2: case 3: v->length = bytes * 2u; break;  /* ADPCM */
+    default: return;
+    }
+    v->end = v->length;
+    unsigned pitch = (unsigned)packet[13] << 8 | packet[14];
+    v->step = pitch_step(pitch >> 11, pitch);
+}
+
+static void key_mask(const uint8_t *packet, int play) {
+    uint64_t mask = (uint64_t)load32(packet + 4) << 32 | load32(packet + 8);
+    for (unsigned i = 0; i < CHANNELS; i++, mask >>= 1) {
+        voice *v = &aica.voices[i];
+        if (!(mask & 1u) || !v->length) continue;
+        if (play) {
+            v->tick = audio_tick();
+            v->position = v->phase = 0;
+        } else {
+            advance(v);
+        }
+        v->playing = play;
+    }
+}
+
 static void complete_request(const uint8_t packet[RING_ENTRY_SIZE]) {
     uint16_t command = (uint16_t)packet[0] | (uint16_t)packet[1] << 8;
+    voice *v = packet[2] < CHANNELS ? &aica.voices[packet[2]] : NULL;
     switch (command) {
     case 0x35:
         aica.cd_volume[0] = packet[2];
@@ -72,11 +197,33 @@ static void complete_request(const uint8_t packet[RING_ENTRY_SIZE]) {
         aica.cd_pan[0] = packet[2];
         aica.cd_pan[1] = packet[3];
         break;
-    case 0x3E:                         /* setup */
     case 0x90:                         /* digital open */
-    case 0x30:                         /* loop points */
-        /* Transport completion is sufficient for bring-up. The audio effects of
-         * these requests are intentionally still pending. */
+        if (v) open_voice(v, packet);
+        break;
+    case 0x91:                         /* close */
+        if (v) memset(v, 0, sizeof *v);
+        break;
+    case 0x30: {                       /* [start, end), in samples */
+        uint32_t start = load32(packet + 4), end = load32(packet + 8);
+        if (v && start < end && end <= v->length && end <= 0xFFFFu) {
+            advance(v);
+            v->start = start;
+            v->end = end;
+            v->loop = 1;
+        }
+        break;
+    }
+    case 0xAC:                         /* change pitch without losing sample phase */
+        if (v) {
+            advance(v);
+            v->step = pitch_step(load32(packet + 8), load32(packet + 4));
+        }
+        break;
+    case 0x9C: case 0x9D:              /* simultaneous key on/off */
+        key_mask(packet, command == 0x9C);
+        break;
+    case 0x3E:                         /* setup */
+    case 0x96: case 0x97:              /* level and pan do not affect position */
         break;
     default:
         /* Unknown requests still complete at the transport layer. Bound diagnostics
@@ -123,54 +270,21 @@ int kr_aica_write(uint32_t off, uint32_t size, uint32_t v) {
     if (!aica.ram || (size != 1 && size != 2 && size != 4) || off > AICA_RAM_SIZE - size)
         return 0;
 
-    /* A write at the ARM entry point begins a sequential replacement image. Track its
-     * extent so the first subsequent command is not mistaken for image data. */
-    if (off == 0 && size == 4u && aica.interface_valid) {
-        aica.driver_reloading = 1;
-        aica.retain_interface = 1;
-        aica.upload_cursor = size;
-        return 0;
-    } else if (aica.driver_reloading) {
-        if (off == aica.upload_cursor) {
-            aica.upload_cursor += size;
-            /* The host checks for a free slot before writing its next command. Clear
-             * occupied statuses as the image overwrites them, retaining every payload
-             * byte and the host's current producer position. */
-            if (off + size > aica.ring && off < aica.ring + RING_SIZE) {
-                for (uint32_t i = 0; i < size; i++) {
-                    uint32_t rel = off + i - aica.ring;
-                    int status = rel < RING_SIZE && rel % RING_ENTRY_SIZE < 2u;
-                    aica.ram[off + i] = status ? 0 : (uint8_t)(v >> (8u * i));
-                }
-                return 1;
-            }
-            /* An all-ones word inside the image is data, even at the doorbell. */
-            return 0;
-        }
-        aica.driver_reloading = 0;
-    }
-
-    /* Interface writes outside an image upload select a new transport generation.
-     * An in-place replacement instead retains the host's cached live interface. */
+    /* While reset is asserted the host is free to replace the whole image.
+     * Its data must not be mistaken for requests, even at the old doorbell. */
+    if (aica.reset) return 0;
     if ((off < IF_DOORBELL + 4u && off + size > IF_DOORBELL) ||
-        (off < IF_REQUEST_RING + 4u && off + size > IF_REQUEST_RING)) {
-        aica.interface_valid = 0;
-        aica.retain_interface = 0;
-        aica.clear_on_doorbell = 1;
+        (off < IF_REQUEST_RING + 4u && off + size > IF_REQUEST_RING) ||
+        (off < IF_POSITIONS + 4u && off + size > IF_POSITIONS)) {
+        invalidate_interface();
         return 0;
     }
     if (size != 4u || v != DOORBELL_VALUE) return 0;
-
-    /* Read the published offsets only when selecting a new interface. */
-    uint32_t doorbell = aica.doorbell;
-    uint32_t ring = aica.ring;
-    if (!aica.interface_valid || !aica.retain_interface) {
-        doorbell = load32(aica.ram + IF_DOORBELL);
-        ring = load32(aica.ram + IF_REQUEST_RING);
-    }
+    uint32_t doorbell = load32(aica.ram + IF_DOORBELL);
+    uint32_t ring = load32(aica.ram + IF_REQUEST_RING);
     if (off != doorbell) return 0;
     if (!valid_interface(doorbell, ring)) {
-        aica.interface_valid = 0;
+        invalidate_interface();
         return 0;
     }
 

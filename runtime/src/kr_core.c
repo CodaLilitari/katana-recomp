@@ -9,6 +9,7 @@
  */
 #include "kr/kr.h"
 #include "kr/kr_aica.h"
+#include "kr/kr_maple.h"
 
 #include <fenv.h>
 #include <stdio.h>
@@ -45,6 +46,7 @@ void kr_runtime_init(void) {
         exit(1);
     }
     kr_aica_reset(kr_aica_ram);
+    kr_maple_reset();
 }
 
 static void warn_once(const char *what, uint32_t a) {

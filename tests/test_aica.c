@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr_aica.h"
+#include "kr/kr.h"
+
+uint64_t kr_cycles;
 
 #include <assert.h>
 #include <stdio.h>
@@ -12,6 +15,8 @@
 #define IF_DOORBELL     0xC8u
 #define IF_REQUEST      0xD0u
 #define IF_RESPONSE     0xE4u
+#define IF_POSITIONS    0xE8u
+#define IF_FIRST_FREE   0xECu
 #define RING            0x1000u
 #define DOORBELL        0x300u
 #define RESPONSE        0x2000u
@@ -210,56 +215,139 @@ static void test_same_address_driver_reload_reinitialises_ring(void) {
     assert_response_unchanged(0);
 }
 
-static void test_image_reload_preserves_producer_position(void) {
+static unsigned producer;
+
+static void boot_audio64(void) {
     fresh_ram(0);
-    put_packet(0, 0x0000003Eu, 0, 0, 0);
-    assert(kr_aica_write(DOORBELL, 4, 0xFFFFFFFFu) == 1);
-    put_packet(1, 0x60600035u, 0, 0, 0);
-    assert(kr_aica_write(DOORBELL, 4, 0xFFFFFFFFu) == 1);
-    assert_cd(96, 96, 0, 0);
+    kr_cycles = 0;
+    producer = 0;
+    kr_aica_control_write(1);
+    assert(kr_aica_control_read() == 1);
+    put32(IF_DOORBELL, 0xB400u);
+    put32(IF_REQUEST, 0xB200u);
+    put32(IF_RESPONSE, 0xBECu);
+    put32(IF_POSITIONS, 0xC34u);
+    memset(ram + 0xC34u, 0xA5, 256);
+    kr_aica_control_write(0);
+    assert(kr_aica_control_read() == 0);
+    assert(get32(IF_FIRST_FREE) == 0x30040u);
+    for (unsigned i = 0; i < 64; i++) assert(get32(0xC34u + i * 4u) == 0);
+}
 
-    /* Replacing the ARM image fills the old ring with arbitrary bytes. Stream a
-     * sequential image through the same write path as the core. Every request status
-     * must already be free when the copy ends, before any host doorbell. */
-    for (uint32_t off = 0; off < RING + 32 * ENTRY_SIZE; off += 4) {
-        if (off == RING + ENTRY_SIZE) {
-            /* A split write must also keep just the high half of the word. */
-            assert(kr_aica_write(off, 1, 0xAA) == 1);
-            assert(kr_aica_write(off + 1, 1, 0xBB) == 1);
-            assert(kr_aica_write(off + 2, 2, 0xCCDD) == 1);
-            assert(get32(off) == 0xCCDD0000u);
-            continue;
-        }
-        uint32_t value = 0xA5A5A5A5u;
-        /* All-ones words in a sequential copy are data, even at the doorbell. */
-        if (off == 0 || off == 4 || off == DOORBELL || off == RING + 8)
-            value = 0xFFFFFFFFu;
-        if (off == IF_DOORBELL) value = 0;
-        if (off == IF_REQUEST) value = 0;  /* replacement header is not the live interface */
-        if (off == IF_RESPONSE) value = 0xBC84u;
-        if (kr_aica_write(off, 4, value) == 0) put32(off, value);
-    }
-    assert_ring_free();
-    assert(get32(RING + 4) == 0xA5A5A5A5u);  /* image payload remains intact */
-    assert(get32(RING + 8) == 0xFFFFFFFFu);
+static void send_packet(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    uint32_t slot = 0xB200u + 16u * (producer++ & 31u);
+    put32(slot, w0);
+    put32(slot + 4, w1);
+    put32(slot + 8, w2);
+    put32(slot + 12, w3);
+    assert(kr_aica_write(0xB400u, 4, 0xFFFFFFFFu) == 1);
+    assert(get16(slot) == 0);
+}
 
-    /* The next host request is entry 2, not entry 0. */
-    put_packet(2, 0, 0x44444444u, 0x55555555u, 0x66666666u);
-    assert(kr_aica_write(RING + 2 * ENTRY_SIZE, 4, 0x56780090u) == 0);
-    put32(RING + 2 * ENTRY_SIZE, 0x56780090u);
-    assert(status(0) == 0 && status(1) == 0 && status(3) == 0);
-    assert(status(2) == 0x90u);
-    assert(kr_aica_write(DOORBELL, 4, 0xFFFFFFFFu) == 1);
-    assert_ring_free();
-    assert(get32(RING + 2 * ENTRY_SIZE) == 0x56780000u);
-    assert(get32(RING + 2 * ENTRY_SIZE + 4) == 0x44444444u);
+static uint32_t position(unsigned ch) {
+    uint32_t off = 0xC34u + ch * 4u;
+    kr_aica_before_read(off, 4);
+    return get32(off);
+}
 
-    put_packet(3, 0x7F000036u, 0, 0, 0);
-    assert(kr_aica_write(DOORBELL, 4, 0xFFFFFFFFu) == 1);
-    assert_cd(96, 96, 0, 127);
-    assert_ring_free();
-    assert(get32(IF_RESPONSE) == 0xBC84u);
-    for (unsigned i = 0; i < 256; i++) assert(ram[RESPONSE + i] == 0);
+static void test_reset_and_workspace(void) {
+    fresh_ram(0);
+    kr_aica_control_write(1);
+    assert(!kr_aica_write(DOORBELL, 4, 0xFFFFFFFFu));
+    kr_aica_control_write(0);
+    assert(get32(IF_FIRST_FREE) == 0);     /* unknown layout stays untouched */
+
+    boot_audio64();
+    put32(IF_FIRST_FREE, 0x36000u);
+    kr_aica_control_write(0);
+    assert(get32(IF_FIRST_FREE) == 0x36000u);
+    kr_aica_control_write(1);
+    assert(!kr_aica_write(0xB400u, 4, 0xFFFFFFFFu));
+    put32(0xB200u, 0xABCD1234u);
+    put32(0xC34u, 0x12345678u);
+    kr_aica_control_write(0);
+    assert(get32(IF_FIRST_FREE) == 0x36000u);
+    assert(position(0) == 0x12345678u);
+    assert(get32(0xB200u) == 0xABCD1234u);
+
+    kr_aica_control_write(1);
+    put32(IF_FIRST_FREE, 0);
+    put32(IF_POSITIONS, RAM_SIZE - 4u);
+    kr_aica_control_write(0);
+    assert(get32(IF_FIRST_FREE) == 0);
+    kr_aica_before_read(RAM_SIZE - 4u, 4);
+
+    boot_audio64();
+    assert(!kr_aica_write(IF_POSITIONS + 1u, 1, 0));
+    put32(0xC34u, 0xABCDu);
+    assert(position(0) == 0xABCDu);
+}
+
+static void test_stereo_cursor(void) {
+    boot_audio64();
+    send_packet(0x000F0090u, 0xA09FBFC0u, 0x4000u, 0);
+    send_packet(0x000F0030u, 0, 0x2000u, 0);
+    send_packet(0x000E0090u, 0xA09F7F80u, 0x4000u, 0);
+    send_packet(0x000E0030u, 0, 0x2000u, 0);
+    kr_cycles = KR_CPU_HZ;
+    assert(position(15) == 0);
+    send_packet(0x00FF009Cu, 0, 0xC000u, 0);
+    kr_cycles += KR_CPU_HZ / 10;
+    assert(position(15) == 4410);
+    for (unsigned i = 0; i < 40; i++) send_packet(0x0B0F0096u, 0, 0, 0);
+    kr_cycles += 9 * KR_CPU_HZ / 10;
+    assert(position(15) == 44100u % 8192u);
+    assert(position(14) == position(15));    /* polling frequency is immaterial */
+    send_packet(0x9D, 0, 0x8000u, 0);
+    kr_cycles += KR_CPU_HZ;
+    assert(position(15) == 44100u % 8192u);
+    assert(position(14) == 88200u % 8192u);
+    send_packet(0x9C, 0, 0x8000u, 0);
+    assert(position(15) == 0);
+    send_packet(0x000E0091u, 0, 0, 0);
+    kr_cycles += KR_CPU_HZ;
+    assert(position(14) == 0);
+    assert(position(15) == 44100u % 8192u);
+    assert(get32(IF_RESPONSE) == 0xBECu);
+}
+
+static void test_pitch_and_loop(void) {
+    boot_audio64();
+    send_packet(0x003F0090u, 0xA0880000u, 0x20000u, 0x00007800u);
+    send_packet(0x00200090u, 0xA08C0000u, 0x20000u, 0);
+    send_packet(0x002000ACu, 0, UINT32_MAX, 0);
+    send_packet(0x9C, 0x80000001u, 0, 0);
+    kr_cycles = KR_CPU_HZ / 100;      /* 441 output ticks = 220.5 samples */
+    assert(position(63) == 220 && position(32) == 220);
+    send_packet(0x003F00ACu, 512, 0, 0);
+    kr_cycles *= 2;
+    assert(position(63) == 882);      /* previous half-sample survived pitch change */
+    assert(position(32) == 441);
+    kr_cycles = KR_CPU_HZ * 10;
+    assert(position(63) == 65536);    /* non-looping, saturated */
+    send_packet(0x90, 0xA0000u, 100, 1);
+    send_packet(0x30, 20, 100, 0);
+    send_packet(0x30, 30, 30, 0);
+    send_packet(0x30, 0, 101, 0);
+    send_packet(0x9C, 0, 1, 0);
+    kr_cycles += KR_CPU_HZ;
+    assert(position(0) == 20 + (44100 - 100) % 80);
+    kr_cycles = UINT64_MAX;
+    uint64_t ticks = (UINT64_MAX / KR_CPU_HZ - 10u) * 44100u +
+                     (UINT64_MAX % KR_CPU_HZ) * 44100u / KR_CPU_HZ;
+    assert(position(0) == 20 + (ticks - 100) % 80);
+}
+
+static void test_invalid_channels_and_spans(void) {
+    boot_audio64();
+    send_packet(0x00400090u, 0xA0880000u, 100, 0);
+    send_packet(0x00FF0030u, 0, 1, 0);
+    send_packet(0x00000090u, 0xA09FFFFCu, 8, 0);
+    send_packet(0x00010090u, 0xA0880000u, UINT32_MAX, 1);
+    send_packet(0x00020090u, 0xA0880000u, 100, 4);
+    send_packet(0x9C, UINT32_MAX, UINT32_MAX, 0);
+    kr_cycles += KR_CPU_HZ;
+    for (unsigned i = 0; i < 64; i++) assert(position(i) == 0);
 }
 
 static void test_partial_header_writes_restart_transport(void) {
@@ -340,10 +428,13 @@ int main(void) {
     test_wraparound_reuse_and_order();
     test_interface_change_reinitialises_transport();
     test_same_address_driver_reload_reinitialises_ring();
-    test_image_reload_preserves_producer_position();
+    test_reset_and_workspace();
+    test_stereo_cursor();
+    test_pitch_and_loop();
+    test_invalid_channels_and_spans();
     test_partial_header_writes_restart_transport();
     test_unpublished_or_overlapping_interfaces();
     test_invalid_interfaces_fail_safely();
-    puts("AICA request-ring tests passed");
+    puts("AICA request-ring and playback-clock tests passed");
     return 0;
 }

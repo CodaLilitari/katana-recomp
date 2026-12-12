@@ -10,6 +10,22 @@ Device Info uses the controller function mask and standard controller function d
 
 Get Condition returns the host-memory function code `0x01000000`, active-low buttons with released analog triggers in the high half, and four centered analog axes (`0x80808080`). `kr_maple_set_buttons` accepts active-high Maple masks, including Start at `0x0008`. The neutral condition is therefore `0x0000FFFF`, and Start held is `0x0000FFF7`. [Controller peripheral: condition data](https://dreamcast.wiki/Controller_peripheral)
 
-For headless scripting only, defining `KR_MAPLE_START` adds Start to exactly one successful controller Get Condition response, then clears that one-shot override. Ordinary button state is unchanged. A mismatched descriptor length or a Get Condition payload other than one word produces no response and leaves the one-shot input pending. A trace build logs the poll that supplied Start.
+## Headless input
 
-The host-side protocol checks are in `tests/test_maple.c`. The documented frame layout and a captured DMA header provide the protocol checks. The implementation contains no peripheral SDK code.
+`kr_maple_reset()` clears the host buttons and reads both input variables at runtime initialization. Standalone callers of `kr_maple_frame()` that skip initialization load them on the first valid controller poll. A guest Maple Reset command leaves the schedule and host buttons alone.
+
+Defining `KR_MAPLE_START` adds Start to exactly one successful controller Get Condition response, then clears that one-shot override. A mismatched descriptor length or a Get Condition payload other than one word produces no response and leaves the one-shot input pending. A trace build logs the poll that supplied Start.
+
+`KR_MAPLE_SCRIPT` sets held buttons by virtual frame. This example presses Start during frames 90–95 and 300–305.
+
+```text
+KR_MAPLE_SCRIPT=90:0008,96:0000,300:0008,306:0000
+```
+
+Each comma-separated entry pairs a decimal frame number with one to four hexadecimal digits for the pressed-button mask. Use a single colon between them and omit whitespace, signs and `0x` prefixes. Frame zero starts at cycle zero. The controller computes the frame as `kr_cycles / (200000000ull / 60u)`, matching the virtual clock in `runtime/src/kr_dev.c`.
+
+Each valid poll uses the latest mask at or before that frame. The script starts neutral, holds the final mask indefinitely and skips presses that ended between polls. A zero mask releases all scripted buttons. The controller combines this mask, `kr_maple_set_buttons()` and the one-shot Start with bitwise OR before converting to active-low. A `KR_TRACE` build logs the frame, entry number and mask when a poll first observes a new entry.
+
+Schedules support up to 1,024 entries. Frames must increase strictly and fit the virtual cycle counter. The runtime reports the first invalid entry on standard error and ignores the entire script. Host buttons and the one-shot Start remain available. See `test_script_transitions`, `test_script_and_host_reset` and `test_invalid_scripts` in `tests/test_maple.c`.
+
+The protocol tests in `tests/test_maple.c` use the documented frame layout and a captured DMA header. The implementation contains no peripheral SDK code.

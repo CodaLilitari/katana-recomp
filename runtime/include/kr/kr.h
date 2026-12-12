@@ -55,6 +55,8 @@ typedef void (*kr_fn)(kr_ctx *c);
  * too. Interrupts and device events happen when it passes kr_next_event, so a run is a
  * pure function of its inputs (no wall clock). Function entries and back edges are also
  * the safe points where interrupts are delivered: no loop can spin without reaching one. */
+#define KR_CPU_HZ 200000000ull
+#define KR_FRAME_CYCLES (KR_CPU_HZ / 60u)
 extern uint64_t kr_cycles;
 extern uint64_t kr_next_event;
 void kr_event(struct kr_ctx *c);
@@ -70,7 +72,14 @@ void kr_event_at(struct kr_ctx *c, uint32_t pc);
 void kr_trace_check_timeout(void);
 extern uint32_t kr_trace_ring[256];
 extern uint32_t kr_trace_pos;
-#define KR_TRACE_ENTRY(a) (kr_trace_ring[(kr_trace_pos++) & 255u] = (a))
+/* Most entries need only the ring store and a zero bucket check. The
+ * slow path compares full addresses, including collisions in the index. */
+#define KR_WATCH_BUCKET(a) (((a) >> 1) & 8191u)
+extern uint8_t kr_watch_heads[8192];
+void kr_trace_hit(uint32_t address, uint32_t pr);
+void kr_trace_devices(void);
+#define KR_TRACE_ENTRY(a) do { kr_trace_ring[(kr_trace_pos++) & 255u] = (a); \
+    if (kr_watch_heads[KR_WATCH_BUCKET(a)]) kr_trace_hit((a), c->pr); } while (0)
 #else
 #define KR_TRACE_ENTRY(a) ((void)0)
 #endif

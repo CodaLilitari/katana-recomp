@@ -11,6 +11,9 @@
 extern "C" {
 #endif
 
+/* Clear host buttons and reload KR_MAPLE_START and KR_MAPLE_SCRIPT at runtime init. */
+void kr_maple_reset(void);
+
 /* Handle one Maple DMA descriptor. The descriptor's control word and list traversal
  * remain the caller's responsibility. */
 void kr_maple_frame(kr_ctx *c, uint32_t desc);
