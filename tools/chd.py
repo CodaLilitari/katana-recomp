@@ -1,4 +1,4 @@
-"""Read MAME CHD v5 images of CD and GD-ROM discs. Standard library only.
+"""Read CHD v5 images of CD and GD-ROM discs. Optional libFLAC for cdfl only.
 
 Written for this project from the published CHD v5 layout (header, Huffman-coded
 hunk map, metadata chain, CD codecs). It covers what `chdman createcd` produces
@@ -6,10 +6,10 @@ for Dreamcast discs:
 
 * cdlz: LZMA for the 2352-byte sector data, deflate for the subcode
 * cdzl: deflate for both
-* cdfl: FLAC audio. Not decoded here; reading an audio hunk raises
-  UnsupportedCodec. Data tracks never use it in practice.
+* cdfl: FLAC sector bytes, deflate for subcode. Even a data track can share a
+  hunk with audio. See docs/chd.md for the optional dependency and CRC checks.
 
-chdman strips the sync pattern and the P/Q parity bytes from Mode 1 sectors
+For cdlz and cdzl, chdman strips the sync pattern and P/Q parity from Mode 1 sectors
 whose ECC checked out, and records that in a per-hunk bitmap. `read_hunk`
 restores the sync pattern always and the parity only when `regen_ecc=True`
 (pure Python, slow), which is what the per-hunk CRC16 check needs. The 2048
@@ -25,12 +25,19 @@ Usage as a library:
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import lzma
+import os
 import struct
 import zlib
+from ctypes import POINTER, c_int, c_int32, c_size_t, c_uint, c_uint64, c_void_p
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
-__all__ = ["ChdFile", "ChdError", "UnsupportedCodec", "Track", "CD_FRAME", "CD_SECTOR"]
+__all__ = ["ChdFile", "ChdError", "UnsupportedCodec", "MissingFlac", "require_cdfl",
+           "Track", "CD_FRAME", "CD_SECTOR"]
 
 CD_FRAME = 2448          # one stored CD frame: sector + subcode
 CD_SECTOR = 2352         # raw sector
@@ -50,6 +57,10 @@ class ChdError(Exception):
 
 
 class UnsupportedCodec(ChdError):
+    pass
+
+
+class MissingFlac(UnsupportedCodec):
     pass
 
 
@@ -190,9 +201,12 @@ def ecc_generate(sector: bytearray) -> None:
 
 def _inflate(data: bytes, outlen: int) -> bytes:
     d = zlib.decompressobj(-15)
-    out = d.decompress(data, outlen)
-    if len(out) < outlen:
-        out += d.flush()
+    try:
+        out = d.decompress(data, outlen + 1)
+    except zlib.error as exc:
+        raise ChdError(f"invalid deflate stream: {exc}") from exc
+    if not d.eof or d.unused_data or d.unconsumed_tail:
+        raise ChdError("incomplete or oversized deflate stream")
     if len(out) != outlen:
         raise ChdError(f"deflate produced {len(out)} of {outlen} bytes")
     return out
@@ -207,6 +221,118 @@ def _unlzma(data: bytes, outlen: int) -> bytes:
     if len(out) != outlen:
         raise ChdError(f"LZMA produced {len(out)} of {outlen} bytes")
     return out
+
+
+# A cdfl hunk contains bare FLAC frames followed by a raw DEFLATE stream.
+# The in-memory decoder uses libFLAC's public stream API (see docs/chd.md).
+_Read = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p, POINTER(c_size_t), c_void_p)
+_Tell = ctypes.CFUNCTYPE(c_int, c_void_p, POINTER(c_uint64), c_void_p)
+_Write = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p, POINTER(POINTER(c_int32)), c_void_p)
+_Error = ctypes.CFUNCTYPE(None, c_void_p, c_int, c_void_p)
+
+
+class _Flac:
+    def __init__(self, lib):
+        def bind(name, result, *args):
+            fn = getattr(lib, "FLAC__stream_decoder_" + name)
+            fn.restype = result
+            fn.argtypes = args
+            return fn
+
+        self.new = bind("new", c_void_p)
+        self.delete = bind("delete", None, c_void_p)
+        self.init = bind("init_stream", c_int, c_void_p, _Read, c_void_p, _Tell, c_void_p,
+                         c_void_p, _Write, c_void_p, _Error, c_void_p)
+        self.step = bind("process_single", c_int, c_void_p)
+        self.position = bind("get_decode_position", c_int, c_void_p, POINTER(c_uint64))
+        self.block = bind("get_blocksize", c_uint, c_void_p)
+        self.channels = bind("get_channels", c_uint, c_void_p)
+        self.depth = bind("get_bits_per_sample", c_uint, c_void_p)
+        self.rate = bind("get_sample_rate", c_uint, c_void_p)
+
+    def decode(self, src: bytes, expected: int) -> tuple[bytes, int]:
+        if src[:2] not in (b"\xff\xf8", b"\xff\xf9"):
+            raise ChdError("cdfl: missing FLAC frame sync")
+        out = bytearray()
+        cursor = 0
+        failed = False
+
+        @_Read
+        def read(_, buf, count, user):
+            nonlocal cursor
+            size = min(count[0], len(src) - cursor)
+            count[0] = size
+            if not size:
+                return 1  # end of stream
+            ctypes.memmove(buf, src[cursor:cursor + size], size)
+            cursor += size
+            return 0
+
+        @_Tell
+        def tell(_, offset, user):
+            offset[0] = cursor
+            return 0
+
+        @_Write
+        def write(decoder, frame, channels, user):
+            count = self.block(decoder)
+            if (self.channels(decoder) != 2 or self.depth(decoder) != 16 or
+                    self.rate(decoder) != 44100 or len(out) + count * 4 > expected):
+                return 1  # abort before reading sample pointers
+            # The sector bytes are big-endian signed pairs, regardless of host byte order.
+            try:
+                for left, right in zip(channels[0][:count], channels[1][:count]):
+                    out.extend(struct.pack(">hh", left, right))
+            except (ValueError, struct.error):
+                return 1  # ctypes callbacks cannot propagate exceptions to the caller
+            return 0
+
+        @_Error
+        def error(_, status, user):
+            nonlocal failed
+            failed = True
+
+        decoder = self.new()
+        if not decoder:
+            raise ChdError("cdfl: cannot allocate FLAC decoder")
+        try:
+            if self.init(decoder, read, None, tell, None, None, write, None, error, None):
+                raise ChdError("cdfl: cannot initialize FLAC decoder")
+            while len(out) < expected:
+                before = len(out)
+                if not self.step(decoder) or failed or len(out) == before:
+                    raise ChdError(f"cdfl: invalid FLAC frame after {before} of {expected} bytes")
+            # libFLAC buffers input. Only the decode position marks the start of subcode.
+            end = c_uint64()
+            if not self.position(decoder, ctypes.byref(end)) or not 0 < end.value < len(src):
+                raise ChdError("cdfl: missing subcode stream")
+            return bytes(out), end.value
+        finally:
+            self.delete(decoder)
+
+
+@lru_cache(maxsize=1)
+def _libflac() -> _Flac | None:
+    name = os.environ.get("KR_LIBFLAC")
+    if name:
+        if not Path(name).is_absolute():
+            raise ChdError("KR_LIBFLAC must be an absolute path to a trusted libFLAC library")
+    elif os.name != "nt":
+        name = ctypes.util.find_library("FLAC")
+    if not name:
+        return None
+    try:
+        return _Flac(ctypes.CDLL(name))
+    except (OSError, AttributeError) as exc:
+        raise ChdError(f"cannot load libFLAC ({name}): {exc}") from exc
+
+
+def require_cdfl() -> _Flac:
+    """Load the optional decoder or raise MissingFlac if it is unavailable."""
+    decoder = _libflac()
+    if decoder is None:
+        raise MissingFlac("cdfl needs libFLAC. Set KR_LIBFLAC to its absolute path")
+    return decoder
 
 
 # --------------------------------------------------------------------------- model
@@ -392,6 +518,9 @@ class ChdFile:
             raise ChdError("parent hunks are not supported")
         self.f.seek(offset)
         src = self.f.read(length)
+        if len(src) != length:
+            raise ChdError(f"hunk {hunk} is truncated")
+        codec = None
         if t == _NONE:
             data = src
         else:
@@ -401,11 +530,16 @@ class ChdFile:
             elif codec == "cdzl":
                 data = self._cd_decompress(src, _inflate, regen_ecc)
             elif codec == "cdfl":
-                raise UnsupportedCodec("cdfl (FLAC audio) hunks are not decoded by this tool")
+                if self.frames_per_hunk * CD_FRAME != self.hunk_bytes:
+                    raise ChdError(f"hunk {hunk} is not a whole number of CD frames")
+                base, end = require_cdfl().decode(src, self.frames_per_hunk * CD_SECTOR)
+                sub = _inflate(src[end:], self.frames_per_hunk * CD_SUBCODE)
+                data = self._join_frames(base, sub)
             else:
                 raise UnsupportedCodec(f"codec {codec!r}")
-        if verify:
-            if not regen_ecc:
+        # cdfl retains every sector byte, so its CRC is always available.
+        if verify or codec == "cdfl":
+            if codec != "cdfl" and not regen_ecc:
                 raise ValueError("verify needs regen_ecc=True")
             if crc16(data) != crc:
                 raise ChdError(f"hunk {hunk} CRC mismatch")
@@ -423,12 +557,15 @@ class ChdFile:
         base_len = int.from_bytes(src[ecc_bytes:ecc_bytes + complen_bytes], "big")
         base = base_codec(src[header:header + base_len], frames * CD_SECTOR)
         sub = _inflate(src[header + base_len:], frames * CD_SUBCODE)
+        return self._join_frames(base, sub, src[:ecc_bytes], regen_ecc)
+
+    def _join_frames(self, base: bytes, sub: bytes, bitmap: bytes = b"", regen_ecc: bool = False) -> bytes:
         out = bytearray(self.hunk_bytes)
-        for i in range(frames):
+        for i in range(self.frames_per_hunk):
             o = i * CD_FRAME
             out[o:o + CD_SECTOR] = base[i * CD_SECTOR:(i + 1) * CD_SECTOR]
             out[o + CD_SECTOR:o + CD_FRAME] = sub[i * CD_SUBCODE:(i + 1) * CD_SUBCODE]
-            if src[i // 8] & (1 << (i % 8)):
+            if bitmap and bitmap[i // 8] & (1 << (i % 8)):
                 out[o:o + 12] = SYNC
                 if regen_ecc:
                     sector = bytearray(out[o:o + CD_SECTOR])

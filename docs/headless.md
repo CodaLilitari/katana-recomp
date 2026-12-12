@@ -4,6 +4,8 @@ Use your own boot executable and keep the generated C, executable, disc tracks a
 
 ## First build from a game checkout
 
+If your CHD contains FLAC-compressed hunks, see [CHD data tracks](chd.md). Add `--require-cdfl` to `tracks` to stop if the decoder is missing. Otherwise the exporter can substitute zeros for unreadable `cdfl` sectors and records the count in `disc.toc`.
+
 Start at the root of a game checkout that includes the `katana-recomp` submodule. The example assumes a fresh directory named `dc-work` outside **all** Git checkouts. Replace `../dc-work` if that location is unsuitable. The disc tools write files at the named locations, so use new output directories and keep the original image separate.
 
 ```sh

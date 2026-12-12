@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Inspect a Dreamcast GD-ROM image (CHD or GDI). Read-only, standard library only.
+"""Inspect a Dreamcast GD-ROM image (CHD or GDI). Optional libFLAC for cdfl hunks.
 
     python tools/dcdisc.py identify  game.chd [--known known-files.json]
     python tools/dcdisc.py ls        game.chd
     python tools/dcdisc.py extract   game.chd out_dir [/1ST_READ.BIN ...]
     python tools/dcdisc.py hashes    game.chd            # TSV: lba, size, sha256, path
-    python tools/dcdisc.py tracks    game.chd out_dir    # data tracks as sector files + disc.toc
+    python tools/dcdisc.py tracks    game.chd out_dir [--require-cdfl]    # data tracks + disc.toc
 
 `--known` takes a game project's known-files.json ({"builds": [{"name", "boot_file":
 {"sha256"}}]}) and reports whether the boot executable matches one of its builds.
@@ -17,12 +17,14 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from chd import UnsupportedCodec  # noqa: E402
-from gdrom import open_image, parse_ipbin  # noqa: E402
+from chd import ChdError, MissingFlac, require_cdfl  # noqa: E402
+from gdrom import ChdImage, GdRomError, open_image, parse_ipbin  # noqa: E402
 
 
 def _sha256(data: bytes) -> str:
@@ -65,16 +67,66 @@ def cmd_ls(args) -> int:
     return 0
 
 
+def _unsafe_component(part: str) -> bool:
+    # Reject traversal, drive names, alternate streams and Windows path aliases.
+    if not part or part.endswith((".", " ")) or any(c in '\\:' or ord(c) < 32 for c in part):
+        return True
+    if os.name == "nt":
+        return os.path.isreserved(part) if hasattr(os.path, "isreserved") else Path(part).is_reserved()
+    return False
+
+
+def _check_directory(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode) or (
+            os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise GdRomError(f"expected a plain output directory: {path}")
+
+
+def _outputs(out: str, names: list[str]) -> dict[str, Path]:
+    """Check the complete plan before creating directories or files."""
+    root = Path(out)
+    _check_directory(root)
+    paths = {}
+    files, dirs = set(), set()
+    for name in names:
+        parts = name.removeprefix("/").split("/")
+        if any(_unsafe_component(part) for part in parts):
+            raise GdRomError(f"unsafe disc path: {name!r}")
+        dst = root
+        for part in parts[:-1]:
+            dst = dst / part
+            if dst in files:
+                raise GdRomError(f"conflicting output paths: {dst}")
+            if dst not in dirs:
+                _check_directory(dst)
+                dirs.add(dst)
+        dst = dst / parts[-1]
+        if dst in files or dst in dirs or os.path.lexists(dst):
+            raise GdRomError(f"output already exists or conflicts with another target: {dst}")
+        files.add(dst)
+        paths[name] = dst
+    return paths
+
+
 def cmd_extract(args) -> int:
     with open_image(args.image) as disc:
         wanted = {p.upper() for p in args.files} if args.files else None
-        for e in disc.walk():
-            if e.is_dir or (wanted and e.path.upper() not in wanted):
-                continue
-            dst = os.path.join(args.out, *e.path.strip("/").split("/"))
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst, "wb") as f:
-                f.write(disc.read_file(e))
+        entries = [e for e in disc.walk() if not e.is_dir and (not wanted or e.path.upper() in wanted)]
+        if wanted:
+            missing = wanted.difference(e.path.upper() for e in entries)
+            if missing:
+                raise GdRomError(f"disc files not found: {', '.join(sorted(missing))}")
+        paths = _outputs(args.out, [e.path for e in entries])
+        for e in entries:
+            data = disc.read_file(e)
+            dst = paths[e.path]
+            os.makedirs(dst.parent, exist_ok=True)
+            with open(dst, "xb") as f:
+                f.write(data)
             print(e.path)
     return 0
 
@@ -89,25 +141,28 @@ def cmd_hashes(args) -> int:
 
 
 def cmd_tracks(args) -> int:
-    """Write the disc as track files a runtime can read by sector: trackNN.iso (2048-byte
-    user data) for each data track, and disc.toc listing every track. Audio tracks are
-    listed but not written yet (CHD stores them FLAC-compressed)."""
-    os.makedirs(args.out, exist_ok=True)
+    """Export 2048-byte data sectors and list every track in disc.toc."""
     with open_image(args.image) as disc:
+        if args.require_cdfl and isinstance(disc, ChdImage) and "cdfl" in disc.chd.compressors:
+            require_cdfl()  # fail before opening any output files
+        names = [f"track{t.number:02d}.iso" if not t.is_audio and (not args.tracks or t.number in args.tracks)
+                 else "-" for t in disc.tracks]
+        paths = _outputs(args.out, ["disc.toc"] + [name for name in names if name != "-"])
+        os.makedirs(args.out, exist_ok=True)
         toc = ["# number type lba frames file"]
-        for t in disc.tracks:
-            name = "-"
-            if not t.is_audio and (not args.tracks or t.number in args.tracks):
-                name = f"track{t.number:02d}.iso"
-                dst = os.path.join(args.out, name)
+        for t, name in zip(disc.tracks, names):
+            if name != "-":
                 blank = 0
-                with open(dst, "wb") as f:
+                with open(paths[name], "xb") as f:
                     for k in range(t.frames):
                         try:
                             f.write(disc.read_sector(t.lba + k))
-                        except UnsupportedCodec:
-                            # a hunk shared with a neighbouring audio track can be FLAC-coded;
-                            # the data sectors in it are track padding in practice
+                        except MissingFlac as exc:
+                            if args.require_cdfl:
+                                raise
+                            if not blank:
+                                print(f"warning: track {t.number}: {exc}. Substituting zeros "
+                                      "for unread cdfl sectors.", file=sys.stderr)
                             f.write(bytes(2048))
                             blank += 1
                         if k % 20000 == 0:
@@ -115,7 +170,7 @@ def cmd_tracks(args) -> int:
                 if blank:
                     toc.append(f"# track {t.number}: {blank} sectors in FLAC-coded hunks written as zeros")
             toc.append(f"{t.number} {'audio' if t.is_audio else 'data'} {t.lba} {t.frames} {name}")
-        with open(os.path.join(args.out, "disc.toc"), "w") as f:
+        with open(paths["disc.toc"], "x") as f:
             f.write("\n".join(toc) + "\n")
     print("\n".join(toc))
     return 0
@@ -140,12 +195,17 @@ def main(argv: list[str] | None = None, default_known: str | None = None) -> int
     s.add_argument("image")
     s.add_argument("out")
     s.add_argument("tracks", nargs="*", type=int, help="track numbers (default: every data track)")
+    s.add_argument("--require-cdfl", action="store_true",
+                   help="require libFLAC for CHDs declaring cdfl and forbid zero substitution")
     s.set_defaults(func=cmd_tracks)
     s = sub.add_parser("hashes", help="SHA-256 of every file, as TSV")
     s.add_argument("image")
     s.set_defaults(func=cmd_hashes)
     args = p.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (ChdError, GdRomError, OSError) as exc:
+        p.error(str(exc))
 
 
 if __name__ == "__main__":

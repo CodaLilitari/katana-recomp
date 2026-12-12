@@ -6,7 +6,8 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 
 - [x] CHD v5 reader for GD-ROMs (`cdlz`, `cdzl`; sync and parity restored; per-hunk CRC16 check) and GDI reader
 - [x] LBA mapping across both density areas, IP.BIN, ISO 9660, a command line (`tools/dcdisc.py`)
-- [ ] FLAC (`cdfl`) audio hunks, for CD audio: in the C runtime through dr_flac or libchdr
+- [x] Decode `cdfl` hunks with [optional libFLAC](chd.md) for strict data-track exports and verify their CRC16
+- [ ] Export CD audio tracks for the runtime and implement CD playback
 
 ## Phase 1: analysis tools (mostly done)
 

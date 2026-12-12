@@ -1,0 +1,91 @@
+# CHD data tracks
+
+A CHD v5 hunk can span a data track and an audio track. A data sector in a
+`cdfl` hunk needs a FLAC decoder even when the caller only wants its 2048 user
+bytes. Katana reads the image in place. The `tracks` command writes data tracks
+as `trackNN.iso` and lists every track in `disc.toc`. Audio tracks have a dash
+in the file column. There is no CD audio export or playback.
+
+## Choose fresh output paths
+
+Use separate, fresh directories outside your checkouts. For example, from
+the Katana root you can export all data tracks and extract a single file with
+
+```sh
+python -B tools/dcdisc.py tracks /path/to/game.chd /scratch/new-tracks --require-cdfl
+python -B tools/dcdisc.py extract /path/to/game.chd /scratch/new-files /1ST_READ.BIN
+```
+
+Both commands check all selected output names before writing. A missing
+requested file aborts extraction before the first write. They refuse
+existing or conflicting targets and create each file exclusively. Unrelated
+files can stay in the output directory. A pre-existing `disc.toc` blocks
+the entire track export, including a request for a single track. The tool
+writes the new manifest only after all selected data tracks finish.
+
+The extractor rejects traversal components, backslashes, drive names and
+links in the extracted directory tree. Use a trusted destination and avoid
+changing its directories during extraction. If a read or write fails, partial
+files may remain. Retry in a fresh location and use only a successful run.
+
+## Export without zero substitution
+
+To select data tracks, put their numbers after the output directory, before
+`--require-cdfl`. The flag checks for libFLAC before opening any output if the
+CHD header lists `cdfl`. GDI and CHDs without that codec need only Python 3.10+
+and its standard library.
+
+* On Linux and macOS, install the system libFLAC shared library or set
+  `KR_LIBFLAC` to its absolute path. The reader uses Python's
+  `ctypes.util.find_library("FLAC")` when the variable is unset.
+* On Windows, supply the absolute path of a trusted libFLAC DLL matching
+  Python's architecture. Katana skips automatic DLL discovery on Windows.
+  For example, in PowerShell run
+
+  ```powershell
+  $env:KR_LIBFLAC = 'C:\Trusted Libraries\libFLAC.dll'
+  python -B tools/dcdisc.py tracks 'D:\Discs\game.chd' 'D:\Scratch\tracks' --require-cdfl
+  ```
+
+Only the [BSD-licensed libFLAC library](https://xiph.org/flac/license.html)
+is used, via `ctypes`. The tool runs no FLAC command-line program. Library
+discovery is cached for the process.
+
+Without the flag, `tracks` keeps its compatibility fallback when libFLAC
+is unavailable. It writes 2048 zero bytes for each unread `cdfl` data sector,
+warns on stderr and records each affected track's count in `disc.toc`. These
+substitutions can lose data. Direct reads raise `MissingFlac` in that case.
+Invalid library paths, decoder errors, bad subcode, hunk CRC failures and
+unknown codecs stop the export even in compatibility mode.
+
+## What the reader verifies
+
+The CHD map supplies a compressed length and CRC for each stored hunk.
+For `cdfl`, [tools/chd.py](../tools/chd.py) processes bare FLAC frames in memory
+until there are exactly 2352 bytes per CD frame. It interprets the decoded
+values as signed 16-bit stereo at 44100 Hz and restores the sector bytes
+in big-endian channel order. The [libFLAC stream decoder API](https://xiph.org/flac/api/group__flac__stream__decoder.html)
+reports the consumed position with `FLAC__stream_decoder_get_decode_position`.
+The read callback can already have buffered the following raw DEFLATE stream.
+
+The reader inflates exactly 96 subcode bytes per frame, interleaves them with
+the sectors and checks the resulting hunk against the map's CRC-16/CCITT-FALSE
+before caching or returning it. Self-references use the same checked source.
+This check runs on every newly decoded `cdfl` hunk, including ordinary
+`read_sector` calls. For `cdlz` and `cdzl`, full verification still requires
+`read_hunk(index, regen_ecc=True, verify=True)` to restore stripped parity.
+The export flag does not verify the entire image.
+
+## Reproduce the checks
+
+```sh
+python -B -m unittest discover -s tests -p "test_chd*.py" -v
+```
+
+[tests/test_chd.py](../tests/test_chd.py) builds two constant FLAC frames from
+[RFC 9639 section 9](https://www.rfc-editor.org/rfc/rfc9639.html#section-9)
+with different signed channel values, plus synthetic subcode. The real
+decoder test checks the full hunk and user bytes and rejects a damaged FLAC
+frame. It skips if no library is available. The CHD CRC failure, truncated or
+oversized subcode, missing or incompatible library, strict export, fallback
+and output path tests run without a disc or libFLAC.

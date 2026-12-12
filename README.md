@@ -13,11 +13,12 @@ A clean-room toolkit for native PC ports of Sega Dreamcast games built on Sega's
 
 ## Tools so far
 
-Python 3.10+, standard library only, read-only on game files:
+Use Python 3.10+ and fresh destinations outside the checkout. The tools open game images read-only. Only `cdfl` hunks require [a local libFLAC library](docs/chd.md).
 
 ```
 python tools/dcdisc.py identify game.chd [--known path/to/known-files.json]
 python tools/dcdisc.py extract game.chd ../dc-work/boot /1ST_READ.BIN
+python tools/dcdisc.py tracks game.chd ../dc-work/tracks --require-cdfl
 python tools/sh4scan.py ../dc-work/boot/1ST_READ.BIN              # find functions; --dis ADDR to disassemble
 python tools/hwscan.py ../dc-work/boot/1ST_READ.BIN               # hardware touched directly, by function
 python tools/strxref.py ../dc-work/boot/1ST_READ.BIN --names n.csv  # strings, cross-references, CRI names
@@ -26,7 +27,7 @@ python -m unittest discover tests
 
 Output from `sh4scan`, `hwscan` and `strxref` describes a game's code: keep it local, except names and addresses.
 
-`tools/chd.py` reads CHD v5 images of GD-ROMs (`cdlz` and `cdzl` hunks, checked against their CRC16); `tools/gdrom.py` maps LBAs for CHD and GDI images and reads IP.BIN and the ISO 9660 file system. `recomp/sh4/isa.py` decodes the whole SH-4 instruction set, and `recomp/sh4/analysis.py` finds functions, literal pools and jump tables.
+`tools/chd.py` reads CHD v5 images of GD-ROMs (`cdlz`, `cdzl` and `cdfl`). Use `tracks --require-cdfl` to prevent zero substitution when the library is missing. See [data-track exports and CRC checks](docs/chd.md). `tools/gdrom.py` maps LBAs for CHD and GDI images and reads IP.BIN and the ISO 9660 file system. `recomp/sh4/isa.py` decodes the whole SH-4 instruction set, and `recomp/sh4/analysis.py` finds functions, literal pools and jump tables.
 
 ## Runtime checks
 

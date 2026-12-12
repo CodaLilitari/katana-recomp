@@ -1,4 +1,4 @@
-"""GD-ROM access for Dreamcast disc images: CHD (v5) and GDI. Standard library only.
+"""GD-ROM access for Dreamcast disc images: CHD (v5) and GDI. Optional libFLAC for cdfl.
 
 A GD-ROM has a single-density area (tracks 1-2, starting at LBA 0) and a
 high-density area that starts at LBA 45000 (track 3 onwards). The game's
