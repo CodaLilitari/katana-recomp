@@ -2,9 +2,9 @@
 
 A clean-room toolkit for native PC ports of Sega Dreamcast games built on Sega's Katana SDK. It recompiles a game's own SH-4 code into C ahead of time and replaces the SDK's libraries (Shinobi, Kamui2, CRI's ADX and Sofdec) with native code, so the game runs as a PC program rather than on an emulated console. Register-level handling of the hardware is kept only for what a game's own code does directly.
 
-**First project** · [OpenDemolition](https://github.com/CodaLilitari/demolition-dc-recomp) is a native PC port of *Star Wars: Demolition* for Dreamcast. Its [21 headless checks](https://github.com/CodaLilitari/demolition-dc-recomp/blob/main/docs/startup.md#check-the-build) produced matching summaries on Windows and Linux. The [arena report](https://github.com/CodaLilitari/demolition-dc-recomp/blob/main/docs/arenas.md#cross-platform-retest) covers all eight level loops. The [Desert graph](https://github.com/CodaLilitari/demolition-dc-recomp/blob/main/docs/motion.md#reading-the-graph) shows how controller input changes vehicle positions. Rendering and audible playback remain unfinished.
+**First project** · [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) is a native PC port of the Dreamcast version of *Star Wars: Demolition*. Its [GitLab mirror](https://gitlab.com/codalilitari/opendemolition) fetches this toolkit from GitLab too. Its [21 headless checks](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md#check-the-build) produced matching summaries on Windows and Linux. The [arena report](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/arenas.md#cross-platform-retest) covers all eight level loops. The [Desert graph](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/motion.md#reading-the-graph) shows how controller input changes vehicle positions. Rendering and audible playback remain unfinished.
 
-[Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Developer handoff](docs/handoff.md)
+[GitHub](https://github.com/CodaLilitari/katana-recomp) · [GitLab mirror](https://gitlab.com/codalilitari/katana-recomp) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Developer handoff](docs/handoff.md)
 
 ## Why
 

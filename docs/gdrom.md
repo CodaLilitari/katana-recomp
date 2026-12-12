@@ -15,7 +15,7 @@ The runtime now retains one result until it is collected or explicitly discarded
 - The matching check returns the result once, copying four status words when a buffer is supplied. A matching abort, initialization or reset frees the slot.
 - The sector address in a read is the logical block address plus 150. Drive delays and general asynchronous transfers remain unmodeled.
 
-Set `KR_LOG_GDROM=1` to trace submissions, declined commands and reads. [The disc-free suite](../tests/test_gdrom_getscd.c) exercises contention, repeated checks, wrong IDs, failure, abort and reset. [The startup checks](https://github.com/CodaLilitari/demolition-dc-recomp/blob/main/docs/startup.md) cover the interaction with [audio events](aica.md).
+Set `KR_LOG_GDROM=1` to trace submissions, declined commands and reads. [The disc-free suite](../tests/test_gdrom_getscd.c) exercises contention, repeated checks, wrong IDs, failure, abort and reset. [The startup checks](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md) cover the interaction with [audio events](aica.md).
 
 ## Track clock
 
