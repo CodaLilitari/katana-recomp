@@ -186,13 +186,13 @@ class FunctionEmitter:
         """Cycles for one pass of a loop from target to the branch at src (one per instruction)."""
         return (src - target) // 2 + (2 if slot else 1)
 
-    def _call(self, target_expr: str, static: int | None, ret: int) -> str:
+    def _call(self, target_expr: str, static: int | None) -> str:
         if static is not None:
             fn = self.b.canon(static & 0xFFFFFFFF)
             if fn in self.known or fn in self.overrides:
-                return (f"c->pr = {_u32(ret)}; if ({target_expr} == {_u32(static)}) {self._callee(fn)}(c); "
+                return (f"if ({target_expr} == {_u32(static)}) {self._callee(fn)}(c); "
                         f"else kr_call(c, {target_expr});")
-        return f"c->pr = {_u32(ret)}; kr_call(c, {target_expr});"
+        return f"kr_call(c, {target_expr});"
 
     def _branch(self, ins: Instr, idx: int) -> list[str]:
         m = ins.mnem
@@ -208,25 +208,23 @@ class FunctionEmitter:
                     f"    if (cond) {{ {self._goto(ins.target, a)} }}", "}"]
         if m == "bra":
             return ["{", "    " + self._slot(ins), "    " + self._goto(ins.target, a), "}"]
-        if m == "bsr":
-            t = ins.target
+        if m in ("bsr", "jsr", "bsrf"):
+            # SH-4 Software Manual 9.9, 9.10, 9.49. Capture the target
+            # and set PR before the slot. STS PR in the slot sees PC + 4.
             ret = _u32(a + 4)
-            call = (f"c->pr = {ret}; {self._callee(t)}(c);" if t in self.known or t in self.overrides
-                    else f"c->pr = {ret}; kr_call(c, {_u32(t)});")
-            return ["{", "    " + self._slot(ins), "    " + call,
-                    "    if (c->resume) return;",
-                    f"    if (c->pr != {ret}) {{ c->resume = c->pr; return; }}", "}"]
-        if m == "jsr":
-            static = self._const_target(idx, ins.n)
-            return ["{", f"    uint32_t tgt = {R(ins.n)};", "    " + self._slot(ins),
-                    "    " + self._call("tgt", static, a + 4),
-                    "    if (c->resume) return;",
-                    f"    if (c->pr != {_u32(a + 4)}) {{ c->resume = c->pr; return; }}", "}"]
-        if m == "bsrf":
-            return ["{", f"    uint32_t tgt = {_u32(a + 4)} + {R(ins.n)};", "    " + self._slot(ins),
-                    "    " + self._call("tgt", None, a + 4),
-                    "    if (c->resume) return;",
-                    f"    if (c->pr != {_u32(a + 4)}) {{ c->resume = c->pr; return; }}", "}"]
+            lines = ["{"]
+            if m == "bsr":
+                t = ins.target
+                call = (f"{self._callee(t)}(c);" if t in self.known or t in self.overrides
+                        else f"kr_call(c, {_u32(t)});")
+            else:
+                target = R(ins.n) if m == "jsr" else f"{ret} + {R(ins.n)}"
+                lines.append(f"    uint32_t tgt = {target};")
+                static = self._const_target(idx, ins.n) if m == "jsr" else None
+                call = self._call("tgt", static)
+            return lines + [f"    c->pr = {ret};", "    " + self._slot(ins), "    " + call,
+                            "    if (c->resume) return;",
+                            f"    if (c->pr != {ret}) {{ c->resume = c->pr; return; }}", "}"]
         if m == "rts":
             return ["{", "    " + self._slot(ins), "    return;", "}"]
         if m == "rte":

@@ -6,24 +6,28 @@ Use your own boot executable and keep the generated C, executable, disc tracks a
 
 From the Katana checkout, run `python -B tools/test_runtime.py`. Supply
 `--cc gcc` or a full compiler path if needed. The final check writes
-a 22-byte SH-4 program in a temporary directory, recompiles it at
+a 38-byte SH-4 program in a temporary directory, recompiles it at
 `0x8C012000`, and builds one function per C translation unit. The test
-links the real dispatch table and runtime, runs to a cycle target and
-checks the first three calls.
+links the real dispatch table and runtime and runs to a cycle target.
 
-The program in [check_toolchain](../tools/test_runtime.py) starts R4 at
-3 and loads a PC-relative literal into R5. Its call delay slot adds 4
-to R4 before each entry. The subroutine adds 1, its return slot adds
-2, and the loop branch slot increments R6. See the Renesas
-[SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual)
-for MOV.L, BSR, RTS and BRA. The register values below are observed at
-callee entry, before the subroutine adds 1.
+The program in [check_toolchain](../tools/test_runtime.py) calls one
+subroutine at `0x8C012020` in three ways. Each call stores its return
+address in PR **before** its delay slot executes. The slot copies PR
+into R7 with `STS PR,R7`. If the order is reversed, R7 lags behind by
+one call. See sections 9.9, 9.10 and 9.49 of the Renesas
+[SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual).
 
-| Call | PR | R4 | R5 | R6 |
-| ---: | --- | ---: | --- | ---: |
-| 1 | `0x8C012008` | 7 | `0x12345678` | 0 |
-| 2 | `0x8C012008` | 14 | `0x12345678` | 1 |
-| 3 | `0x8C012008` | 21 | `0x12345678` | 2 |
+The runner checks these values on the first four entries to the subroutine.
+R4 starts at 3 and increases by 1 in the body and 2 in the return slot.
+R5 holds a PC-relative literal. The loop branch slot increments R6 once
+per group of three calls.
+
+| Call | Instruction | PR and R7 | R4 | R5 | R6 |
+| ---: | --- | --- | ---: | --- | ---: |
+| 1 | `BSR` | `0x8C012008` | 3 | `0x12345678` | 0 |
+| 2 | `JSR @R1` | `0x8C01200E` | 6 | `0x12345678` | 0 |
+| 3 | `BSRF R1` | `0x8C012014` | 9 | `0x12345678` | 0 |
+| 4 | `BSR` | `0x8C012008` | 12 | `0x12345678` | 1 |
 
 The expected last line is `SH-4 translation, link and execution test passed`.
 The test checks control flow, the literal pool and register effects. It

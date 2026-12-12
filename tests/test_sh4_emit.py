@@ -12,6 +12,21 @@ from recomp.sh4.emit import FunctionEmitter  # noqa: E402
 
 
 class EntryBlocks(unittest.TestCase):
+    def test_indirect_call_captures_register_before_overwriting_slot(self):
+        for opcode, target in ((0x410B, "c->r[1]"), (0x0103, "0x00001004u + c->r[1]")):
+            with self.subTest(opcode=hex(opcode)):
+                # jsr @r1 or bsrf r1, mov #9,r1, rts, nop
+                binary = Binary(struct.pack("<4H", opcode, 0xE109, 0x000B, 0x0009), 0x1000)
+                analysis = discover(binary, [binary.base], scan_pointers=False, scan_gaps=False)
+                source = FunctionEmitter(analysis, analysis.functions[binary.base], {binary.base}, {}).emit()
+                capture = source.index(f"uint32_t tgt = {target};")
+                link = source.index("c->pr = 0x00001004u;")
+                write = source.index("c->r[1] = 0x00000009u;")
+                call = source.index("kr_call(c, tgt);")
+                self.assertLess(capture, link)
+                self.assertLess(link, write)
+                self.assertLess(write, call)
+
     def test_pref_records_instruction_pc_in_a_delay_slot(self):
         binary = Binary(struct.pack("<HH", 0x000B, 0x0483), 0x1000)  # rts, pref @r4
         analysis = discover(binary, [binary.base], scan_pointers=False, scan_gaps=False)

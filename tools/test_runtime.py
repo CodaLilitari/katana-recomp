@@ -117,19 +117,25 @@ def check_trace(exe, tmp, env):
 def check_toolchain(cc, tmp, env):
     """Compile and execute our own two functions through the normal build helper."""
     boot = Path(tmp) / "branch test.bin"
-    boot.write_bytes(struct.pack("<11H",
-                                 0xE403,  # mov #3,r4
-                                 0xD502,  # mov.l @(2,pc),r5  (literal at +12)
-                                 0xB004,  # bsr +16           (PR is base + 8)
-                                 0x7404,  # add #4,r4         (call slot)
-                                 0xAFFC,  # bra +4
-                                 0x7601,  # add #1,r6         (loop slot)
-                                 0x5678, 0x1234,
-                                 0x7401,  # add #1,r4
-                                 0x000B,  # rts
-                                 0x7402))  # add #2,r4        (return slot)
+    boot.write_bytes(struct.pack("<19H",
+                                 0xE403,  # +00 mov #3,r4
+                                 0xD506,  # +02 mov.l @(6,pc),r5 (literal at +1c)
+                                 0xB00C,  # +04 bsr sub
+                                 0x072A,  # +06 sts pr,r7
+                                 0xD103,  # +08 mov.l @(3,pc),r1 (sub address at +18)
+                                 0x410B,  # +0a jsr @r1
+                                 0x072A,  # +0c sts pr,r7
+                                 0xE10C,  # +0e mov #12,r1
+                                 0x0103,  # +10 bsrf r1
+                                 0x072A,  # +12 sts pr,r7
+                                 0xAFF6,  # +14 bra back to +04
+                                 0x7601,  # +16 add #1,r6
+                                 0x2020, 0x8C01, 0x5678, 0x1234,
+                                 0x7401,  # +20 sub: add #1,r4
+                                 0x000B,  # +22 rts
+                                 0x7402))  # +24 add #2,r4
     # Move away from the default base and force separate translation units.
-    opts = dict(KR_WATCH="8c012000,8c012010", KR_WATCH_ARGS="3", KR_CYCLES="25000", KR_TIMEOUT="10")
+    opts = dict(KR_WATCH="8c012000,8c012020", KR_WATCH_ARGS="4", KR_CYCLES="25000", KR_TIMEOUT="10")
     result = subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/headless.py", boot,
                              "--cc", cc, "--base", "0x8c012000", "--per-file", "1", "--jobs", "2",
                              "--scratch", tmp, "--run-timeout", "20"],
@@ -137,9 +143,11 @@ def check_toolchain(cc, tmp, env):
     log = result.stdout + result.stderr
     if result.returncode or "cycle target at virtual cycle" not in log:
         raise RuntimeError(f"synthetic program did not reach its cycle target ({result.returncode})\n{log[:2000]}")
-    samples = re.findall(r"args 8c012010 hit=(\d+) cycle=\d+ pr=([0-9a-f]+) "
-                         r"r4=([0-9a-f]+) r5=([0-9a-f]+) r6=([0-9a-f]+)", log)
-    expected = [(str(i), "8c012008", f"{7 * i:08x}", "12345678", f"{i - 1:08x}") for i in (1, 2, 3)]
+    samples = re.findall(r"args 8c012020 hit=(\d+) cycle=\d+ pr=([0-9a-f]+) "
+                         r"r4=([0-9a-f]+) r5=([0-9a-f]+) r6=([0-9a-f]+) r7=([0-9a-f]+)", log)
+    returns = ("8c012008", "8c01200e", "8c012014", "8c012008")
+    expected = [(str(i + 1), pr, f"{3 * (i + 1):08x}", "12345678", f"{i // 3:08x}", pr)
+                for i, pr in enumerate(returns)]
     if samples != expected or not re.search(r"watch 8c012000 hits=1\b", log):
         raise RuntimeError(f"wrong synthetic entry or register sequence: {samples!r}")
     print("SH-4 translation, link and execution test passed")
