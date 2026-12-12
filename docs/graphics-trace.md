@@ -35,16 +35,56 @@ Both store queues and channel-2 DMA can reach `kr_ta_write` in [kr_dev.c](../run
 | `polygons`, `sprites`, `modifiers` | Completed global parameters, separated by command and latched list type |
 | `textured` | Polygon or sprite headers with the texture bit set |
 | `vertices` | Completed vertex parameters, including sprites and modifier volumes. A parameter can describe more than one geometric point. |
-| `strips`, `short_strips` | End-marked polygon strips and the subset with fewer than three vertex parameters since the previous strip end, header or reset |
+| `strips`, `short_strips` | End-marked polygon strips and the subset with fewer than three vertex parameters since the previous strip end, non-vertex parameter or reset |
 | `lists` | Ended lists containing vertex parameters, ordered opaque, opaque modifier, translucent, translucent modifier and punch-through |
 | `orphans`, `invalid_lists`, `reserved` | Vertex parameters without an open list, headers in reserved list types and reserved command types |
 | `partial`, `pending` | Two-block parameters interrupted by list reset, and whether a second block is still due at the trace stop |
 | `nonfinite_xyz` | Completed polygon vertex parameters with at least one infinity or NaN in X, Y or Z. Counted once per affected parameter by inspecting exponent bits. |
 | `render_requests` | Render-start requests, independent of geometry counts |
 
-The continuation block of a 64-byte parameter is data. Its first word can resemble an end marker. The tracker counts a parameter only after its final block. A reset clears pending state and keeps cumulative counts. An end marker clears the latched vertex size. Short strips remain measurable even if all positions are finite. These counters cannot establish visibility, correct clipping, texture contents, depth ordering or draw-call correctness.
+The continuation block of a 64-byte parameter is data. Its first word can resemble an end marker. The tracker counts a parameter only after its final block. A reset clears pending state and keeps cumulative counts. End of list clears the latched vertex size. End of strip keeps it for another strip under the same header. Short strips remain measurable even if all positions are finite. These counters cannot establish visibility, correct clipping, texture contents, depth ordering or draw-call correctness.
 
 For field definitions see the KallistiOS [parameter masks](https://kos-docs.dreamcast.wiki/group__pvr__bitmasks.html) and [primitive headers](https://kos-docs.dreamcast.wiki/group__pvr__primitives__headers.html). The [trace fixture](../tests/test_trace.c) mixes both block sizes, false end markers in continuation data, all five list types, nonfinite coordinates, resets, orphan and reserved inputs. It also forces collisions and overflow in the queue trace.
+
+### How to reconcile the geometry line
+
+Read `ta geometry` at the same stop as the parameter counts. Only complete
+polygon vertex parameters contribute. A sprite or modifier parameter has
+a different layout. The tracker retains two preceding positions and one
+pending position. It writes aggregate counts to the trace.
+
+An end-of-strip (EOS) vertex commits a strip. For example, two ordinary
+vertices followed by EOS yield one candidate. If a user clip command
+intervenes before EOS, the first two vertices are discarded and EOS
+starts and ends a one-vertex strip. Neither part contributes a triangle.
+See [System Architecture, pp. 179 and 190](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=179).
+
+| Field | What to include |
+| --- | --- |
+| `complete_strips` | EOS strips with at least three vertices |
+| `short_one`, `short_two` | EOS strips of exactly one or two vertices |
+| `interrupted_strips`, `dropped_vertices` | Unfinished strips discarded by a completed non-vertex command or list reset, and their total vertex count |
+| `open_vertices` | Fully assembled vertices still awaiting EOS at the trace stop |
+| `triangle_candidates` | Sum of `n - 2` for each complete strip of length `n` |
+| `nonfinite_triangles` | Candidates with a nonfinite X, Y or Z on any of the three vertices |
+| `zero_area_xy` | Remaining candidates whose two XY cross-product terms compare equal in double precision, without a tolerance |
+
+The last two categories are disjoint subsets of the total candidates. A
+zero-area triangle can be part of a strip connector. Keep it in the total
+when checking the following identities.
+
+```text
+strips          = complete_strips + short_one + short_two
+short_strips    = short_one + short_two
+polygon_vertices = triangle_candidates + 2 * complete_strips
+                 + short_one + 2 * short_two + dropped_vertices + open_vertices
+```
+
+An unfinished 64-byte vertex has no entry in these sums. Check `pending`
+and `partial` separately. The [synthetic trace](../tests/test_trace.c)
+covers nonfinite positions in overlapping triangles, collinear points,
+dual-volume headers, multiple strips per header and interruption paths.
+Run `python -B tools/test_runtime.py` to check the emitted counts.
 
 ## Transfer bounds
 

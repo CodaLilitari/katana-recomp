@@ -256,15 +256,21 @@ static struct {
 } ta;
 
 #ifdef KR_TRACE
-/* Use the same parameter boundaries as the interrupt tracker. No guest
- * memory, vertex data or texture contents are retained by diagnostics. */
+/* Use the same parameter boundaries as the interrupt tracker. Keep only
+ * the last two polygon positions and the current first block's position
+ * while assembling a strip. The trace emits aggregate counts only. */
 static struct {
     uint64_t polygons, sprites, modifiers, textured, vertices, lists[5];
     uint64_t orphans, invalid, partial, reserved, nonfinite, strips, short_strips;
-    uint64_t strip_length;
+    uint64_t polygon_vertices, short_one, interrupted, dropped, triangles, nonfinite_triangles, zero_area;
     uint32_t first_word;
-    int has_vertices, polygon, bad_xyz;
+    int has_vertices, polygon;
 } stats;
+
+static struct {
+    uint64_t length, nonfinite, zero_area;
+    struct { double x, y; int bad_xyz; } a, b, current;
+} strip;
 
 static void trace_ta_summary(void) {
     fprintf(stderr, "katana-recomp: ta polygons=%llu sprites=%llu modifiers=%llu textured=%llu "
@@ -280,18 +286,64 @@ static void trace_ta_summary(void) {
             (unsigned long long)stats.orphans, (unsigned long long)stats.invalid,
             (unsigned long long)stats.partial, (unsigned long long)stats.reserved,
             (unsigned long long)stats.nonfinite, (unsigned long long)stats.short_strips, ta.skip);
+    fprintf(stderr, "katana-recomp: ta geometry complete_strips=%llu short_one=%llu short_two=%llu "
+            "interrupted_strips=%llu dropped_vertices=%llu open_vertices=%llu "
+            "triangle_candidates=%llu nonfinite_triangles=%llu zero_area_xy=%llu polygon_vertices=%llu\n",
+            (unsigned long long)(stats.strips - stats.short_strips), (unsigned long long)stats.short_one,
+            (unsigned long long)(stats.short_strips - stats.short_one), (unsigned long long)stats.interrupted,
+            (unsigned long long)stats.dropped, (unsigned long long)strip.length,
+            (unsigned long long)stats.triangles, (unsigned long long)stats.nonfinite_triangles,
+            (unsigned long long)stats.zero_area, (unsigned long long)stats.polygon_vertices);
+}
+
+/* See System Architecture sections 3.7.4.3 and 3.7.6.1. Only an explicit
+ * end-of-strip commits candidates. A completed non-vertex parameter or
+ * a list reset discards an unfinished strip. */
+static void finish_strip(int eos) {
+    if (eos) {
+        stats.strips++;
+        if (strip.length < 3) {
+            stats.short_strips++;
+            if (strip.length == 1) stats.short_one++;
+        } else {
+            stats.triangles += strip.length - 2;
+            stats.nonfinite_triangles += strip.nonfinite;
+            stats.zero_area += strip.zero_area;
+        }
+    } else if (strip.length) {
+        stats.interrupted++;
+        stats.dropped += strip.length;
+    }
+    memset(&strip, 0, sizeof strip);
+}
+
+static void trace_polygon_vertex(uint32_t pcw) {
+    stats.polygon_vertices++;
+    if (strip.current.bad_xyz) stats.nonfinite++;
+    if (++strip.length >= 3) {
+        /* Test only finite triangles. Winding does not affect zero area.
+         * Double precision keeps products of finite binary32 inputs in range. */
+        if (strip.a.bad_xyz || strip.b.bad_xyz || strip.current.bad_xyz) {
+            strip.nonfinite++;
+        } else if ((strip.b.x - strip.a.x) * (strip.current.y - strip.a.y) ==
+                   (strip.b.y - strip.a.y) * (strip.current.x - strip.a.x)) {
+            strip.zero_area++;
+        }
+    }
+    strip.a = strip.b;
+    strip.b = strip.current;
+    if (pcw & (1u << 28)) finish_strip(1);
 }
 
 static void trace_parameter(void) {
     uint32_t pcw = stats.first_word;
+    if (pcw >> 29 != 7 && strip.length) finish_strip(0);
     switch (pcw >> 29) {
     case 0:
         if (ta.open && ta.list < 5 && stats.has_vertices) stats.lists[ta.list]++;
         stats.has_vertices = stats.polygon = 0;
-        stats.strip_length = 0;
         break;
     case 4: case 5:
-        stats.strip_length = 0;
         stats.polygon = 0;
         if (ta.list >= 5) { stats.invalid++; break; }
         if (pcw >> 29 == 5) stats.sprites++;
@@ -304,15 +356,7 @@ static void trace_parameter(void) {
         if (ta.list >= 5) break;
         stats.vertices++;
         stats.has_vertices = 1;
-        if (stats.polygon) {
-            if (stats.bad_xyz) stats.nonfinite++;
-            stats.strip_length++;
-            if (pcw & (1u << 28)) {
-                stats.strips++;
-                if (stats.strip_length < 3) stats.short_strips++;
-                stats.strip_length = 0;
-            }
-        }
+        if (stats.polygon) trace_polygon_vertex(pcw);
         break;
     case 3: case 6:
         stats.reserved++;
@@ -327,7 +371,7 @@ void kr_ta_reset(void) {
 #ifdef KR_TRACE
     if (ta.skip) stats.partial++;
     stats.has_vertices = stats.polygon = 0;
-    stats.strip_length = 0;
+    finish_strip(0);
 #endif
     memset(&ta, 0, sizeof ta);
 }
@@ -343,10 +387,14 @@ void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
 #ifdef KR_TRACE
     stats.first_word = pcw;
     if (pcw >> 29 == 7 && stats.polygon) {
-        /* Inspect exponent bits without evaluating guest floats on the host. */
-        stats.bad_xyz = 0;
+        /* Reject NaNs and infinities before evaluating any guest floats. */
+        strip.current.bad_xyz = 0;
         for (unsigned i = 1; i <= 3; i++)
-            if ((d[i] & 0x7F800000u) == 0x7F800000u) stats.bad_xyz = 1;
+            if ((d[i] & 0x7F800000u) == 0x7F800000u) strip.current.bad_xyz = 1;
+        if (!strip.current.bad_xyz) {
+            strip.current.x = kr_bits_f(d[1]);
+            strip.current.y = kr_bits_f(d[2]);
+        }
     }
 #endif
     switch (pcw >> 29) {

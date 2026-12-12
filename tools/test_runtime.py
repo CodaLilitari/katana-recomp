@@ -70,7 +70,15 @@ def check_trace(exe, tmp, env):
     check(0, "ta_blocks=28 render_requests=0",
           "ta polygons=2 sprites=2 modifiers=2 textured=3 vertices=6 strips=2 lists=1,1,1,0,1",
           "ta orphans=1 invalid_lists=1 partial=2 reserved=1 nonfinite_xyz=1 short_strips=1 pending=1",
+          "ta geometry complete_strips=1 short_one=1 short_two=0 interrupted_strips=0 dropped_vertices=0 "
+          "open_vertices=0 triangle_candidates=1 nonfinite_triangles=1 zero_area_xy=0 polygon_vertices=4",
           KR_CYCLES="10000", KR_FIXTURE_TA="1")
+    check(0, "yuv_textures=0 ta_blocks=56 render_requests=0",
+          "ta polygons=7 sprites=0 modifiers=0 textured=4 vertices=27 strips=5 lists=1,0,0,0,0",
+          "ta orphans=0 invalid_lists=0 partial=1 reserved=0 nonfinite_xyz=1 short_strips=2 pending=1",
+          "ta geometry complete_strips=3 short_one=1 short_two=1 interrupted_strips=4 dropped_vertices=9 "
+          "open_vertices=3 triangle_candidates=6 nonfinite_triangles=3 zero_area_xy=1 polygon_vertices=27",
+          KR_CYCLES="10000", KR_FIXTURE_GEOMETRY="1")
     if "sq pc=" in check(0, KR_CYCLES="10000", KR_FIXTURE_SQ="1"):
         raise RuntimeError("unexpected store queue logging")
     check(0, "sq pc=8c011000 low=0c000000 high=0c000040 q0=2 q1=2",
