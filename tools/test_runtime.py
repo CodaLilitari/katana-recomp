@@ -4,7 +4,10 @@
 import argparse
 import os
 from pathlib import Path
+import re
+import struct
 import subprocess
+import sys
 import tempfile
 
 
@@ -111,6 +114,37 @@ def check_trace(exe, tmp, env):
     print("Headless trace tests passed")
 
 
+def check_toolchain(cc, tmp, env):
+    """Compile and execute our own two functions through the normal build helper."""
+    boot = Path(tmp) / "branch test.bin"
+    boot.write_bytes(struct.pack("<11H",
+                                 0xE403,  # mov #3,r4
+                                 0xD502,  # mov.l @(2,pc),r5  (literal at +12)
+                                 0xB004,  # bsr +16           (PR is base + 8)
+                                 0x7404,  # add #4,r4         (call slot)
+                                 0xAFFC,  # bra +4
+                                 0x7601,  # add #1,r6         (loop slot)
+                                 0x5678, 0x1234,
+                                 0x7401,  # add #1,r4
+                                 0x000B,  # rts
+                                 0x7402))  # add #2,r4        (return slot)
+    # Move away from the default base and force separate translation units.
+    opts = dict(KR_WATCH="8c012000,8c012010", KR_WATCH_ARGS="3", KR_CYCLES="25000", KR_TIMEOUT="10")
+    result = subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/headless.py", boot,
+                             "--cc", cc, "--base", "0x8c012000", "--per-file", "1", "--jobs", "2",
+                             "--scratch", tmp, "--run-timeout", "20"],
+                            cwd=tmp, capture_output=True, text=True, env={**env, **opts}, timeout=180)
+    log = result.stdout + result.stderr
+    if result.returncode or "cycle target at virtual cycle" not in log:
+        raise RuntimeError(f"synthetic program did not reach its cycle target ({result.returncode})\n{log[:2000]}")
+    samples = re.findall(r"args 8c012010 hit=(\d+) cycle=\d+ pr=([0-9a-f]+) "
+                         r"r4=([0-9a-f]+) r5=([0-9a-f]+) r6=([0-9a-f]+)", log)
+    expected = [(str(i), "8c012008", f"{7 * i:08x}", "12345678", f"{i - 1:08x}") for i in (1, 2, 3)]
+    if samples != expected or not re.search(r"watch 8c012000 hits=1\b", log):
+        raise RuntimeError(f"wrong synthetic entry or register sequence: {samples!r}")
+    print("SH-4 translation, link and execution test passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc", default=os.environ.get("CC", "clang" if os.name == "nt" else "cc"))
@@ -158,6 +192,7 @@ def main():
                 check_trace(exe, tmp, env)
             else:
                 subprocess.run([exe], check=True, cwd=tmp, env=env, timeout=15)
+        check_toolchain(args.cc, tmp, env)
 
 
 if __name__ == "__main__":

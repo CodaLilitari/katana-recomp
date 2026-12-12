@@ -80,14 +80,14 @@ static void test_split_420(kr_ctx *c) {
     assert(kr_read32(c, TEX + 8 * 64) == 0x01600020u);
     assert(kr_read32(c, TEX + 15 * 64 + 28) == 0x7F7F7E3Fu);
     assert(kr_read32(c, YUV_COUNT) == 1);
-    /* Read from the same physical memory via a 32x32 stride descriptor.
+    /* Read from the same physical memory via a 32-wide stride in a 64x32 U/V space.
      * First pair has U=0, V=64 and luma values 128 and 129. */
     kr_texture_source source = {.vram = kr_vram_ptr(), .vram_size = 8u << 20, .text_control = 1};
     uint32_t tcw = (3u << 27) | (3u << 25) | (0x400000u >> 3);
     uint32_t argb;
-    assert(kr_texture_argb(&source, 0x12, tcw, 0, 0, &argb) && argb == 0xFF28D800u);
-    assert(kr_texture_argb(&source, 0x12, tcw, 1, 0, &argb) && argb == 0xFF29D900u);
-    assert(kr_texture_argb(&source, 0x12, tcw, 0, 1, &argb) && argb == 0xFF30E000u);
+    assert(kr_texture_argb(&source, 0x1A, tcw, 0, 0, &argb) && argb == 0xFF28D800u);
+    assert(kr_texture_argb(&source, 0x1A, tcw, 1, 0, &argb) && argb == 0xFF29D900u);
+    assert(kr_texture_argb(&source, 0x1A, tcw, 0, 1, &argb) && argb == 0xFF30E000u);
     kr_write32(c, YUV_COUNT, 99);
     assert(kr_read32(c, YUV_COUNT) == 1);
     for (unsigned i = 1; i < 4; i++) {

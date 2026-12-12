@@ -75,10 +75,15 @@ static void test_linear(kr_texture_source s) {
     reject(&s, 8, MIP | LINEAR, 3, 8);
 
     /* Manual p. 211: 320-wide rows within a 512x256 coordinate space. */
-    s.text_control = 0x10A;
+    s.text_control = 0x0A;
     put16(BANK + 0x27E, 0xABCD); /* texel 639 */
     sample(&s, 0x35, LINEAR | STRIDE | FMT(2), 319, 1, 0xA0B0C0D0u);
     reject(&s, 0x35, LINEAR | STRIDE, 320, 1);
+    s.text_control = 16;
+    reject(&s, 0x35, LINEAR | STRIDE, 0, 0); /* 512 is not below 512 */
+    s.text_control = 31;
+    sample(&s, 0x3F, LINEAR | STRIDE, 991, 0, 0x00000000u);
+    reject(&s, 0x3F, LINEAR | STRIDE, 992, 0);
     s.text_control = 0;
     reject(&s, 0x35, LINEAR | STRIDE, 0, 0);
 }
@@ -164,6 +169,15 @@ static void test_yuv(kr_texture_source s) {
 
 static void test_bounds(kr_texture_source s) {
     reject(NULL, 0, 0, 0, 0);
+    s.text_control = 0x10A;
+    reject(&s, 0x35, LINEAR | STRIDE, 0, 0);
+    s.text_control = 1u << 12;
+    reject(&s, 0, 0, 0, 0);
+    s.text_control = 1u << 16;
+    reject(&s, 0, VQ, 0, 0);
+    s.text_control = 1u << 17;
+    reject(&s, 0, VQ, 0, 0);
+    s.text_control = 0;
     assert(!kr_texture_argb(&s, 0, 0, 0, 0, NULL));
     reject(&s, 0, FMT(3) | VQ, 0, 0);
     reject(&s, 0, 0x100000u, 0, 0);

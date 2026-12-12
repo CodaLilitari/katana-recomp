@@ -2,6 +2,33 @@
 
 Use your own boot executable and keep the generated C, executable, disc tracks and logs local. The runner uses Python 3.10+ with the standard library and a C11 compiler. GCC and Clang use the same command line. On Windows, use the LLVM `clang.exe` driver with the Windows SDK and MSVC build tools installed.
 
+## Check the toolchain without a disc
+
+From the Katana checkout, run `python -B tools/test_runtime.py`. Supply
+`--cc gcc` or a full compiler path if needed. The final check writes
+a 22-byte SH-4 program in a temporary directory, recompiles it at
+`0x8C012000`, and builds one function per C translation unit. The test
+links the real dispatch table and runtime, runs to a cycle target and
+checks the first three calls.
+
+The program in [check_toolchain](../tools/test_runtime.py) starts R4 at
+3 and loads a PC-relative literal into R5. Its call delay slot adds 4
+to R4 before each entry. The subroutine adds 1, its return slot adds
+2, and the loop branch slot increments R6. See the Renesas
+[SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual)
+for MOV.L, BSR, RTS and BRA. The register values below are observed at
+callee entry, before the subroutine adds 1.
+
+| Call | PR | R4 | R5 | R6 |
+| ---: | --- | ---: | --- | ---: |
+| 1 | `0x8C012008` | 7 | `0x12345678` | 0 |
+| 2 | `0x8C012008` | 14 | `0x12345678` | 1 |
+| 3 | `0x8C012008` | 21 | `0x12345678` | 2 |
+
+The expected last line is `SH-4 translation, link and execution test passed`.
+The test checks control flow, the literal pool and register effects. It
+makes no assertion about physical instruction timing.
+
 ## First build from a game checkout
 
 If your CHD contains FLAC-compressed hunks, see [CHD data tracks](chd.md). Add `--require-cdfl` to `tracks` to stop if the decoder is missing. Otherwise the exporter can substitute zeros for unreadable `cdfl` sectors and records the count in `disc.toc`.

@@ -97,13 +97,17 @@ int kr_texture_extent(uint32_t tsp, uint32_t tcw, uint32_t text_control,
     if (format == 4) return 0;  /* Bump map */
     int palette = format == 5 || format == 6;
     int compressed = (tcw >> 30) & 1u;
+    /* TEXT_CONTROL, System Architecture p. 357. The runtime maps
+     * default banks only and reads little-endian VQ indices and codewords. */
+    if (text_control & (31u << 8)) return 0;
+    if (compressed && (text_control & (3u << 16))) return 0;
     int linear = linear_layout(tcw, format);
     int mip = !linear && (tcw & (1u << 31));
     unsigned w = 8u << ((tsp >> 3) & 7u);
     unsigned h = mip ? w : 8u << (tsp & 7u);
     if (linear && (tcw & (1u << 25))) {
         unsigned stride = (text_control & 31u) * 32u;
-        if (!stride || stride > w) return 0;
+        if (!stride || stride >= w) return 0;
         w = stride;
     }
     if (compressed && (linear || palette || format == 3 || w != h)) return 0;

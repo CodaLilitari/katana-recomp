@@ -43,7 +43,7 @@ control word from the same volume, U, V and the output pointer.
 Use a stable source buffer and supply its actual size. An unsupported
 layout, out-of-range coordinate or unavailable sample returns zero and
 leaves the output untouched. Success checks only the bytes used by this
-point. It cannot certify an entire texture or its origin.
+point, including the complete four-byte pair for YUV422. It cannot certify an entire texture or its origin.
 
 ## Supported layouts
 
@@ -54,10 +54,13 @@ point. It cannot certify an entire texture or its origin.
 | Vector quantization (VQ) | Square twiddled direct color. The base points to a 2 KiB codebook, followed by indices for 2 by 2 blocks. |
 | Mipmapped textures | Largest level only. The U size sets both dimensions. VQ offsets apply to indices. The 4-bit palette table uses nibbles. |
 | YUV422 | Both luma values share U and V. Linear data uses adjacent 16-bit words. Twiddled horizontal neighbors are two words apart. |
-| Programmed stride | For a linear texture, use the low five bits of `text_control` times 32 texels. A zero or oversized row width is rejected. |
+| Programmed stride | For a linear texture, use the low five bits of `text_control` times 32 texels. A valid row is strictly narrower than the U size in the TSP word. |
 
 The reader rejects bump maps, compressed palette or YUV layouts and
-non-square or linear VQ inputs. It does not implement blending, texture
+non-square or linear VQ inputs. It requires the default memory bank
+position, and VQ requires little-endian codebook and index data. See
+[`TEXT_CONTROL`, p. 357](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=357)
+for these fields and the stride range of 32 through 992 texels. It does not implement blending, texture
 coordinate generation, wrap modes, filtering, depth tests or drawing.
 
 The color conversions use [System Architecture, pp. 138-150](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=138).

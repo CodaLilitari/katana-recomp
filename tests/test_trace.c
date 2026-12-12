@@ -137,7 +137,7 @@ static void probe_fixture(kr_ctx *c) {
     header(c, 0x800000E8u, 0x20000000u, 0x000FFFF0u);
     second_half(c, 0);
     /* Programmed stride is unavailable at zero. Then set 32 texels. */
-    kr_write32(c, SQ0 + 8, 0x12u);
+    kr_write32(c, SQ0 + 8, 0x1Au);
     header(c, 0x80000008u, 0x06000000u, 0);
     kr_write32(c, 0x005F80E4u, 1);
     header(c, 0x80000008u, 0x06000000u, 0);
