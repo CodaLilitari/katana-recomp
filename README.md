@@ -38,7 +38,7 @@ Reproduce *Afterglow* with the runtime's CPU renderer. The example uses only ori
 python -B tools/preview.py demo --output ../afterglow.png
 ```
 
-[How the preview works](docs/preview.md) covers individual render requests, depth, transparency, texture sampling, and what the diagnostic leaves out.
+[How the preview works](docs/preview.md) covers single requests, [batch comparison](docs/preview.md#compare-several-submissions-in-one-run), depth, transparency, texture sampling, and what the diagnostic leaves out.
 
 ## Analyze a local image
 

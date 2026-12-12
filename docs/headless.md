@@ -130,7 +130,7 @@ Trace builds provide the following controls. They use virtual time for input and
 | `KR_WATCH_VEC` | At a watched entry, sample three aligned words from main RAM at an absolute address or R4 plus an offset. See below. Disabled by default. |
 | `KR_MAPLE_SCRIPT` | [Timed port A button changes](maple.md). For example, `90:0008,96:0000` holds Start on frames 90 through 95. |
 | `KR_TEX_PROBE` | Set to `1` for [three point reads per texture reference](texture-points.md#probe-live-memory). The default `0` skips these reads. |
-| `KR_PREVIEW_REQUEST` | Select a single [render request](preview.md) by its 1-based number for counters and a fingerprint. Omitted by default. |
+| `KR_PREVIEW_REQUEST` | Select up to sixteen [render requests](preview.md#compare-several-submissions-in-one-run) by 1-based number for counters and fingerprints. Use increasing numbers separated by commas. Omitted by default. |
 | `KR_PREVIEW_RGB` | Set to 1 on a runner with a preview request to add binary P6 on stdout. Use [the capture helper](preview.md#use-your-own-trace-build) for a verified local PNG. |
 | `KR_LOG_SQ` | When set, summarize [store-queue destinations](graphics-trace.md) by guest instruction and address window. Check the untracked count. |
 | `KR_LOG_GDROM` | When set with a disc, trace the drive calls and sector transfers to standard error. |

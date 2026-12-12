@@ -172,6 +172,25 @@ static int parse_limit(const char *p, uint64_t max, uint64_t *value) {
     return 1;
 }
 
+/* A missing list disables capture. An empty element is always an error. */
+static int parse_requests(const char *p, uint32_t *requests, unsigned *count) {
+    *count = 0;
+    if (!p) return 1;
+    for (;;) {
+        if (*count == KR_MAX_PREVIEWS) return 0;
+        uint32_t n = 0;
+        while (*p && *p != ',') {
+            unsigned digit = (unsigned)(*p++ - '0');
+            if (digit > 9 || n > (UINT32_MAX - digit) / 10u) return 0;
+            n = 10u * n + digit;
+        }
+        if (!n || (*count && n <= requests[*count - 1])) return 0;
+        requests[(*count)++] = n;
+        if (!*p) return 1;
+        ++p;
+    }
+}
+
 static uint64_t monotonic_ms(void) {
 #ifdef _WIN32
     return GetTickCount64();
@@ -255,15 +274,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "katana-recomp: invalid KR_WATCH_VEC (expected watched PC and RAM address or r4+offset)\n");
         return 2;
     }
-    uint64_t request = 0, rgb = 0;
-    const char *pick = getenv("KR_PREVIEW_REQUEST");
-    if (!parse_limit(pick, UINT32_MAX, &request) || (pick && !request) ||
-        !parse_limit(getenv("KR_PREVIEW_RGB"), 1, &rgb) || (rgb && !request)) {
-        fprintf(stderr, "katana-recomp: invalid KR_PREVIEW_REQUEST (positive decimal) "
+    uint64_t rgb = 0;
+    uint32_t requests[KR_MAX_PREVIEWS];
+    unsigned count;
+    if (!parse_requests(getenv("KR_PREVIEW_REQUEST"), requests, &count) ||
+        !parse_limit(getenv("KR_PREVIEW_RGB"), 1, &rgb) || (rgb && !count)) {
+        fprintf(stderr, "katana-recomp: invalid KR_PREVIEW_REQUEST (increasing positive decimals) "
                         "or KR_PREVIEW_RGB (0 or 1, needs a request)\n");
         return 2;
     }
-    if (!kr_capture_configure((uint32_t)request, (int)rgb)) {
+    if (!kr_capture_configure(requests, count, (int)rgb)) {
         fprintf(stderr, "katana-recomp: cannot allocate preview recorder\n");
         return 1;
     }

@@ -198,7 +198,7 @@ static const kr_scene *reject(const char **error, const char *reason) {
 
 const kr_scene *kr_scene_select(kr_recorder *r, const uint8_t *vram, size_t bytes,
                                 uint32_t region_base, uint32_t param_cfg,
-                                uint32_t isp_feed, const char **error) {
+                                uint32_t isp_feed, int incomplete, const char **error) {
     if (!r || !r->history[0].view.segment_count) return reject(error, "no_scene");
     size_t count = 0;
     const char *bad = read_regions(r, vram, bytes, region_base, param_cfg, isp_feed, &count);
@@ -214,6 +214,9 @@ const kr_scene *kr_scene_select(kr_recorder *r, const uint8_t *vram, size_t byte
         selected = rec;
     }
     if (!selected) return reject(error, "no_match");
+    /* Taking a preview must not poison a newer submission that can still
+     * finish while a different buffer is being rendered. */
+    if (incomplete && selected == &r->history[0]) return reject(error, "invalid_parameter");
     if (selected->invalid) return reject(error, selected->invalid);
     if (!selected->count) return reject(error, "empty_scene");
     selected->view.regions = r->regions;

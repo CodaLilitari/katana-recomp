@@ -34,7 +34,7 @@ static void submit(kr_recorder *r, uint32_t marker) {
 static void fails(kr_recorder *r, const uint8_t *vram, size_t bytes, uint32_t base,
                   uint32_t cfg, const char *reason) {
     const char *error = NULL;
-    CHECK(!kr_scene_select(r, vram, bytes, base, cfg, 0, &error));
+    CHECK(!kr_scene_select(r, vram, bytes, base, cfg, 0, 0, &error));
     CHECK(error && strcmp(error, reason) == 0);
 }
 
@@ -46,7 +46,7 @@ static const kr_scene *one(kr_recorder *r, uint32_t ol, const char *reason) {
         return NULL;
     }
     const char *error = "unset";
-    const kr_scene *s = kr_scene_select(r, row, sizeof row, 0, 0, 0, &error);
+    const kr_scene *s = kr_scene_select(r, row, sizeof row, 0, 0, 0, 0, &error);
     CHECK(s && !error && s->region_count == 1);
     return s;
 }
@@ -69,7 +69,7 @@ static void double_buffer(void) {
     tile(vram + 12, 0, EMPTY);
     tile(vram + 32, LAST | 0x104, EMPTY);
     put(vram + 44, 0x200160);
-    const kr_scene *s = kr_scene_select(r, vram, 52, 12, 0, 1, NULL);
+    const kr_scene *s = kr_scene_select(r, vram, 52, 12, 0, 1, 0, NULL);
     CHECK(s && s->width == 64 && s->height == 64 && s->region_count == 2);
     CHECK(s->segment_count == 1 && s->segments[0].count == 1);
     const kr_parameter *p = s->segments[0].parameters;
@@ -82,7 +82,7 @@ static void double_buffer(void) {
     put(vram + 36, 0x4000c0); /* split evidence across two valid recordings */
     fails(r, vram, 52, 12, 0, "no_match");
     put(vram + 44, 0x400160);
-    s = kr_scene_select(r, vram, 52, 12, 0, 0, NULL);
+    s = kr_scene_select(r, vram, 52, 12, 0, 0, 0, NULL);
     CHECK(s && !s->regions[1].presort);
     CHECK(s->segments[0].parameters[0].data[1] == 22);
 
@@ -111,7 +111,7 @@ static void multipass(void) {
     put(row + 20, EMPTY);
     tile(row + 24, 0xe000004cu, EMPTY);
     put(row + 44, 0x201160);
-    const kr_scene *s = kr_scene_select(r, row, sizeof row, 0, TYPE2, 1, NULL);
+    const kr_scene *s = kr_scene_select(r, row, sizeof row, 0, TYPE2, 1, 0, NULL);
     CHECK(s && s->width == 640 && s->height == 64);
     CHECK(s->segment_count == 2 && s->region_count == 2);
     const kr_region *a = &s->regions[0], *b = &s->regions[1];
@@ -125,7 +125,7 @@ static void multipass(void) {
     CHECK(s->segments[1].parameters[0].data[1] == 22);
 
     put(row + 28, 0x2004c0); /* a tile can refer to both segments */
-    s = kr_scene_select(r, row, sizeof row, 0, TYPE2, 0, NULL);
+    s = kr_scene_select(r, row, sizeof row, 0, TYPE2, 0, 0, NULL);
     CHECK(s && s->regions[1].segment[0] == 0 && s->regions[1].segment[4] == 1);
     put(row + 24, LAST | 0x14c); /* outside segment 1's clip, inside segment 0's */
     put(row + 28, EMPTY);
@@ -145,7 +145,7 @@ static void region_bounds(void) {
     put(wide + 12, 0x37f80);
     put(wide + 16, 0x47fc0);
     put(wide + 20, 0x4ffe0);
-    const kr_scene *s = kr_scene_select(r, wide, sizeof wide, 0, TYPE2, 0, NULL);
+    const kr_scene *s = kr_scene_select(r, wide, sizeof wide, 0, TYPE2, 0, 0, NULL);
     CHECK(s && s->width == 2048 && s->height == 512);
     for (unsigned i = 0; i < 5; ++i) CHECK(s->regions[0].segment[i] == 0);
     fails(r, wide, 23, 0, TYPE2, "region_bounds");
@@ -165,7 +165,7 @@ static void region_bounds(void) {
     fails(r, rows, 20, 0, 0, "region_bounds"); /* missing terminator */
     fails(r, rows, sizeof rows, 0, 0, "region_limit");
     put(rows + 8191 * 20, LAST);
-    s = kr_scene_select(r, rows, 8192 * 20, 0, 0, 0, NULL);
+    s = kr_scene_select(r, rows, 8192 * 20, 0, 0, 0, 0, NULL);
     CHECK(s && s->region_count == 8192 && s->regions[8191].segment[0] == 0);
     kr_recorder_free(r);
 }
@@ -182,7 +182,7 @@ static void ambiguity(void) {
     put(row + 12, 0x1040); /* either recording */
     fails(r, row, sizeof row, 0, 0, "ambiguous_scene");
     put(row + 4, 0x1000);
-    const kr_scene *s = kr_scene_select(r, row, sizeof row, 0, 0, 0, NULL);
+    const kr_scene *s = kr_scene_select(r, row, sizeof row, 0, 0, 0, 0, NULL);
     CHECK(s && s->segments[0].parameters[0].data[1] == 1);
     kr_scene_begin(r, 1, 0x1020, 0, 1);
     submit(r, 3);

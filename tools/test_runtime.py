@@ -135,6 +135,7 @@ def check_preview(exe, image, tmp, env):
     plain, _ = run(0)
     if any("preview " in line for line in plain):
         raise RuntimeError("preview should be opt-in")
+    singles, images = [], []
     for request, color in (("1", b"\x0a\x1a\x0d"), ("2", b"\x00\xff\x00")):
         rgb = color * 1024
         digest = 14695981039346656037
@@ -150,13 +151,29 @@ def check_preview(exe, image, tmp, env):
                 not rows[0].endswith(f"touched=1024 nonblack=1024 rgb_fnv64={digest:016x}") or
                 [line for line in trace if line != rows[0]] != plain):
             raise RuntimeError(f"preview changed the trace or reported incorrect counts: {trace}")
+        singles.extend(rows)
+        images.append(data)
+    both, payload = run(0, KR_PREVIEW_REQUEST="1,2", KR_PREVIEW_RGB="1")
+    if (both != run(0, KR_PREVIEW_REQUEST="1,2")[0] or payload != b"".join(images) or
+            [line for line in both if line in singles] != singles or
+            [line for line in both if line not in singles] != plain):
+        raise RuntimeError(f"batch differs from independent previews: {both}")
+    switch = dict(KR_PREVIEW_RGB="1", KR_FIXTURE_SWITCH="1")
+    _, blue = run(0, KR_PREVIEW_REQUEST="2", **switch)
+    _, swapped = run(0, KR_PREVIEW_REQUEST="1,2", **switch)
+    if blue != b"P6\n32 32\n255\n" + b"\x00\x00\xff" * 1024 or swapped != images[0] + blue:
+        raise RuntimeError("overlapping submissions differ in a batch")
     for opts, reason in ((dict(KR_PREVIEW_REQUEST="3"), "not_reached"),
+                         (dict(KR_PREVIEW_REQUEST="1,3"), "not_reached"),
+                         (dict(KR_PREVIEW_REQUEST="1,2", KR_FIXTURE_PARTIAL="1"), "invalid_parameter"),
                          (dict(KR_PREVIEW_REQUEST="1", KR_FIXTURE_BAD_GRID="1"), "tile_grid"),
                          (dict(KR_PREVIEW_REQUEST="1", KR_FIXTURE_PARTIAL="1"), "invalid_parameter")):
         lines, _ = run(4, KR_PREVIEW_RGB="1", **opts)
         if not any(line.endswith(f" error={reason}") for line in lines):
             raise RuntimeError(f"wrong preview error: {lines}")
-    for value in ("", "0", "4294967296", "-1", "1s"):
+    run(4, KR_PREVIEW_REQUEST=",".join(map(str, range(1, 17))))
+    for value in ("", "0", "4294967296", "-1", "1s", "1,0", "2,1", "1,1", "1,2,",
+                  ",1", "1,,2", "1, 2", "1,4294967296", ",".join(map(str, range(1, 18)))):
         run(2, KR_PREVIEW_REQUEST=value)
     run(2, KR_PREVIEW_RGB="1")
     run(2, KR_PREVIEW_REQUEST="1", KR_PREVIEW_RGB="2")

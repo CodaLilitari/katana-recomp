@@ -1,4 +1,4 @@
-# Preview one render request
+# Preview render requests
 
 The CPU preview turns one tile-accelerator submission into an RGB image on the host. It runs during a headless trace. It never writes that image to emulated VRAM, opens a window, or changes the scheduled render interrupt. A preview is useful for finding a shifted texture or comparing builds. It cannot establish console accuracy, game speed, or what the video output would scan out.
 
@@ -31,16 +31,28 @@ Omit `--disc` for a standalone program. Use `--script` for a [Maple script](mapl
 
 For a local report, import [`tools/preview.py`](../tools/preview.py) and pass runner stderr text, stdout bytes and a request number to `decode`. Its result is a pair of fields and RGB bytes. `png_bytes(fields, rgb)` checks the RGB digest again and returns an in-memory PNG. `destination(path, ".html")` applies the same outside-checkout checks to a proposed report name. Open that path in exclusive creation mode only after all frames pass.
 
+### Compare several submissions in one run
+
+Repeat `--request` in strictly increasing order to check up to 16 submissions without restarting the guest. For example, this prints three JSON lines in request order after verifying all three images. Single-image output still requires just one request.
+
+```sh
+python -B tools/preview.py capture ../work/kr_headless ../work/boot.bin --disc ../work/tracks --request 8 --request 9 --request 30 --cycles 200000000
+```
+
+Use `decode_many(log, payload, [8, 9, 30])` to obtain a list of `(fields, rgb)` pairs. The decoder reads each image by its declared dimensions, so a line break or a P6 header inside the pixels never splits a frame. It checks that request numbers match and cycles never go backwards. Equal cycle values are possible.
+
+The runner keeps each selected image until the trace stops. Sixteen 640 × 480 images use 18.75 MiB of pixel storage inside the runner, plus the recorder and temporary rasterization buffers. The caller needs additional memory for the output. Every selected request must be reached and reconstructed before the runner starts writing. A failed write can still leave partial bytes on the pipe. Discard them on any error.
+
 ### Runner interface
 
 For a custom harness, set `KR_CYCLES` and the following environment variables on the **runner**. They only exist in `KR_TRACE` builds.
 
 | Option | Meaning |
 | --- | --- |
-| `KR_PREVIEW_REQUEST` | Decimal from 1 through 4,294,967,295. Unset disables the recorder. |
-| `KR_PREVIEW_RGB` | Omitted or 0 gives just a summary. With a request, 1 additionally emits one binary P6 image to stdout on a clean cycle stop. |
+| `KR_PREVIEW_REQUEST` | One to sixteen increasing decimal numbers from 1 through 4,294,967,295, separated by commas without spaces. Unset disables the recorder. |
+| `KR_PREVIEW_RGB` | Omitted or 0 gives just a summary. Set to 1 with a request list to emit consecutive binary P6 images on stdout at a clean cycle stop. |
 
-All trace lines stay on stderr. Read stdout as bytes. The P6 header uses ASCII with line feeds, width and height separated by a single space, then a maximum of 255. The payload is top-down RGB without row padding. The Python helper checks the header, dimensions, length, counter relationships, nonblack count and 64-bit FNV-1a fingerprint before computing SHA-256. Both digests cover only the payload. Avoid shell redirection that treats native output as text.
+All trace lines stay on stderr. Read stdout as bytes. The P6 header uses ASCII with line feeds, width and height separated by a single space, then a maximum of 255. The payload is top-down RGB without row padding. The next header immediately follows its last byte. The Python helper checks the header, dimensions, length, counter relationships, nonblack count and 64-bit FNV-1a fingerprint before computing SHA-256. Both digests cover only the payload. Avoid shell redirection that treats native output as text.
 
 A failed preview at a successful cycle stop returns status 4. The diagnostic includes `error=` and a reason. Check the process status before using any output. An unreached request, incomplete list, conflicting pointers, exceeded budget or output failure does not produce a successful preview. Other stop reasons keep their [normal status](headless.md#exit-status).
 

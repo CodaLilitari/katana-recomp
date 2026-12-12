@@ -22,9 +22,10 @@ void kr_scene_submit(kr_recorder *r, const uint32_t *data, unsigned count, unsig
 
 /* Read the region array from linear 32-bit VRAM. The returned view belongs
  * to r and is valid until the next recorder call. If supplied, *error is
- * NULL on success, a static diagnostic on failure. */
+ * NULL on success, a static diagnostic on failure. An incomplete packet
+ * or open list only disqualifies the current recording for this request. */
 const kr_scene *kr_scene_select(kr_recorder *r, const uint8_t *vram, size_t bytes,
                                 uint32_t region_base, uint32_t param_cfg,
-                                uint32_t isp_feed, const char **error);
+                                uint32_t isp_feed, int incomplete, const char **error);
 
 #endif

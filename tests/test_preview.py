@@ -74,6 +74,24 @@ class PreviewTests(unittest.TestCase):
             preview.save(other, fields, pixels[::-1])
         self.assertFalse(other.exists())
 
+    def test_batch_boundaries(self):
+        second = self.log.replace("request=7", "request=9").replace("cycle=0", "cycle=1")
+        log = self.log + "\n" + second
+        data = self.data * 2
+        self.assertEqual(preview.decode_many(log, data, [7, 9]),
+                         [preview.decode(self.log, self.data, 7), preview.decode(second, self.data, 9)])
+        for requests in ([], [0], [7], [9, 7], [7, 8], [7, 7], [7, 9, 10], [7, True]):
+            with self.subTest(requests=requests), self.assertRaises(ValueError):
+                preview.decode_many(log, data, requests)
+        for payload in (data[:-1], data+b"x", self.data+b"\n"+self.data, self.data+self.data[:-1]+b"s"):
+            with self.assertRaises(ValueError):
+                preview.decode_many(log, payload, [7, 9])
+        with self.assertRaises(ValueError):
+            preview.decode_many(log.replace("cycle=0", "cycle=2"), data, [7, 9])
+        with self.assertRaises(ValueError):
+            preview.decode_many("\n".join(self.log.replace("request=7", f"request={i}")
+                                          for i in range(1, 18)), self.data*17, range(1, 18))
+
     def test_demo_in_readme(self):
         file = preview.ROOT / "docs/images/afterglow.png"
         w, h, rgb = read_png(file.read_bytes())

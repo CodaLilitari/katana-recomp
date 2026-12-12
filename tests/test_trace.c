@@ -256,7 +256,7 @@ static void preview_block(kr_ctx *c, const uint32_t data[8]) {
 }
 
 static void preview_fixture(kr_ctx *c) {
-    const uint32_t region[] = {0x80000000, 0x2000, 0x80000000, 0x80000000, 0x80000000,
+    uint32_t region[] = {0x80000000, 0x2000, 0x80000000, 0x80000000, 0x80000000,
                                getenv("KR_FIXTURE_BAD_GRID") ? 0x2520u : 0x2020u};
     for (unsigned i = 0; i < 6; i++) kr_write32(c, 0xA5001000u + i * 4, region[i]);
     kr_write32(c, 0xFF000038u, 0x10);
@@ -288,6 +288,22 @@ static void preview_fixture(kr_ctx *c) {
     preview_block(c, (uint32_t[8]){0x8000002c}); /* incomplete 64-byte header */
     uint32_t before = kr_read32(c, STATUS);
     kr_write32(c, 0x005F8014u, 1);
+    if (getenv("KR_FIXTURE_SWITCH")) {
+        /* Finish the split header that was still in flight while the old
+         * region rendered. Now draw blue and select this completed list. */
+        assert(kr_read32(c, STATUS) == before);
+        preview_block(c, (uint32_t[8]){0});
+        preview_block(c, (uint32_t[8]){0x80000000, 0xe0000000, 0x20900000});
+        for (unsigned i = 0; i < 4; ++i)
+            preview_block(c, (uint32_t[8]){i == 3 ? LAST : VERTEX, (i & 1) ? edge : 0,
+                          (i & 2) ? edge : 0, q, 0, 0, 0xff0000ff});
+        preview_block(c, (uint32_t[8]){0});
+        region[1] = 0x4000;
+        region[5] = 0x80000000;
+        kr_write32(c, 0xA5001004u, region[1]);
+        kr_write32(c, 0xA5001014u, region[5]);
+        before = kr_read32(c, STATUS);
+    }
     kr_write32(c, 0x005F811Cu, 0);
     kr_write32(c, 0x005F8014u, 1);
     assert(kr_read32(c, STATUS) == before);

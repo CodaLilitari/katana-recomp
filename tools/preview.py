@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify one CPU preview in memory. Optionally create a new PNG outside version control."""
+"""Verify up to 16 CPU previews in memory. Optionally create a new PNG outside version control."""
 
 import argparse
 import hashlib
@@ -24,14 +24,51 @@ FIELDS = frozenset("""
 """.split())
 
 
+def check_requests(requests):
+    if (not 1 <= len(requests) <= 16 or
+            any(type(n) is not int or not 1 <= n <= 0xffffffff for n in requests) or
+            any(a >= b for a, b in zip(requests, requests[1:]))):
+        raise ValueError("expected 1 to 16 increasing positive 32-bit requests")
+
+
 def decode(log, payload, request):
     """Validate one trace line and its P6 stream, including RGB length and digest."""
+    return decode_many(log, payload, [request])[0]
+
+
+def decode_many(log, payload, requests):
+    """Verify a whole batch before returning any images. P6 pixel data is binary."""
+    check_requests(requests)
     prefix = "katana-recomp: preview "
     lines = [s[len(prefix):] for s in log.splitlines() if s.startswith(prefix)]
-    if len(lines) != 1:
-        raise ValueError(f"expected one preview, found {len(lines)}")
+    if len(lines) != len(requests):
+        raise ValueError(f"expected {len(requests)} previews, found {len(lines)}")
+    frames = []
+    offset = 0
+    for line, request in zip(lines, requests):
+        fields = parse_fields(line, request)
+        if frames and fields["cycle"] < frames[-1][0]["cycle"]:
+            raise ValueError("preview cycles out of order")
+        w, h = fields["width"], fields["height"]
+        header = f"P6\n{w} {h}\n255\n".encode("ascii")
+        if not payload.startswith(header, offset):
+            raise ValueError("invalid preview header")
+        offset += len(header)
+        end = offset + 3*w*h
+        if end > len(payload):
+            raise ValueError("short preview stream")
+        rgb = payload[offset:end]
+        verify_rgb(fields, rgb)
+        frames.append((fields, rgb))
+        offset = end
+    if offset != len(payload):
+        raise ValueError("trailing preview data")
+    return frames
+
+
+def parse_fields(line, request):
     fields = {}
-    for item in lines[0].split():
+    for item in line.split():
         key, _, value = item.partition("=")
         if key == "error":
             raise ValueError(f"preview failed: {value}")
@@ -55,10 +92,10 @@ def decode(log, payload, request):
             fields["covered"] != sum(fields[k] for k in ("bad_q", "depth_fail", "alpha_fail", "missing", "writes"))):
         raise ValueError("inconsistent preview counters")
 
-    header = f"P6\n{w} {h}\n255\n".encode("ascii")
-    if not payload.startswith(header) or len(payload) != len(header) + 3*w*h:
-        raise ValueError("invalid preview header or length")
-    rgb = payload[len(header):]
+    return fields
+
+
+def verify_rgb(fields, rgb):
     digest = 14695981039346656037
     for byte in rgb:
         digest = ((digest ^ byte) * 1099511628211) & 0xffffffffffffffff
@@ -67,7 +104,6 @@ def decode(log, payload, request):
     if sum(bool(r or g or b) for r, g, b in zip(rgb[::3], rgb[1::3], rgb[2::3])) != fields["nonblack"]:
         raise ValueError("preview nonblack count mismatch")
     fields["rgb_sha256"] = hashlib.sha256(rgb).hexdigest()
-    return fields, rgb
 
 
 def destination(path, suffix=".png"):
@@ -138,11 +174,15 @@ def demo(cc, tmp, env):
 def run(args):
     if args.output:
         destination(args.output)
-    if not 1 <= args.request <= 0xffffffff or not 1 <= args.cycles <= 0xffffffffffffffff or args.timeout < 1:
+    requests = args.request
+    check_requests(requests)
+    if args.output and len(requests) != 1:
+        raise ValueError("--output needs a single request")
+    if not 1 <= args.cycles <= 0xffffffffffffffff or args.timeout < 1:
         raise ValueError("check the positive request number, cycle budget and timeout")
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("KR_")}
     env.update(KR_TIMEOUT=str(args.timeout), KR_CYCLES=str(args.cycles),
-               KR_PREVIEW_REQUEST=str(args.request), KR_PREVIEW_RGB="1")
+               KR_PREVIEW_REQUEST=",".join(map(str, requests)), KR_PREVIEW_RGB="1")
     with tempfile.TemporaryDirectory(prefix="kr-preview-") as tmp:
         if args.command == "demo":
             runner, boot = demo(args.cc, Path(tmp).resolve(), env)
@@ -165,12 +205,13 @@ def run(args):
         raise ValueError(f"runner exited {result.returncode}. " + " ".join(rejected or details[:2]))
     if "ignoring KR_MAPLE_SCRIPT" in log:
         raise ValueError("runner rejected the controller script")
-    fields, rgb = decode(log, result.stdout, args.request)
+    frames = decode_many(log, result.stdout, requests)
+    fields, rgb = frames[0]
     if args.command == "demo" and fields["rgb_sha256"] != DEMO_SHA256:
         raise ValueError(f"Afterglow RGB differs: {fields['rgb_sha256']}")
     if args.output:
         save(args.output, fields, rgb)
-    return fields
+    return [row for row, _ in frames]
 
 
 def main(argv=None):
@@ -178,12 +219,13 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     example = commands.add_parser("demo", help="compile and verify Afterglow without a disc")
     example.add_argument("--cc", default=os.environ.get("CC", "clang" if os.name == "nt" else "cc"))
-    example.set_defaults(request=1, cycles=10000, timeout=20)
+    example.set_defaults(request=[1], cycles=10000, timeout=20)
     capture = commands.add_parser("capture", help="run a trusted local trace build")
     capture.add_argument("runner", type=Path)
     capture.add_argument("boot", type=Path)
     capture.add_argument("--base", type=lambda s: int(s, 0), default=0x8c010000)
-    capture.add_argument("--request", required=True, type=int, help="1-based STARTRENDER number")
+    capture.add_argument("--request", required=True, type=int, action="append",
+                         help="1-based STARTRENDER number, repeat in ascending order for up to 16")
     capture.add_argument("--cycles", required=True, type=int, help="virtual cycle target")
     capture.add_argument("--disc", type=Path, help="directory containing disc.toc")
     capture.add_argument("--script", help="Maple controller input script")
@@ -192,7 +234,8 @@ def main(argv=None):
         cmd.add_argument("--output", type=Path, help="optional new .png file outside any checkout")
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(run(args), sort_keys=True))
+        for fields in run(args):
+            print(json.dumps(fields, sort_keys=True))
     except (OSError, ValueError, subprocess.SubprocessError, OverflowError) as exc:
         print(f"preview: {exc}", file=sys.stderr)
         return 1
