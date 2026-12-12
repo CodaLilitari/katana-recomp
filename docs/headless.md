@@ -33,6 +33,20 @@ The expected last line is `SH-4 translation, link and execution test passed`.
 The test checks control flow, the literal pool and register effects. It
 makes no assertion about physical instruction timing.
 
+### Finding register-relative calls
+
+A `BSRF Rn` destination is the sum of the call address, 4 and Rn,
+wrapped to 32 bits. The [scanner](../recomp/sh4/analysis.py) evaluates
+the register before the slot, then maps the result to the loaded RAM
+segment. It only uses up to 48 instructions of straight-line history.
+It stops at a branch and its slot, a trap or a status-register load.
+Unknown, odd, out-of-image, undecodable and known data targets remain
+unresolved. The generated code still dispatches using the live register.
+
+[RegisterRelativeCalls](../tests/test_sh4_analysis.py) disables the pointer
+and gap scans so a second discovery route cannot mask a missed call.
+See section 9.10 of the manual linked above.
+
 ## First build from a game checkout
 
 If your CHD contains FLAC-compressed hunks, see [CHD data tracks](chd.md). Add `--require-cdfl` to `tracks` to stop if the decoder is missing. Otherwise the exporter can substitute zeros for unreadable `cdfl` sectors and records the count in `disc.toc`.

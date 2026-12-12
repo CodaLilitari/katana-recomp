@@ -10,6 +10,65 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from recomp.sh4.analysis import Binary, _jump_table, discover  # noqa: E402
 
 
+class RegisterRelativeCalls(unittest.TestCase):
+    def trace(self, ops, offset=0, base=0x1000):
+        binary = Binary(struct.pack(f"<{len(ops)}H", *ops), base)
+        analysis = discover(binary, [base + offset], scan_pointers=False, scan_gaps=False)
+        return analysis.functions[base + offset], set(analysis.functions)
+
+    def test_displacement_before_slot_in_both_directions(self):
+        # Forward to +10, then the same shape with -10 wrapping back to the base.
+        for ops, start, target in (
+            ([0xE104, 0x0103, 0xE100, 0x000B, 9, 0x000B, 9], 0, 10),
+            ([0x000B, 9, 0xE1F6, 0x0103, 0xE100, 0x000B, 9], 4, 0),
+        ):
+            with self.subTest(start=start):
+                fn, entries = self.trace(ops, start)
+                self.assertEqual(fn.calls, {0x1000 + target})
+                self.assertEqual(entries, {0x1000 + start, 0x1000 + target})
+                self.assertFalse(fn.unresolved)
+
+    def test_literal_displacement_canonicalizes_the_sum(self):
+        # Load +0x2000000A from +12. The P2 target aliases the P1 subroutine at +16.
+        ops = [0xD102, 0x0103, 9, 0x000B, 9, 0, 0x000A, 0x2000, 0x000B, 9]
+        fn, entries = self.trace(ops, base=0x8C010000)
+        self.assertEqual(fn.calls, {0x8C010010})
+        self.assertEqual(entries, {0x8C010000, 0x8C010010})
+        self.assertFalse(fn.unresolved)
+
+    def test_unknown_or_invalid_displacement_stays_unresolved(self):
+        # No definition, odd target, target past the end, or invalid opcode.
+        for load in (9, 0xE103, 0xE120, 0xE104):
+            with self.subTest(load=hex(load)):
+                fn, entries = self.trace([load, 0x0103, 9, 0x000B, 9, 0, 6, 0])
+                self.assertEqual(fn.unresolved, [(0x1002, "bsrf")])
+                self.assertEqual(entries, {0x1000})
+                self.assertFalse(fn.calls)
+
+    def test_literal_pool_is_data_even_if_it_decodes_as_instructions(self):
+        # mov #4,r1, mov.l @(2,pc),r2, bsrf r1. The apparent target at +12 is data.
+        fn, entries = self.trace([0xE104, 0xD202, 0x0103, 9, 0x000B, 9, 0x000B, 9])
+        self.assertEqual(fn.literals, {0x100C: 4})
+        self.assertEqual(fn.unresolved, [(0x1004, "bsrf")])
+        self.assertEqual(entries, {0x1000})
+
+    def test_call_just_before_constant_window_invalidates_slot_write(self):
+        # The preceding JSR falls just outside the 48-instruction window.
+        ops = [0x420B, 0xE104] + [9] * 47 + [0x0103, 9, 0x000B, 9, 0x000B, 9]
+        fn, entries = self.trace(ops)
+        self.assertIn((0x1062, "bsrf"), fn.unresolved)
+        self.assertEqual(entries, {0x1000})
+
+    def test_prior_call_and_its_slot_cannot_supply_displacement(self):
+        for prefix in ([0xE104, 0x420B, 9], [9, 0x420B, 0xE104],
+                       [0xE104, 0xC300, 9], [0xE104, 0x420E, 9]):
+            with self.subTest(prefix=prefix):
+                fn, entries = self.trace([*prefix, 0x0103, 9, 0x000B, 9, 0x000B, 9])
+                self.assertIn((0x1006, "bsrf"), fn.unresolved)
+                self.assertEqual(entries, {0x1000})
+                self.assertFalse(fn.calls)
+
+
 class JumpTables(unittest.TestCase):
     def test_taken_delayed_branch_carries_slot_write_to_switch_bound(self):
         for branch in (0x8D02, 0x8F02):  # bt/s and bf/s to offset 0x0a

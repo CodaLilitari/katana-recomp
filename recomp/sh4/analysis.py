@@ -2,7 +2,7 @@
 
 Recursive traversal from known entry points: follows branches and delay slots,
 treats PC-relative literals as data, resolves `jsr`/`jmp` targets loaded from
-literal pools, and resolves GCC-style `braf` jump tables with a bounds check.
+literal pools, constant `bsrf` displacements and bounds-checked `braf` tables.
 Further entries come from exception vectors (`ldc Rm,vbr`), from code addresses
 stored in data, and from a prologue scan of the gaps; each function records how
 it was found (`origin`) so later stages can weigh it.
@@ -420,6 +420,26 @@ def _absolute_jump_table(b: Binary, fn: Function, path: list[Instr], jmp: Instr,
     return table, len(targets), targets
 
 
+def _bsrf_target(b: Binary, path: list[Instr], call: Instr, is_data) -> int | None:
+    """Resolve a displacement from the current straight-line block before BSRF."""
+    # A slot belongs to the preceding transfer. In particular, a call can
+    # clobber a constant even if its slot just assigned it. Look back one
+    # instruction beyond the propagation window to catch that boundary.
+    window = path[-49:]
+    for i in range(len(window) - 1, -1, -1):
+        ins = window[i]
+        if ins.has("branch") or ins.has("trap") or ins.entry.template.endswith(",sr"):
+            window = window[i + (2 if ins.has("delay") else 1):]
+            break
+    displacement = _resolve_reg(b, window, call.n)
+    if displacement is None:
+        return None
+    target = b.canon((call.addr + 4 + displacement) & 0xFFFFFFFF)
+    if is_data(target) or b.instr(target) is None:
+        return None
+    return target
+
+
 def _resolve_small(path: list[Instr], reg: int) -> int | None:
     # Only callee-saved registers can carry the bound across a call.
     saved = 8 <= reg <= 14
@@ -511,9 +531,12 @@ def _trace(b: Binary, fn: Function, data: dict[int, int],
                 work.append((ins.target, tuple(path[-8:] + ([slot] if slot else [])), ()))
                 break
             if m in ("bsr", "jsr", "bsrf"):
-                tgt = ins.target if m == "bsr" else (_resolve_reg(b, path[:-1], ins.n) if m == "jsr" else None)
-                if tgt is not None:
-                    tgt = b.canon(tgt & 0xFFFFFFFF)
+                if m == "bsrf":
+                    tgt = _bsrf_target(b, path[:-1], ins, is_data)
+                else:
+                    tgt = ins.target if m == "bsr" else _resolve_reg(b, path[:-1], ins.n)
+                    if tgt is not None:
+                        tgt = b.canon(tgt & 0xFFFFFFFF)
                 if tgt is not None and b.contains(tgt) and not tgt & 1:
                     fn.calls.add(tgt)
                     new_entries.append((tgt, "call"))
