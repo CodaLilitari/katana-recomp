@@ -20,6 +20,15 @@ void kr_aica_reset(uint8_t *ram);
 void kr_aica_control_write(uint32_t value);
 uint32_t kr_aica_control_read(void);
 
+/* Sound-driver responses and the SH-4 interrupt line. Only the software
+ * interrupt (bit 5) is modeled. Poll at resumable device events. */
+void kr_aica_poll(void);
+int kr_aica_irq(void);
+void kr_aica_enable(uint32_t bits);
+void kr_aica_ack(uint32_t bits);
+uint32_t kr_aica_enabled(void);
+uint32_t kr_aica_pending(void);
+
 /* Bring the requested shared sample counter up to the current virtual time
  * before the core reads the underlying sound RAM. */
 void kr_aica_before_read(uint32_t off, uint32_t size);

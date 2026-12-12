@@ -17,6 +17,8 @@
 #define IF_FIRST_FREE       0xECu
 #define IF_END              0xF0u
 #define CHANNELS            64u
+#define RESPONSE_BYTES      64u
+#define SOUND_IRQ           0x20u
 #define RING_ENTRIES        32u
 #define RING_ENTRY_SIZE     16u
 #define RING_SIZE           (RING_ENTRIES * RING_ENTRY_SIZE)
@@ -26,7 +28,7 @@
 typedef struct {
     uint64_t tick;
     uint32_t position, phase, step;
-    uint32_t length, start, end;
+    uint32_t length, start, end, marker;
     int loop, playing;
 } voice;
 
@@ -36,6 +38,9 @@ static struct {
     uint32_t ring;
     uint32_t positions;
     unsigned reset;
+    uint32_t responses, enabled, pending;
+    unsigned producer, published;
+    uint64_t armed, ready;
     voice voices[CHANNELS];
     unsigned consumer;
     unsigned unknown_diagnostics;
@@ -95,6 +100,18 @@ static void advance(voice *v) {
     uint64_t phase = (elapsed % PHASE_ONE) * v->step + v->phase;
     uint64_t next = v->position + (elapsed / PHASE_ONE) * v->step + phase / PHASE_ONE;
     v->phase = (uint32_t)(phase % PHASE_ONE);
+    if (v->marker) {
+        /* Test the unwrapped advance, including crossings between polls.
+         * The full-length marker fires at the wrap to the loop start. */
+        uint32_t target = v->marker;
+        if (target <= v->position && v->loop) target += v->end - v->start;
+        if (next >= target) {
+            uint64_t bit = UINT64_C(1) << (v - aica.voices);
+            aica.ready |= bit;
+            aica.armed &= ~bit;
+            v->marker = 0;
+        }
+    }
     if (next >= v->end) {
         if (v->loop) {
             next = v->start + (next - v->end) % (v->end - v->start);
@@ -115,7 +132,40 @@ void kr_aica_before_read(uint32_t off, uint32_t size) {
     store32(aica.ram + aica.positions + 4u * channel, v->position);
 }
 
+void kr_aica_poll(void) {
+    if (!aica.responses || !(aica.armed | aica.ready)) return;
+    for (unsigned i = 0; i < CHANNELS; i++) {
+        uint64_t bit = UINT64_C(1) << i;
+        if (aica.armed & bit) advance(&aica.voices[i]);
+        if (!(aica.ready & bit)) continue;
+        /* Reserve one byte so that a full queue cannot look empty. Keep
+         * any excess notifications pending until the host acknowledges. */
+        if (aica.published == RESPONSE_BYTES - 1u) continue;
+        aica.ready &= ~bit;
+        aica.ram[aica.responses + aica.producer] = (uint8_t)i;
+        aica.producer = (aica.producer + 1u) % RESPONSE_BYTES;
+        aica.published++;
+        store32(aica.ram + IF_RESPONSE, aica.responses + aica.producer);
+        aica.pending |= SOUND_IRQ;
+    }
+}
+
+void kr_aica_enable(uint32_t bits) { aica.enabled = bits & SOUND_IRQ; }
+uint32_t kr_aica_enabled(void) { return aica.enabled; }
+uint32_t kr_aica_pending(void) { return aica.pending; }
+int kr_aica_irq(void) { return (aica.enabled & aica.pending) != 0; }
+
+void kr_aica_ack(uint32_t bits) {
+    if (bits & SOUND_IRQ) {
+        aica.pending = 0;
+        aica.published = 0;
+    }
+}
+
 static void invalidate_interface(void) {
+    aica.responses = aica.producer = aica.published = 0;
+    aica.pending = 0;
+    aica.armed = aica.ready = 0;
     aica.positions = 0;
     aica.interface_valid = 0;
     aica.clear_on_doorbell = 1;
@@ -143,6 +193,7 @@ void kr_aica_control_write(uint32_t value) {
         load32(ram + IF_POSITIONS) != 0xC34u ||
         load32(ram + IF_FIRST_FREE) != 0) return;
     store32(ram + IF_FIRST_FREE, 0x30040u);
+    aica.responses = load32(ram + IF_RESPONSE);
     aica.positions = load32(ram + IF_POSITIONS);
     memset(ram + aica.positions, 0, CHANNELS * 4u);
 }
@@ -170,12 +221,21 @@ static void open_voice(voice *v, const uint8_t *packet) {
     v->step = pitch_step(pitch >> 11, pitch);
 }
 
+static void disarm(voice *v) {
+    uint64_t bit = UINT64_C(1) << (v - aica.voices);
+    aica.armed &= ~bit;
+    aica.ready &= ~bit;
+    v->marker = 0;
+}
+
 static void key_mask(const uint8_t *packet, int play) {
     uint64_t mask = (uint64_t)load32(packet + 4) << 32 | load32(packet + 8);
     for (unsigned i = 0; i < CHANNELS; i++, mask >>= 1) {
         voice *v = &aica.voices[i];
         if (!(mask & 1u) || !v->length) continue;
+        disarm(v);
         if (play) {
+            if (packet[2] == 0xFFu) v->loop = 1;
             v->tick = audio_tick();
             v->position = v->phase = 0;
         } else {
@@ -198,15 +258,34 @@ static void complete_request(const uint8_t packet[RING_ENTRY_SIZE]) {
         aica.cd_pan[1] = packet[3];
         break;
     case 0x90:                         /* digital open */
-        if (v) open_voice(v, packet);
+        if (v) { disarm(v); open_voice(v, packet); }
         break;
     case 0x91:                         /* close */
-        if (v) memset(v, 0, sizeof *v);
+        if (v) { disarm(v); memset(v, 0, sizeof *v); }
+        break;
+    case 0x92: {                       /* request one position event */
+        uint32_t marker = load32(packet + 4);
+        if (v && aica.responses && v->playing && marker > v->start && marker <= v->end) {
+            advance(v);
+            if (v->playing) {
+                v->marker = marker;
+                aica.armed |= UINT64_C(1) << packet[2];
+            }
+        }
+        break;
+    }
+    case 0x94:                         /* stop one channel */
+        if (v) {
+            advance(v);
+            disarm(v);
+            v->playing = 0;
+        }
         break;
     case 0x30: {                       /* [start, end), in samples */
         uint32_t start = load32(packet + 4), end = load32(packet + 8);
         if (v && start < end && end <= v->length && end <= 0xFFFFu) {
             advance(v);
+            disarm(v);
             v->start = start;
             v->end = end;
             v->loop = 1;

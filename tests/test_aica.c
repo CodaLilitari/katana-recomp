@@ -338,6 +338,77 @@ static void test_pitch_and_loop(void) {
     assert(position(0) == 20 + (ticks - 100) % 80);
 }
 
+static void test_stream_markers(void) {
+    boot_audio64();
+    send_packet(0x000C0090u, 0x8B820u, 0x1000u, 0x00007803u);
+    send_packet(0x00FF009Cu, 0, 0x1000, 0);
+    send_packet(0x000C0092u, 0x1000, 0, 0);
+    kr_cycles = (KR_CPU_HZ * 4096u - 1u) / 22050u;
+    kr_aica_poll();
+    assert(position(12) == 4095 && !kr_aica_pending());
+    kr_cycles++;
+    kr_aica_poll();
+    assert(position(12) == 4096 && get32(IF_RESPONSE) == 0xBEDu);
+    assert(ram[0xBEC] == 12 && kr_aica_pending() == 0x20);
+    assert(!kr_aica_irq());               /* masked but pending */
+    kr_aica_enable(0x20);
+    assert(kr_aica_irq());
+    kr_aica_ack(1);
+    assert(kr_aica_irq());
+    kr_aica_ack(0x20);
+    assert(!kr_aica_irq());
+    send_packet(0x000C0092u, 0x2000, 0, 0);
+    kr_cycles = (KR_CPU_HZ * 8192u + 22049u) / 22050u;
+    kr_aica_poll();
+    assert(kr_aica_irq() && position(12) == 0);
+    assert(get32(IF_RESPONSE) == 0xBEEu && ram[0xBED] == 12);
+    kr_aica_ack(0x20);
+    kr_cycles += KR_CPU_HZ * 3;
+    kr_aica_poll();                      /* no repeat without a new request */
+    assert(!kr_aica_irq() && get32(IF_RESPONSE) == 0xBEEu);
+
+    for (unsigned i = 0; i < 70; i++) {
+        send_packet(0x000C0092u, 0x1000, 0, 0);
+        kr_cycles += KR_CPU_HZ;
+        kr_aica_poll();
+        assert(kr_aica_irq());
+        assert(get32(IF_RESPONSE) == 0xBECu + ((i + 3u) & 63u));
+        kr_aica_ack(0x20);
+    }
+    send_packet(0x000C0092u, 0x2001, 0, 0);
+    send_packet(0x00FF0092u, 0x1000, 0, 0);
+    kr_cycles += KR_CPU_HZ;
+    kr_aica_poll();
+    assert(!kr_aica_irq());
+    send_packet(0x000C0092u, 0x1000, 0, 0);
+    send_packet(0x000C0094u, 0, 0, 0);
+    kr_cycles += KR_CPU_HZ;
+    kr_aica_poll();
+    assert(!kr_aica_irq());
+}
+
+static void test_simultaneous_channel_events(void) {
+    boot_audio64();
+    kr_aica_enable(0x20);
+    for (unsigned i = 0; i < 64; i++)
+        send_packet(0x90u | i << 16, 0x40000u, 1024, 1);
+    send_packet(0x00FF009Cu, UINT32_MAX, UINT32_MAX, 0);
+    for (unsigned i = 0; i < 64; i++)
+        send_packet(0x92u | i << 16, 512, 0, 0);
+    kr_cycles = KR_CPU_HZ;
+    kr_aica_poll();
+    assert(kr_aica_irq() && get32(IF_RESPONSE) == 0xBECu + 63u);
+    for (unsigned i = 0; i < 63; i++) assert(ram[0xBECu + i] == i);
+    kr_aica_poll();
+    assert(get32(IF_RESPONSE) == 0xBECu + 63u);
+    kr_aica_ack(0x20);
+    kr_aica_poll();
+    assert(kr_aica_irq() && get32(IF_RESPONSE) == 0xBECu);
+    assert(ram[0xBECu + 63u] == 63u);
+    kr_aica_control_write(1);
+    assert(!kr_aica_irq());
+}
+
 static void test_invalid_channels_and_spans(void) {
     boot_audio64();
     send_packet(0x00400090u, 0xA0880000u, 100, 0);
@@ -432,6 +503,8 @@ int main(void) {
     test_stereo_cursor();
     test_pitch_and_loop();
     test_invalid_channels_and_spans();
+    test_stream_markers();
+    test_simultaneous_channel_events();
     test_partial_header_writes_restart_transport();
     test_unpublished_or_overlapping_interfaces();
     test_invalid_interfaces_fail_safely();

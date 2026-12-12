@@ -90,8 +90,49 @@ static void test_short_buffer_is_rejected(kr_ctx *c) {
     assert_status_zero(c);
 }
 
+static uint32_t drive(kr_ctx *c, uint32_t call, uint32_t r4, uint32_t r5) {
+    c->r[4] = r4;
+    c->r[5] = r5;
+    c->r[6] = 0;
+    c->r[7] = call;
+    assert(kr_gdrom_call(c) == 1);
+    return c->r[0];
+}
+
+static void test_request_ownership(kr_ctx *c) {
+    fill_buffer(c);
+    kr_write32(c, PARAMS, 1);
+    kr_write32(c, PARAMS + 4, 14);
+    kr_write32(c, PARAMS + 8, BUF);
+    uint32_t first = drive(c, 0, 24, 0);   /* init command */
+    assert(first);
+    assert(drive(c, 2, 0, 0) == 0);        /* server tick does not collect it */
+    assert(drive(c, 1, 0, STATUS) == 0);
+    assert(drive(c, 1, first + 1, STATUS) == 0);
+    assert(drive(c, 8, first + 1, 0) != 0);
+    for (int i = 0; i < 32; i++) assert(drive(c, 0, CMD_GETSCD, PARAMS) == 0);
+    assert_buffer_unchanged(c, 0);
+    assert(drive(c, 1, first, STATUS) == COMPLETED);
+    kr_write32(c, STATUS, 0x12345678u);
+    assert(drive(c, 1, first, STATUS) == 0);
+    assert(kr_read32(c, STATUS) == 0x12345678u);
+    uint32_t next = drive(c, 0, CMD_GETSCD, PARAMS);
+    assert(next && next != first);
+    assert(drive(c, 1, next, 0) == COMPLETED);
+    assert(kr_read32(c, BUF) == 0);
+
+    const unsigned release[] = {3, 8, 9};  /* initialise, abort, reset */
+    for (unsigned n = 0; n < 3; n++) {
+        uint32_t id = drive(c, 0, 24, 0);
+        assert(id);
+        assert(drive(c, release[n], id, 0) == 0);
+        assert(drive(c, 1, id, STATUS) == 0);
+    }
+}
+
 int main(void) {
     kr_ctx c = {0};
+    test_request_ownership(&c);
     test_selector1_zeroes_exactly_14_bytes(&c);
     test_selector0_is_rejected(&c);
     test_short_buffer_is_rejected(&c);

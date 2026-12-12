@@ -107,6 +107,43 @@ static void test_port_without_dma(kr_ctx *c) {
     assert(kr_read32(c, SB_ISTNRM) == IST_YUV);
 }
 
+static void test_sound_response_line(kr_ctx *c) {
+    const uint32_t ram = 0xA0800000u, reset = 0xA0702C00u;
+    const uint32_t enable = 0xA07028B4u, pending = 0xA07028B8u, ack = 0xA07028BCu;
+    const uint32_t external = 0xA05F6904u;
+    c->sr = KR_SR_BL;
+    kr_write32(c, reset, 1);
+    assert(kr_read32(c, reset) == 1);
+    kr_write32(c, ram + 0xC8, 0xB400);
+    kr_write32(c, ram + 0xD0, 0xB200);
+    kr_write32(c, ram + 0xE4, 0xBEC);
+    kr_write32(c, ram + 0xE8, 0xC34);
+    kr_write32(c, reset, 0);
+    assert(kr_read32(c, ram + 0xEC) == 0x30040u);
+    kr_write32(c, ram + 0xB200, 0x000C0090);
+    kr_write32(c, ram + 0xB204, 0x80000);
+    kr_write32(c, ram + 0xB208, 0x1000);
+    kr_write32(c, ram + 0xB20C, 0x7803);
+    kr_write32(c, ram + 0xB400, UINT32_MAX);
+    kr_write32(c, ram + 0xB210, 0x00FF009C);
+    kr_write32(c, ram + 0xB218, 1u << 12);
+    kr_write32(c, ram + 0xB220, 0x000C0092);
+    kr_write32(c, ram + 0xB224, 0x1000);
+    kr_write32(c, ram + 0xB400, UINT32_MAX);
+    kr_cycles += KR_CPU_HZ / 5;
+    kr_event(c);
+    assert(kr_read32(c, pending) == 0x20u && kr_read32(c, external) == 0);
+    assert(kr_read32(c, ram + 0xE4) == 0xBED && kr_read8(c, ram + 0xBEC) == 12);
+    kr_write32(c, enable, 0x20);
+    assert(kr_read32(c, enable) == 0x20 && kr_read32(c, external) == 2);
+    assert(kr_read32(c, SB_ISTNRM) & (1u << 30));
+    kr_write32(c, external, 2);     /* only the source can clear the line */
+    assert(kr_read32(c, external) == 2);
+    kr_write32(c, ack, 0x20);
+    assert(!kr_read32(c, external) && !kr_read32(c, pending));
+    assert(!(kr_read32(c, SB_ISTNRM) & (1u << 30)));
+}
+
 int main(void) {
     kr_ctx c = {0};
     kr_runtime_init();
@@ -114,6 +151,7 @@ int main(void) {
     test_split_420(&c);
     test_422_tiles_and_reset(&c);
     test_port_without_dma(&c);
+    test_sound_response_line(&c);
     puts("Channel-2 DMA and YUV conversion tests passed");
     return 0;
 }

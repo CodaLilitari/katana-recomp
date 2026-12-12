@@ -40,10 +40,26 @@ The read path at `0x8C0D0CE6` uses the word at `0xE8` plus four times the channe
 
 Each tick is derived from absolute SH-4 virtual cycles at 200 MHz and the 44,100 Hz output clock. Pitch scales the sample step by `(1024 + fine) / 1024 × 2^octave`. The encoded octave is a signed four-bit value. An 18-bit fractional phase preserves the finest step down to octave −8. See the [AICA channel overview](https://iamsh4.github.io/dc-manatee/channel.html) and the conversion constants at `0x8C0D176C` and `0x8C0D177C`. See also the [Dreamcast memory map](https://mc.pp.se/dc/memory.html).
 
-The position is updated lazily on aligned cursor reads, pitch changes and key-off. Channel formats determine length only. The runtime does not decode or mix audio. Stop freezes the position and restart begins at zero. This is a deterministic model of the observed host interface. It does not claim hardware-exact timing.
+The position advances on cursor reads, pitch changes and key-off. Voices with an armed marker also advance at runtime event checks. Channel formats determine length only. The runtime does not decode or mix audio. Stop freezes the position and restart begins at zero. This is a deterministic model of the observed host interface. It does not claim hardware-exact timing.
+
+## Stream callbacks
+
+Request `0x92` sets a one-shot sample marker for the channel in byte 2. The word at +4 selects a position. The model detects crossings even when no poll lands exactly on the marker. The loop end fires at the wrap. A new request arms the next marker. Request `0x94` stops a channel and cancels its outstanding marker. A mask start with byte 2 set to `0xFF` permits full-buffer looping in the observed stream path.
+
+**Measurement.** Using the same private fixture as the heap test, a channel 12 open with 4,096 bytes of format 3, pitch word `0x7800`, mask stop and mask start was followed by alternating markers at 4,096 and 8,192. The test fed a synthetic moving sample index to the ARM-side monitor at `0x802814`, wrapping at 8,192. A step of 16 produced notifications at 4,096 and zero. A step of 23 produced them at 4,117 and 19. The driver wrote the channel byte at `0xBEC`, advanced the response pointer at `0xE4` to `0xBED`, and wrote `0x20` to `0x8028B8`. The moving-index result constrains a crossing model. It does not establish precise timing, stalled-monitor behavior or all flag semantics.
+
+**Host path.** The host submits events through `0x8C0D2098`. The handler at `0x8C0D35A4` acknowledges the source and the path through `0x8C0D7B60` consumes a byte ring and calls the stream handler at `0x8C0D7330`. The latter can request another event. These addresses are evidence for the test build only. The runtime uses the protocol, with no guest PC hooks.
+
+| SH-4 physical address | Modeled bit 5 |
+| --- | --- |
+| `0x007028B4` | Interrupt enable |
+| `0x007028B8` | Pending, including while disabled |
+| `0x007028BC` | Acknowledge on write of one |
+
+Enabled pending events assert Holly external bit 1. See [KallistiOS AICA events](https://kos-docs.dreamcast.wiki/group__asic__events__spu.html) for the distinction between sound IRQ and DMA. Clearing Holly status alone does not acknowledge this source. The runtime polls outside the active interrupt handler so the host can drain its ring. The model reserves one byte of the 64-byte ring to distinguish full from empty, defers excess notifications until acknowledgement and tracks one ready event per channel. These are implementation choices for the observed single-consumer path. Hardware overflow behavior and exact service latency remain unverified.
 
 ## Coverage and limits
 
-`tests/test_aica.c` checks reset isolation, invalid offsets and spans, partial header rewrites, command order, wraparound, stereo synchronization, high channel masks, pitch changes, loop offsets, long time jumps and unchanged response bytes. `tools/test_runtime.py` runs it without game files.
+`tests/test_aica.c` checks reset isolation, invalid offsets and spans, partial header rewrites, command order, wraparound, stereo synchronization, high channel masks, pitch changes, loop offsets, long time jumps, marker crossings, cancellation, wraparound and simultaneous responses. `tests/test_dev_dma.c` checks masking, pending state and source acknowledgement. `tools/test_runtime.py` runs it without game files.
 
-The response ring at `0xE4`, stream callbacks, the external interrupt, additional requests such as `0x92`, `0x94` and `0xAD`, DSP registers and audible output remain open.
+Request `0xAD`, additional driver layouts, DSP registers, mixing and audible output remain open.

@@ -113,15 +113,15 @@ class BrafEmit(unittest.TestCase):
     def test_signed_backward_case_polls_and_registers_its_target(self):
         base = 0x4000
         entry = base + 4
-        # rts; nop; mov #1,r1; cmp/hs r1,r0; mov r0,r1; mova 0x4014,r0;
-        # mov.b @(r0,r1),r0; braf r0; nop; padding; signed offset -18
-        data = struct.pack("<10HB", 0x000B, 0x0009, 0xE101, 0x3012, 0x6103, 0xC702,
-                           0x001C, 0x0023, 0x0009, 0, 0xEE)
+        # rts; nop; mov #1,r1; cmp/hs r1,r0; bt default; mov r0,r1; mova 0x4018,r0;
+        # mov.b @(r0,r1),r0; braf r0; nop; default: rts; nop; signed offset -20
+        data = struct.pack("<12HB", 0x000B, 0x0009, 0xE101, 0x3012, 0x8904, 0x6103, 0xC702,
+                           0x001C, 0x0023, 0x0009, 0x000B, 0x0009, 0xEC)
         analysis = discover(Binary(data, base), [entry], scan_pointers=False, scan_gaps=False)
         fn = analysis.functions[entry]
-        self.assertEqual(fn.braf_targets, {base + 14: [base]})
+        self.assertEqual(fn.braf_targets, {base + 16: [base]})
         emitter = FunctionEmitter(analysis, fn, {entry}, {})
-        self.assertIn("case 0x00004000u: KR_POLL_AT(9u, 0x00004000u); goto L_00004000;", emitter.emit())
+        self.assertIn("case 0x00004000u: KR_POLL_AT(10u, 0x00004000u); goto L_00004000;", emitter.emit())
         self.assertEqual(emitter.continuations, [base])
 
     def test_discovered_unsigned_case_wins_even_if_signed_address_is_also_code(self):

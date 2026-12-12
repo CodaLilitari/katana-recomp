@@ -16,6 +16,7 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 - [x] Hardware-access scanner, by function (`tools/hwscan.py`)
 - [x] A namer that uses CRI's error strings (`tools/strxref.py`)
 - [ ] Library signature format and matcher
+- [x] Guard relative table discovery with comparison, control-flow and index checks, including selected stack reloads
 - [ ] Register tracking through moves and stack slots, to resolve more indirect calls
 
 ## Phase 2: the recompiler
@@ -31,6 +32,7 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 - [x] Context, memory map with the fast RAM path, store queues with QACR and `pref` (`runtime/`)
 - [x] BIOS calls in C: system info, ROM font, GD-ROM from track files (flash contents and the GD-ROM streaming calls still to come)
 - [x] Interrupt delivery at safe points (vertical blank through the game's VBR handlers), timer unit, virtual time
+- [x] [Drive command ownership](gdrom.md) and [stream marker interrupts](aica.md) for the tested paths
 - [ ] Frame timing owned by the runtime; vsync and the interrupts that libraries hook
 - [ ] Headless mode with tracing, frame stepping and state queries, for tests and agents (cycle stops, entry counts, device counters and timed input now work, see [headless builds](headless.md))
 - [ ] Save states at frame boundaries; determinism checks

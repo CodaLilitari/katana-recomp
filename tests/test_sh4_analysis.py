@@ -33,15 +33,16 @@ class JumpTables(unittest.TestCase):
                         self.assertIn((0x1014, "braf"), fn.unresolved)
 
     def test_braf_uses_only_extension_after_the_load(self):
-        # mov #1,r1; cmp/hs r1,r0; mov r0,r1. The offset is either -128 or +128.
+        # cmp/hs rejects index >= 1. The offset is either -128 or +128.
         for before in (False, True):
             with self.subTest(extension_precedes_load=before):
-                # mova points to the byte at 0x101c. Separate extu from the branch
+                # mova points to the byte at 0x1020. Separate extu from the branch
                 # in one case and overwrite the extended register in the other.
-                seq = ([0x600C, 0xC704, 0x001C] if before else
+                seq = ([0x600C, 0xC705, 0x001C] if before else
                        [0xC705, 0x001C, 0x600C] + [0x0009] * 4)
-                ops = [0xE101, 0x3012, 0x6103, *seq, 0x0023, 0x0009]
-                data = struct.pack("<" + "H" * len(ops), *ops).ljust(28, b"\0") + b"\x80"
+                ops = [0xE101, 0x3012, 0x8909, 0x6103, *seq, 0x0023, 0x0009]
+                data = struct.pack("<" + "H" * len(ops), *ops).ljust(26, b"\0")
+                data += struct.pack("<HHHB", 0x000B, 0x0009, 0, 0x80)
                 b = Binary(data, 0x1000)
                 path = [b.instr(0x1000 + 2 * i) for i in range(len(ops) - 2)]
                 branch = b.instr(0x1000 + 2 * len(path))
@@ -54,13 +55,13 @@ class JumpTables(unittest.TestCase):
         # an unrelated value to that register must kill the inference.
         for last in (0x0009, 0xE400):
             with self.subTest(last=last):
-                ops = [0xE101, 0x3212, 0xC703, 0x322C, 0x032D, 0x6433,
-                       last, 0x0423, 0x0009, 0x0009, 0xFFEE]
+                ops = [0xE101, 0x3212, 0x8906, 0xC704, 0x322C, 0x032D, 0x6433,
+                       last, 0x0423, 0x0009, 0x000B, 0x0009, 0xFFEC]
                 b = Binary(struct.pack("<" + "H" * len(ops), *ops), 0x1000)
-                path = [b.instr(0x1000 + 2 * i) for i in range(7)]
-                table = _jump_table(b, path, b.instr(0x100E))
+                path = [b.instr(0x1000 + 2 * i) for i in range(8)]
+                table = _jump_table(b, path, b.instr(0x1010))
                 if last == 0x0009:
-                    self.assertEqual(table, (0x1014, 1, 2, [0x1000]))
+                    self.assertEqual(table, (0x1018, 1, 2, [0x1000]))
                 else:
                     self.assertIsNone(table)
 
@@ -71,25 +72,132 @@ class JumpTables(unittest.TestCase):
                 words = [
                     0xE102,  # mov #2,r1: comparison bound
                     compare,
+                    0x8905,  # bt default
                     0x4000,  # shll r0
                     0x6103,  # mov r0,r1
-                    0xC702,  # mova 0x1014,r0
+                    0xC703,  # mova 0x1018,r0
                     0x001D,  # mov.w @(r0,r1),r0
                     0x0023,  # braf r0
                     0x0009,  # nop
-                    0x0000, 0x0000,  # alignment padding
-                    0x0000, 0x0002, 0x0004,
+                    0x000B, 0x0009, 0x0000,  # default and alignment
+                    12, 16, 20,  # table
+                    0x000B, 0x0009, 0x000B, 0x0009, 0x000B, 0x0009,
                 ]
                 binary = Binary(struct.pack("<" + "H" * len(words), *words), base)
-                braf = binary.instr(base + 12)
-                path = [binary.instr(base + offset) for offset in range(0, 12, 2)]
+                braf = binary.instr(base + 14)
+                path = [binary.instr(base + offset) for offset in range(0, 14, 2)]
 
                 table = _jump_table(binary, path, braf)
 
                 self.assertIsNotNone(table)
                 address, count, size, targets = table
-                self.assertEqual((address, count, size), (base + 20, expected_count, 2))
-                self.assertEqual(targets, [base + 16, base + 18, base + 20][:expected_count])
+                self.assertEqual((address, count, size), (base + 24, expected_count, 2))
+                self.assertEqual(targets, [base + 30, base + 34, base + 38][:expected_count])
+
+
+class RelativeBranches(unittest.TestCase):
+    @staticmethod
+    def _trace(ops):
+        binary = Binary(struct.pack("<" + "H" * len(ops), *ops), 0x1000)
+        return discover(binary, [binary.base], scan_pointers=False, scan_gaps=False).functions[binary.base]
+
+    def test_single_displacement_is_not_a_table(self):
+        # Load into r5, braf r5, overwrite r5 in the slot. Include a backwards edge.
+        for ops, site, target in (
+            ([0x9501, 0x0523, 0xE500, 2, 0x000B, 0x0009], 0x1002, 0x1008),
+            ([0xD501, 0x0523, 0xE500, 0x0009, 6, 0, 0x000B, 0x0009], 0x1002, 0x100C),
+            ([0x0009, 0x9501, 0x0523, 0xE500, 0xFFF8], 0x1004, 0x1000),
+        ):
+            with self.subTest(target=target):
+                fn = self._trace(ops)
+                self.assertEqual(fn.braf_targets, {site: [target]})
+                self.assertIn(target, fn.instrs)
+                self.assertFalse(fn.tables)
+
+    def test_reject_bad_single_displacements(self):
+        for offset in (0, 1, 2, 16, 0xFFFE):  # literal, odd, reserved, out of range, delay slot
+            with self.subTest(offset=offset):
+                fn = self._trace([0x9501, 0x0523, 0xE500, offset, 0, 0x0009])
+                self.assertIn((0x1002, "braf"), fn.unresolved)
+                self.assertFalse(fn.braf_targets)
+
+    def _switch(self, *, prefix=(0xE201, 0x3326), between=(), reload=(), taken=False,
+                branch=None, slot=0x0009, second=4, padding=20, scale=0x333C):
+        # A scheduled comparison and a bf/s taken or bt/s fallthrough.
+        # Default is mov #1,r2 and cmp/hi r2,r3. Each case is an rts and nop.
+        ops = [*prefix, *between, *([0x0009] * padding)]
+        guard = len(ops)
+        ops.extend([0, slot])
+        if taken:
+            ops.extend([0x000B, 0x0009])
+        ops.extend(reload)
+        mova = len(ops)
+        ops.extend([0, scale, 0x063D])  # mova, double index, mov.w @(r0,r3),r6
+        site = 0x1000 + len(ops) * 2
+        ops.extend([0x0623, 0x0009, 0x000B, 0x0009, 0x000B, 0x0009])
+        default = len(ops)
+        ops.extend([0x000B, 0x0009])
+        if len(ops) % 2:
+            ops.append(0x0009)
+        ops[guard] = branch or (0x8F02 if taken else 0x8D00 | (default - guard - 2))
+        ops[mova] = 0xC700 | (len(ops) // 2 - mova // 2 - 1)
+        ops.extend([0, second])
+        return self._trace(ops), site
+
+    def test_scheduled_guards_on_both_edges(self):
+        for taken in (False, True):
+            with self.subTest(taken=taken):
+                fn, site = self._switch(taken=taken, padding=34)
+                self.assertEqual(fn.braf_targets, {site: [site + 4, site + 8]})
+
+    def test_shift_after_guard_and_unrelated_slot_writes(self):
+        for slot in (0xFF4C, 0x4F22):  # fmov fr4,fr15 or sts.l pr,@-r15
+            with self.subTest(slot=slot):
+                fn, site = self._switch(slot=slot, padding=0, scale=0x4300)  # shll r3
+                self.assertEqual(fn.braf_targets, {site: [site + 4, site + 8]})
+
+    def test_reject_unrelated_bounds(self):
+        for name, changes in (
+            ("no guard", dict(branch=0x0009)),
+            ("both edges reach table", dict(branch=0x8D00)),
+            ("other edge skips base setup", dict(branch=0x8D01)),
+            ("T overwritten", dict(between=(0x0018,))),  # sett
+            ("shll before guard", dict(between=(0x4300,), scale=0x0009)),
+            ("wrong edge", dict(taken=True, branch=0x8D02)),
+            ("wrong index", dict(prefix=(0xE201, 0x3426))),
+            ("index clobbered in slot", dict(slot=0xE300)),
+            ("fmov postincrement", dict(slot=0xF039)),
+            ("sts.l predecrement", dict(slot=0x4322)),
+            ("unrelated call", dict(between=(0x440B, 0x0009))),
+            ("wrong scale", dict(reload=(0x333C,))),
+            ("odd target", dict(second=3)),
+            ("target inside table", dict(second=16)),
+        ):
+            for padding in (0, 20):
+                with self.subTest(name=name, padding=padding):
+                    fn, site = self._switch(padding=padding, **changes)
+                    self.assertIn((site, "braf"), fn.unresolved)
+                    self.assertFalse(fn.tables)
+
+    def test_reloaded_stack_index_requires_same_unmodified_word(self):
+        # Only the store at sp+16 is safe. Include implicit writes to the
+        # stack pointer from fmov @r15+,fr0 and sts.l pr,@-r15.
+        for change in (0x1F44, 0x1F43, 0x7F04, 0x2542, 0xF0F9, 0x4F22):
+            for padding in (0, 20):
+                with self.subTest(change=change, padding=padding):
+                    fn, site = self._switch(prefix=(0xE201, 0x50F3, 0x3026), padding=padding,
+                                            between=(0xE000, change), reload=(0x53F3,))
+                    self.assertEqual(site in fn.braf_targets, change == 0x1F44)
+
+    def test_only_saved_bounds_survive_a_call(self):
+        for reg, overwrite in ((8, False), (8, True), (2, False)):
+            with self.subTest(reg=reg, overwrite=overwrite):
+                prefix = [0xE001 | reg << 8, *([0x0009] * 18), 0x440B, 0x0009]
+                if overwrite:
+                    prefix.append(0x6863)  # mov r6,r8
+                prefix.append(0x3306 | reg << 4)
+                fn, site = self._switch(prefix=prefix, padding=0)
+                self.assertEqual(site in fn.braf_targets, reg == 8 and not overwrite)
 
 
 class AbsoluteJumpTables(unittest.TestCase):

@@ -46,6 +46,9 @@ uint32_t *kr_holly_ptr(uint32_t phys);
 uint8_t *kr_vram_ptr(void);
 uint32_t kr_vram64_to_32(uint32_t off);
 
+#define AICA_MCIEB 0x007028B4u
+#define AICA_MCIPD 0x007028B8u
+#define AICA_MCIRE 0x007028BCu
 #define AICA_ARM_CONTROL 0x00702C00u
 #define LINES 525u
 #define CYCLES_PER_FRAME KR_FRAME_CYCLES
@@ -171,6 +174,17 @@ static void take_interrupt(kr_ctx *c, uint32_t intevt, uint32_t pc) {
     in_irq--;
 }
 
+/* Holly external bit 1 follows the enabled AICA interrupt, including
+ * while the CPU masks delivery. Only the source acknowledges the line. */
+static void sync_sound_irq(void) {
+    uint32_t old = reg(SB_ISTEXT);
+    uint32_t bits = (old & ~2u) | (kr_aica_irq() ? 2u : 0u);
+    if (bits != old) {
+        set_reg(SB_ISTEXT, bits);
+        kr_next_event = kr_cycles;
+    }
+}
+
 static void deliver(kr_ctx *c, uint32_t pc) {
     if (in_irq || (c->sr & KR_SR_BL)) return;
     uint32_t imask = (c->sr & KR_SR_IMASK) >> 4;
@@ -197,6 +211,8 @@ void kr_event_at(kr_ctx *c, uint32_t pc) {
     kr_trace_check_timeout();
 #endif
     tmu_update();
+    if (!in_irq) kr_aica_poll();  /* let the handler drain an acknowledged ring */
+    sync_sound_irq();
     if (kr_cycles >= next_vblank_in) {
         next_vblank_in += CYCLES_PER_FRAME;
         kr_holly_raise(IST_VBLANK_IN);
@@ -389,6 +405,8 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
     }
     if (a >= 0xE0000000u) return 0;
     uint32_t p = a & 0x1FFFFFFFu;
+    if (p == AICA_MCIEB) { *v = kr_aica_enabled(); return 1; }
+    if (p == AICA_MCIPD) { *v = kr_aica_pending(); return 1; }
     if (p == AICA_ARM_CONTROL) {
         *v = kr_aica_control_read();
         return 1;
@@ -437,8 +455,11 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
     if (in_tmu(a)) { tmu_update(); return 0; }
     if (a >= 0xE0000000u) return 0;
     uint32_t p = a & 0x1FFFFFFFu;
-    if (p == AICA_ARM_CONTROL) {
-        kr_aica_control_write(v);
+    if (p == AICA_ARM_CONTROL || p == AICA_MCIEB || p == AICA_MCIRE) {
+        if (p == AICA_ARM_CONTROL) kr_aica_control_write(v);
+        else if (p == AICA_MCIEB) kr_aica_enable(v);
+        else kr_aica_ack(v);
+        sync_sound_irq();
         return 1;
     }
     if (p >= 0x00800000u && p < 0x00A00000u &&

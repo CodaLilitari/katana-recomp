@@ -257,13 +257,89 @@ def written_literals(an: "Analysis") -> set[int]:
     return out
 
 
-def _jump_table(b: Binary, path: list[Instr], braf: Instr) -> tuple[int, int, int, list[int]] | None:
+def _literal_braf(b: Binary, path: list[Instr], branch: Instr) -> int | None:
+    """A PC-relative load immediately before braf can hold one displacement."""
+    if not path or (len(path) > 1 and path[-2].has("delay")):
+        return None
+    prev = path[-1]
+    if prev.addr != branch.addr - 2 or prev.n != branch.n or prev.literal is None or \
+            prev.mnem not in ("mov.w", "mov.l"):
+        return None
+    offset = _resolve_reg(b, [prev], branch.n)
+    if offset is None:
+        return None
+    return (branch.addr + 4 + offset) & 0xFFFFFFFF
+
+
+def _guarded_count(path: list[Instr], load: Instr, size: int) -> int | None:
+    """Check that an unsigned comparison guards this indexed load."""
+    index = load.m
+    scale = size
+    guard = reload = None
+    for pos in range(len(path) - 1, -1, -1):
+        ins = path[pos]
+        if ins.has("cond"):
+            # The valid edge is the false side of index > limit (or >=).
+            after = ins.addr + (4 if ins.has("delay") else 2)
+            successor = pos + (after - ins.addr) // 2
+            if guard is not None or successor > len(path):
+                return None
+            valid, invalid = (ins.target, after) if ins.mnem.startswith("bf") else (after, ins.target)
+            dest = path[successor].addr if successor < len(path) else load.addr
+            if dest != valid or invalid == load.addr or any(i.addr == invalid for i in path[successor:]):
+                return None
+            guard = ins
+            continue
+        if ins.mnem in ("cmp/hi", "cmp/hs"):
+            if guard is None or scale != 1:
+                return None
+            if reload is not None:
+                # A register reused for other work can be reloaded from the same
+                # unchanged stack word. Reject other stores that might alias it.
+                first = path[pos - 1] if pos else None
+                if first is None or first.entry != reload.entry or first.n != ins.n or first.n == 15 or \
+                        first.m != 15 or first.disp != reload.disp:
+                    return None
+            elif index != ins.n:
+                return None
+            bound = _resolve_small(path[:pos], ins.m)
+            if bound is None:
+                return None
+            return bound + (ins.mnem == "cmp/hi")
+        # SHLL overwrites T. It can scale the index only after the guard reads T.
+        if ins.mnem == "shll" and guard is None and reload is None and ins.n == index and scale == 2:
+            scale = 1
+            continue
+        if ins.mnem not in ("mov", "mov.l", "mov.w", "mov.b", "mova", "add", "xor", "nop",
+                            "fmov", "sts.l", "extu.b", "extu.w"):
+            return None
+        t = ins.entry.template
+        if reload is not None:
+            disjoint = t == "mov.l r{m},@({d4x4},r{n})" and ins.n == 15 and ins.disp != reload.disp
+            if _writes(ins, 15) or (",@" in t and not disjoint):
+                return None
+        elif _writes(ins, index):
+            if t == "mov r{m},r{n}":
+                index = ins.m
+            elif t == "add r{m},r{n}" and ins.m == index and scale == 2:
+                scale = 1
+            elif t == "mov.l @({d4x4},r{m}),r{n}" and ins.m == 15 and index != 15:
+                reload = ins
+            else:
+                return None
+    return None
+
+
+def _jump_table(b: Binary, path: list[Instr], braf: Instr,
+                earlier: tuple = ()) -> tuple[int, int, int, list[int]] | None:
     """GCC's casesi: bound check, mova table, scaled index, mov.b/w @(r0,Rx), braf. Returns
     (table address, entry count, entry size, targets)."""
     reg = braf.n
     extension = None
     load = None
     for ins in reversed(path[-12:]):
+        if ins.has("branch") or ins.has("trap"):
+            return None
         if _writes(ins, reg):
             if ins.mnem in ("mov.b", "mov.w") and ins.entry.template.startswith(("mov.b @(r0", "mov.w @(r0")):
                 load = ins
@@ -282,17 +358,12 @@ def _jump_table(b: Binary, path: list[Instr], braf: Instr) -> tuple[int, int, in
     if extension and extension[-1] != load.mnem[-1]:
         return None
     unsigned = extension is not None
-    table = _resolve_reg(b, path[:path.index(load)], 0)
+    before = path[:path.index(load)]
+    table = _resolve_reg(b, before, 0)
     if table is None or not b.contains(table):
         return None
-    count = None
-    for ins in reversed(path[-16:]):
-        if ins.mnem in ("cmp/hi", "cmp/hs"):
-            bound = _resolve_small(path[:path.index(ins)], ins.m)
-            if bound is not None:
-                # cmp/hi rejects index > bound; cmp/hs rejects index >= bound.
-                count = bound + 1 if ins.mnem == "cmp/hi" else bound
-            break
+    history = (list(earlier) + before)[-48:]
+    count = _guarded_count(history, load, size)
     if count is None or not 0 < count <= 1024:
         return None
     targets = []
@@ -350,8 +421,15 @@ def _absolute_jump_table(b: Binary, fn: Function, path: list[Instr], jmp: Instr,
 
 
 def _resolve_small(path: list[Instr], reg: int) -> int | None:
-    for ins in reversed(path[-16:]):
+    # Only callee-saved registers can carry the bound across a call.
+    saved = 8 <= reg <= 14
+    for i in range(len(path) - 1, -1, -1):
+        ins = path[i]
+        if ins.has("trap") or (not saved and (ins.has("call") or ins.entry.template.endswith(",sr"))):
+            return None
         if _writes(ins, reg):
+            if not saved and i and path[i - 1].has("call"):  # call delay slot
+                return None
             if ins.mnem == "mov" and ins.entry.template.startswith("mov #"):
                 v = ins.imm & 0xFF
                 return v - 256 if v & 0x80 else v
@@ -373,10 +451,12 @@ def _trace(b: Binary, fn: Function, data: dict[int, int],
     def is_data(a: int) -> bool:
         return _is_data(data, a) or _is_data(local, a)
 
-    work: list[tuple[int, tuple]] = [(fn.entry, ())]
+    # Keep extra history for scheduled bounds checks separate from the
+    # ordinary register propagation context used by indirect calls.
+    work: list[tuple[int, tuple, tuple]] = [(fn.entry, (), ())]
     seen_starts: set[int] = set()
     while work:
-        start, ctx = work.pop()
+        start, ctx, earlier = work.pop()
         if start in seen_starts:
             continue
         seen_starts.add(start)
@@ -422,13 +502,13 @@ def _trace(b: Binary, fn: Function, data: dict[int, int],
             if m in ("bt", "bf", "bt/s", "bf/s"):
                 # The delay slot runs on both edges. A bound loaded or
                 # overwritten there must also reach the taken successor.
-                work.append((ins.target, tuple(path[-8:] + ([slot] if slot else []))))
+                work.append((ins.target, tuple(path[-8:] + ([slot] if slot else [])), tuple(path[-48:-8])))
                 addr = after
                 if slot is not None:
                     path.append(slot)
                 continue
             if m == "bra":
-                work.append((ins.target, tuple(path[-8:] + ([slot] if slot else []))))
+                work.append((ins.target, tuple(path[-8:] + ([slot] if slot else [])), ()))
                 break
             if m in ("bsr", "jsr", "bsrf"):
                 tgt = ins.target if m == "bsr" else (_resolve_reg(b, path[:-1], ins.n) if m == "jsr" else None)
@@ -455,7 +535,7 @@ def _trace(b: Binary, fn: Function, data: dict[int, int],
                     for k in range(count):
                         local[table + 4 * k] = 4
                     for target in targets:
-                        work.append((target, ()))
+                        work.append((target, (), ()))
                     break
                 tgt = _resolve_reg(b, path[:-1], ins.n)
                 if tgt is not None:
@@ -467,18 +547,27 @@ def _trace(b: Binary, fn: Function, data: dict[int, int],
                     fn.unresolved.append((addr, "jmp"))
                 break
             if m == "braf":
-                jt = _jump_table(b, path[:-1], ins)
+                dest = _literal_braf(b, path[:-1], ins)
+                if dest is not None and dest != addr + 2 and not dest & 1 and \
+                        b.instr(dest) is not None and not is_data(dest):
+                    fn.braf_targets[addr] = [dest]
+                    work.append((dest, (), ()))
+                    break
+                jt = _jump_table(b, path[:-1], ins, earlier)
                 if jt is None:
                     fn.unresolved.append((addr, "braf"))
                     break
                 table, count, size, targets = jt
+                if any(t & 1 or b.instr(t) is None or is_data(t) or table <= t < table + size * count
+                       for t in targets):
+                    fn.unresolved.append((addr, "braf"))
+                    break
                 fn.tables.append((table, count, size))
                 fn.braf_targets[addr] = targets
                 for k in range(count):
                     local[table + k * size] = size
                 for t in targets:
-                    if b.contains(t) and not t & 1:
-                        work.append((t, ()))
+                    work.append((t, (), ()))
                 break
             break
 

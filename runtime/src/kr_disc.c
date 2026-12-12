@@ -88,7 +88,7 @@ enum {
     CMD_SEEK = 27, CMD_STOP = 33, CMD_GETSCD = 34, CMD_GETSES = 35,
 };
 
-static struct request { uint32_t id; int32_t result; uint32_t status[4]; } requests[16];
+static struct request { uint32_t id; int32_t result; uint32_t status[4]; } active;
 static uint32_t next_id = 1;
 static uint32_t sector_mode[4] = {0, 0x2000, 0x400, 2048};
 
@@ -174,12 +174,6 @@ static int32_t run_command(kr_ctx *c, uint32_t cmd, uint32_t params, uint32_t st
     return FAILED;
 }
 
-static struct request *find(uint32_t id) {
-    for (int i = 0; i < 16; i++)
-        if (requests[i].id == id) return &requests[i];
-    return NULL;
-}
-
 /* Returns 1 if handled. */
 int kr_gdrom_call(kr_ctx *c) {
     if (c->r[6] == 0xFFFFFFFFu) {                     /* miscellaneous group */
@@ -193,22 +187,33 @@ int kr_gdrom_call(kr_ctx *c) {
     if (log_gdrom) fprintf(stderr, "gdrom: call %u r4=%08x r5=%08x\n", c->r[7], c->r[4], c->r[5]);
     switch (c->r[7]) {
     case 0: {                                         /* send a command: r4 command, r5 parameters */
-        struct request *rq = &requests[next_id % 16];
-        rq->id = next_id++;
-        rq->result = run_command(c, c->r[4], c->r[5], rq->status);
-        c->r[0] = rq->id;
+        /* The observed host keeps just one request handle. A subcode poll
+         * must not displace a DMA read with an uncollected result. */
+        if (active.id) {
+            if (log_gdrom) fprintf(stderr, "gdrom: busy id %u, declined command %u\n", active.id, c->r[4]);
+            c->r[0] = 0;
+            return 1;
+        }
+        active.id = next_id++;
+        if (!next_id) next_id = 1;                     /* zero means not accepted */
+        active.result = run_command(c, c->r[4], c->r[5], active.status);
+        c->r[0] = active.id;
         return 1;
     }
-    case 1: {                                         /* check a command: r4 id, r5 status[4] */
-        struct request *rq = find(c->r[4]);
-        if (!rq) { c->r[0] = NO_ACTIVE; return 1; }
-        for (uint32_t i = 0; i < 4; i++) kr_write32(c, c->r[5] + 4 * i, rq->status[i]);
-        c->r[0] = (uint32_t)rq->result;
+    case 1: {                                         /* collect a result exactly once */
+        if (!active.id || c->r[4] != active.id) { c->r[0] = NO_ACTIVE; return 1; }
+        if (c->r[5])
+            for (uint32_t i = 0; i < 4; i++) kr_write32(c, c->r[5] + 4 * i, active.status[i]);
+        c->r[0] = (uint32_t)active.result;
+        active.id = 0;
         return 1;
     }
-    case 2:                                           /* run the command server: nothing pending */
+    case 2:                                           /* run the command server */
+        c->r[0] = 0;
+        return 1;
     case 3:                                           /* initialise */
     case 9:                                           /* reset */
+        active.id = 0;
         c->r[0] = 0;
         return 1;
     case 4:                                           /* drive status: r4 status[2] */
@@ -217,8 +222,8 @@ int kr_gdrom_call(kr_ctx *c) {
         c->r[0] = 0;
         return 1;
     case 8: {                                         /* abort a command */
-        struct request *rq = find(c->r[4]);
-        if (rq) rq->id = 0;
+        if (!active.id || active.id != c->r[4]) { c->r[0] = 1; return 1; }
+        active.id = 0;
         c->r[0] = 0;
         return 1;
     }
