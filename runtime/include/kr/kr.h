@@ -76,11 +76,11 @@ extern uint32_t kr_trace_pos;
  * slow path compares full addresses, including collisions in the index. */
 #define KR_WATCH_BUCKET(a) (((a) >> 1) & 8191u)
 extern uint8_t kr_watch_heads[8192];
-void kr_trace_hit(uint32_t address, uint32_t pr);
+void kr_trace_hit(uint32_t address, const kr_ctx *c);
 void kr_trace_devices(void);
 void kr_trace_sq_summary(void);
 #define KR_TRACE_ENTRY(a) do { kr_trace_ring[(kr_trace_pos++) & 255u] = (a); \
-    if (kr_watch_heads[KR_WATCH_BUCKET(a)]) kr_trace_hit((a), c->pr); } while (0)
+    if (kr_watch_heads[KR_WATCH_BUCKET(a)]) kr_trace_hit((a), c); } while (0)
 #else
 #define KR_TRACE_ENTRY(a) ((void)0)
 #endif

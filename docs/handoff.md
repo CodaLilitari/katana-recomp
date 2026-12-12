@@ -42,7 +42,7 @@ Andrei started [demolition-dc-recomp](https://github.com/CodaLilitari/demolition
 
 ### Build and validation
 
-Follow [the headless guide](headless.md). It keeps generated code outside the checkout, limits compiler concurrency and sets an external deadline. Use `KR_CYCLES` for a comparable stop across machines and `KR_WATCH` for function hits. The default wall-clock timeout is only a diagnostic guard.
+Follow [the headless guide](headless.md). It keeps generated code outside the checkout, limits compiler concurrency and sets an external deadline. Use `KR_CYCLES` for a comparable stop across machines and `KR_WATCH` for function hits. `KR_WATCH_ARGS` adds a bounded per-function sample of R4 through R7 and PR. Rebuild all trace objects after the watch hook change. The default wall-clock timeout is only a diagnostic guard.
 
 On 12 December 2026 the disc-free checks passed with `python -B -m unittest discover tests` and `python -B tools/test_runtime.py`. The latter covers nine C11 suites. All nine also passed with GCC AddressSanitizer and UndefinedBehaviorSanitizer. A US V1.001 scan found 4,480 functions and resolved all 192 distinct relative branch sites it reached. Two undecodable marks and unresolved register-indirect calls and jumps remain.
 

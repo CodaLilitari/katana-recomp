@@ -31,7 +31,7 @@ Output from `sh4scan`, `hwscan` and `strxref` describes a game's code: keep it l
 
 ## Runtime checks
 
-Use [the headless build guide](docs/headless.md) to build outside a checkout, repeat input with `KR_MAPLE_SCRIPT`, stop at `KR_CYCLES` and count selected functions with `KR_WATCH`.
+Use [the headless build guide](docs/headless.md) to build outside a checkout, repeat input with `KR_MAPLE_SCRIPT`, stop at `KR_CYCLES` and count selected functions with `KR_WATCH`. Add `KR_WATCH_ARGS` for a bounded sample of entry registers.
 
 See [graphics tracing](docs/graphics-trace.md) for the SH-4 operand cache RAM map, store-queue destinations and polygon parameter checks.
 

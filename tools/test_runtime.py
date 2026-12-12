@@ -41,6 +41,18 @@ def check_trace(exe, tmp, env):
                    KR_WATCH=watches, KR_CYCLES="10000")
     if output != check(0, KR_WATCH=watches, KR_CYCLES="10000"):
         raise RuntimeError("non-reproducible cycle stop")
+    if "katana-recomp: args " in output:
+        raise RuntimeError("unexpected argument trace")
+    first = ("args 8c014000 hit=1 cycle=24 pr=8c01000c "
+             "r4=ffffffff r5=00000005 r6=80000001 r7=00000007")
+    second = "args 8c014000 hit=2 cycle=48 pr=8c010020 r4=12345678"
+    limited = check(0, first, "watch 8c014000 hits=2", KR_WATCH=watches,
+                    KR_CYCLES="10000", KR_WATCH_ARGS="1")
+    if limited.count("katana-recomp: args ") != 2 or second in limited:
+        raise RuntimeError("argument limit must apply separately to each watch")
+    check(0, first, second, KR_WATCH=watches, KR_CYCLES="10000", KR_WATCH_ARGS="64")
+    for invalid in ("-1", "2.0", "65", "18446744073709551616"):
+        check(2, "invalid KR_WATCH_ARGS", KR_WATCH_ARGS=invalid)
     check(0, "ta_blocks=28 render_requests=0",
           "ta polygons=2 sprites=2 modifiers=2 textured=3 vertices=6 strips=2 lists=1,1,1,0,1",
           "ta orphans=1 invalid_lists=1 partial=2 reserved=1 nonfinite_xyz=1 short_strips=1 pending=1",

@@ -80,8 +80,13 @@ static void start(kr_ctx *c) {
     if (getenv("KR_FIXTURE_SQ")) sq_fixture(c);
     if (getenv("KR_FIXTURE_TA")) ta_fixture(c);
     KR_ENTER(0x8C010000u);
+    c->r[4] = 0xFFFFFFFFu;
+    c->r[5] = 5;
+    c->r[6] = 0x80000001u;
+    c->r[7] = 7;
     c->pr = 0x8C01000Cu;
     KR_ENTER(0x8C014000u);
+    c->r[4] = 0x12345678u;
     c->pr = 0x8C010020u;
     KR_ENTER(0x8C014000u);
     for (;;) KR_POLL(1024);

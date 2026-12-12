@@ -45,6 +45,7 @@ static struct {
     uint8_t next;
 } watches[MAX_WATCHES + 1];   /* index 0 terminates each bucket */
 static unsigned watch_count;
+static uint64_t watch_args;
 
 static int parse_watches(const char *p) {
     if (!p) return 1;
@@ -72,15 +73,21 @@ static int parse_watches(const char *p) {
     }
 }
 
-void kr_trace_hit(uint32_t address, uint32_t pr) {
+void kr_trace_hit(uint32_t address, const kr_ctx *c) {
     for (unsigned i = kr_watch_heads[KR_WATCH_BUCKET(address)]; i; i = watches[i].next) {
         if (watches[i].address != address) continue;
         if (watches[i].count++ == 0) {
             watches[i].first = kr_cycles;
-            watches[i].first_pr = pr;
+            watches[i].first_pr = c->pr;
         }
         watches[i].last = kr_cycles;
-        watches[i].last_pr = pr;
+        watches[i].last_pr = c->pr;
+        if (watches[i].count <= watch_args) {
+            fprintf(stderr, "katana-recomp: args %08x hit=%llu cycle=%llu pr=%08x "
+                    "r4=%08x r5=%08x r6=%08x r7=%08x\n", address,
+                    (unsigned long long)watches[i].count, (unsigned long long)kr_cycles,
+                    c->pr, c->r[4], c->r[5], c->r[6], c->r[7]);
+        }
         return;
     }
 }
@@ -160,6 +167,10 @@ int main(int argc, char **argv) {
     if (!parse_limit(getenv("KR_TIMEOUT"), UINT32_MAX, &seconds) ||
         !parse_limit(getenv("KR_CYCLES"), UINT64_MAX, &cycle_target)) {
         fprintf(stderr, "katana-recomp: invalid KR_TIMEOUT or KR_CYCLES (unsigned decimal expected)\n");
+        return 2;
+    }
+    if (!parse_limit(getenv("KR_WATCH_ARGS"), 64, &watch_args)) {
+        fprintf(stderr, "katana-recomp: invalid KR_WATCH_ARGS (expected 0 through 64)\n");
         return 2;
     }
     if (!parse_watches(getenv("KR_WATCH"))) {

@@ -43,11 +43,20 @@ Trace builds provide the following controls. They use virtual time for input and
 | --- | --- |
 | `KR_CYCLES` | Stop successfully at the first device event at or beyond this unsigned decimal cycle number. Zero or unset disables it. The stop can overshoot the requested number. |
 | `KR_WATCH` | Comma-separated guest function entries, each eight hexadecimal digits with no prefix. Up to 32 distinct even addresses. Reports counts, first and last cycle, and corresponding return addresses. |
+| `KR_WATCH_ARGS` | Decimal 0 to 64. Log the first N hits of each watched address with cycle, PR and hexadecimal R4 through R7. Zero or unset disables this output. |
 | `KR_MAPLE_SCRIPT` | [Timed port A button changes](maple.md). For example, `90:0008,96:0000` holds Start on frames 90 through 95. |
 | `KR_LOG_SQ` | When set, summarize [store-queue destinations](graphics-trace.md) by guest instruction and address window. Check the untracked count. |
 | `KR_LOG_GDROM` | When set with a disc, trace the drive calls and sector transfers to standard error. |
 | `KR_ABORT_ON_MENU` | When set, stop on a request to return to the console system menu or reset. This is separate from entering a game's menu. |
 
 A watch counts `KR_ENTER` before the entry's cycle increment. A continuation that bypasses the prologue does not count again. Equal bucket indices never combine two addresses. A count of zero means no entry was observed. The trace also counts completed YUV textures, 32-byte TA FIFO writes and render-start requests. See [the graphics counter reference](graphics-trace.md) for polygon, vertex, strip, list and error counts. None of these counters indicates that an image was displayed.
+
+To compare two callers, set `KR_WATCH` to the callee's entry and `KR_WATCH_ARGS=2`. The following synthetic example shows the second entry. The total count continues to grow beyond the sample limit.
+
+```text
+katana-recomp: args 8c014000 hit=2 cycle=48 pr=8c010020 r4=12345678 r5=00000005 r6=80000001 r7=00000007
+```
+
+R4 through R7 are the guest's live register words. Determine which ones are arguments from the call site. The trace never follows a pointer. Keep logs private because register values may contain input data. Recompile and relink older trace builds when updating the watch hook.
 
 A cycle target returns 0. Check the reported cycle, counts and input observations before interpreting it as progress. Bad watch lists or diagnostic limits return 2. Missing requested disc data at startup or a bad boot image returns 1. The headless fixture in `tests/test_trace.c` exercises two colliding entries, an unvisited entry, reproducibility and error handling through `tools/test_runtime.py`.
