@@ -19,6 +19,11 @@ typedef struct {
     uint32_t text_control, pal_ram_ctrl;
 } kr_texture_source;
 
+/* Dimensions of the largest readable level. Returns 0 for unsupported
+ * encodings. Does not check VRAM or palette contents. */
+int kr_texture_extent(uint32_t tsp, uint32_t tcw, uint32_t text_control,
+                      unsigned *width, unsigned *height);
+
 /* Read one integer texel at the largest level into 0xAARRGGBB. The TSP
  * instruction and texture control words belong to the same volume.
  * Returns 1 on success. Returns 0 without writing for unsupported layouts,

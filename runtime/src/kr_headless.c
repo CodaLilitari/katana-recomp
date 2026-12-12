@@ -164,7 +164,7 @@ static int parse_limit(const char *p, uint64_t max, uint64_t *value) {
     uint64_t n = 0;
     while (*p) {
         unsigned digit = (unsigned)(*p++ - '0');
-        if (digit > 9 || n > (max - digit) / 10u) return 0;
+        if (digit > 9 || digit > max || n > (max - digit) / 10u) return 0;
         n = n * 10u + digit;
     }
     *value = n;
@@ -235,6 +235,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "katana-recomp: invalid KR_TIMEOUT or KR_CYCLES (unsigned decimal expected)\n");
         return 2;
     }
+    uint64_t probes = 0;
+    if (!parse_limit(getenv("KR_TEX_PROBE"), 1, &probes)) {
+        fprintf(stderr, "katana-recomp: invalid KR_TEX_PROBE (expected 0 or 1)\n");
+        return 2;
+    }
+    kr_trace_probe_textures((int)probes);
     if (!parse_limit(getenv("KR_WATCH_ARGS"), 64, &watch_args)) {
         fprintf(stderr, "katana-recomp: invalid KR_WATCH_ARGS (expected 0 through 64)\n");
         return 2;

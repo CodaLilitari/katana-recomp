@@ -78,6 +78,7 @@ extern uint32_t kr_trace_pos;
 extern uint8_t kr_watch_heads[8192];
 void kr_trace_hit(uint32_t address, const kr_ctx *c);
 void kr_trace_devices(void);
+void kr_trace_probe_textures(int enable);
 void kr_trace_sq_summary(void);
 #define KR_TRACE_ENTRY(a) do { kr_trace_ring[(kr_trace_pos++) & 255u] = (a); \
     if (kr_watch_heads[KR_WATCH_BUCKET(a)]) kr_trace_hit((a), c); } while (0)

@@ -86,30 +86,47 @@ static uint32_t unpack(uint32_t value, unsigned format, int linear) {
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-int kr_texture_argb(const kr_texture_source *s, uint32_t tsp, uint32_t tcw,
-                    unsigned u, unsigned v, uint32_t *argb) {
-    if (!s || !s->vram || !argb) return 0;
-    unsigned base = (tcw & 0x1FFFFFu) << 3;
+static int linear_layout(uint32_t tcw, unsigned format) {
+    return format != 5 && format != 6 && (tcw & (1u << 26));
+}
+
+int kr_texture_extent(uint32_t tsp, uint32_t tcw, uint32_t text_control,
+                      unsigned *width, unsigned *height) {
+    if (!width || !height) return 0;
     unsigned format = (tcw >> 27) & 7u;
     if (format == 4) return 0;  /* Bump map */
     int palette = format == 5 || format == 6;
     int compressed = (tcw >> 30) & 1u;
-    int linear = !palette && (tcw & (1u << 26));
+    int linear = linear_layout(tcw, format);
     int mip = !linear && (tcw & (1u << 31));
     unsigned w = 8u << ((tsp >> 3) & 7u);
     unsigned h = mip ? w : 8u << (tsp & 7u);
     if (linear && (tcw & (1u << 25))) {
-        unsigned stride = (s->text_control & 31u) * 32u;
+        unsigned stride = (text_control & 31u) * 32u;
         if (!stride || stride > w) return 0;
         w = stride;
     }
+    if (compressed && (linear || palette || format == 3 || w != h)) return 0;
+    *width = w;
+    *height = h;
+    return 1;
+}
+
+int kr_texture_argb(const kr_texture_source *s, uint32_t tsp, uint32_t tcw,
+                    unsigned u, unsigned v, uint32_t *argb) {
+    unsigned w, h;
+    if (!s || !s->vram || !argb || !kr_texture_extent(tsp, tcw, s->text_control, &w, &h)) return 0;
     if (u >= w || v >= h) return 0;
+    unsigned base = (tcw & 0x1FFFFFu) << 3;
+    unsigned format = (tcw >> 27) & 7u;
+    int linear = linear_layout(tcw, format);
+    int mip = !linear && (tcw & (1u << 31));
+    int compressed = (tcw >> 30) & 1u;
 
     /* At most 1024 x 1024 texels. For a mipmapped square, sum the
      * smaller levels and their initial padding in the layout's units
      * (System Architecture p. 148). All offsets fit in 32 bits. */
     if (compressed) {
-        if (linear || palette || format == 3 || w != h) return 0;
         unsigned index = twiddle(u >> 1, v >> 1, w >> 1, h >> 1);
         unsigned start = mip ? (w * w + 8u) / 12u : 0;
         unsigned code;
@@ -119,7 +136,7 @@ int kr_texture_argb(const kr_texture_source *s, uint32_t tsp, uint32_t tcw,
         unsigned index = linear ? v * w + u : twiddle(u, v, w, h);
         if (mip) index += (w * w + 8u) / 3u;
         if (format == 3) return yuv_pair(s, base, index, linear, argb);
-        if (palette) {
+        if (format == 5 || format == 6) {
             unsigned packed;
             int four = format == 5;
             if (!s->palette || !read_byte(s, base + (four ? index >> 1 : index), &packed)) return 0;

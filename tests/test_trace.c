@@ -121,6 +121,31 @@ static void texture_fixture(kr_ctx *c) {
     header(c, 0x800000E8u, 0xFFFFFFFFu, 0xFFFFFFFFu);
 }
 
+static void probe_fixture(kr_ctx *c) {
+    kr_write32(c, 0xFF000038u, 0x10);
+    kr_write32(c, 0xFF00003Cu, 0x10);
+    kr_write32(c, 0x005F8108u, 3); /* 8888 palette */
+    kr_write32(c, 0x005F9004u, 0xFF112233u);
+    kr_write32(c, 0xA4000000u, 1); /* first palette index */
+    /* Same 8x8 palette twice, changing only palette RAM in between. */
+    header(c, 0x80000008u, 0x30000000u, 0);
+    kr_write32(c, 0x005F9004u, 0);
+    header(c, 0x80000008u, 0x30000000u, 0);
+    /* Secondary slot needs its own size. A 16x16 RGB texture at
+     * 0x7FFF80 has a readable first texel but runs beyond VRAM. */
+    kr_write32(c, SQ0 + 16, 9u);
+    header(c, 0x800000E8u, 0x20000000u, 0x000FFFF0u);
+    second_half(c, 0);
+    /* Programmed stride is unavailable at zero. Then set 32 texels. */
+    kr_write32(c, SQ0 + 8, 0x12u);
+    header(c, 0x80000008u, 0x06000000u, 0);
+    kr_write32(c, 0x005F80E4u, 1);
+    header(c, 0x80000008u, 0x06000000u, 0);
+    send_block(c, 0, 0);
+    assert(kr_read32(c, 0xA4000000u) == 1);
+    assert(kr_read32(c, 0x005F9004u) == 0);
+}
+
 static void xy_fixture(kr_ctx *c) {
     kr_write32(c, 0xFF000038u, 0x10);
     send_block(c, 0x80000000u, 0);
@@ -227,6 +252,7 @@ static void start(kr_ctx *c) {
     if (getenv("KR_FIXTURE_SQ")) sq_fixture(c);
     if (getenv("KR_FIXTURE_TA")) ta_fixture(c);
     if (getenv("KR_FIXTURE_TEXTURE")) texture_fixture(c);
+    if (getenv("KR_FIXTURE_PROBE")) probe_fixture(c);
     if (getenv("KR_FIXTURE_XY")) xy_fixture(c);
     if (getenv("KR_FIXTURE_GEOMETRY")) geometry_fixture(c);
     KR_ENTER(0x8C010000u);

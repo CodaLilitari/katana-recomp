@@ -46,6 +46,7 @@ Trace builds provide the following controls. They use virtual time for input and
 | `KR_WATCH_ARGS` | Decimal 0 to 64. Log the first N hits of each watched address with cycle, PR and hexadecimal R4 through R7. Zero or unset disables this output. |
 | `KR_WATCH_VEC` | At a watched entry, sample three aligned words from main RAM at an absolute address or R4 plus an offset. See below. Disabled by default. |
 | `KR_MAPLE_SCRIPT` | [Timed port A button changes](maple.md). For example, `90:0008,96:0000` holds Start on frames 90 through 95. |
+| `KR_TEX_PROBE` | Set to `1` for [three point reads per texture reference](texture-points.md#probe-live-memory). The default `0` skips these reads. |
 | `KR_LOG_SQ` | When set, summarize [store-queue destinations](graphics-trace.md) by guest instruction and address window. Check the untracked count. |
 | `KR_LOG_GDROM` | When set with a disc, trace the drive calls and sector transfers to standard error. |
 | `KR_ABORT_ON_MENU` | When set, stop on a request to return to the console system menu or reset. This is separate from entering a game's menu. |

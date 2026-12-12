@@ -21,7 +21,7 @@ SUITES = {
     "fsca": CORE,
     "disc_audio": CORE,
     "resume": CORE,
-    "trace": (*CORE, "headless"),
+    "trace": (*CORE, "texture", "headless"),
 }
 
 
@@ -87,6 +87,13 @@ def check_trace(exe, tmp, env):
           "ta orphans=0 invalid_lists=0 partial=1 reserved=0 nonfinite_xyz=0 short_strips=0 pending=1",
           "ta textures slots=8 secondary=3 bases=5 high=1 linear=2 stride=1 mip=2 vq=2 invalid_dual=1 "
           "formats=1,1,1,1,1,1,1,1", KR_CYCLES="10000", KR_FIXTURE_TEXTURE="1")
+    for invalid in ("", "-1", "2", "9", "10", "on"):
+        check(2, "invalid KR_TEX_PROBE", KR_TEX_PROBE=invalid)
+    for options in ({}, {"KR_TEX_PROBE": "0"}):
+        if "ta probe " in check(0, KR_CYCLES="10000", KR_FIXTURE_PROBE="1", **options):
+            raise RuntimeError("unexpected texture reads")
+    check(0, "ta probe sampled=3 differing=2 unsupported=2 unavailable=1",
+          KR_CYCLES="10000", KR_TEX_PROBE="1", KR_FIXTURE_PROBE="1")
     if "sq pc=" in check(0, KR_CYCLES="10000", KR_FIXTURE_SQ="1"):
         raise RuntimeError("unexpected store queue logging")
     check(0, "sq pc=8c011000 low=0c000000 high=0c000040 q0=2 q1=2",

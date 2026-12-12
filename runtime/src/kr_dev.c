@@ -20,6 +20,7 @@
 #include "kr/kr.h"
 #include "kr/kr_aica.h"
 #include "kr/kr_maple.h"
+#include "kr/kr_texture.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -76,6 +77,9 @@ uint32_t kr_vram64_to_32(uint32_t off);
 #define PVR_ID 0x005F8000u
 #define PVR_REVISION 0x005F8004u
 #define PVR_STARTRENDER 0x005F8014u
+#define PVR_TEXT_CONTROL 0x005F80E4u
+#define PVR_PAL_RAM_CTRL 0x005F8108u
+#define PVR_PALETTE_RAM 0x005F9000u
 #define PVR_SPG_STATUS 0x005F810Cu
 #define TA_YUV_TEX_BASE 0x005F8148u
 #define TA_YUV_TEX_CTRL 0x005F814Cu
@@ -263,7 +267,7 @@ static struct {
     uint64_t polygons, sprites, modifiers, textured, vertices, lists[5];
     uint64_t orphans, invalid, partial, reserved, nonfinite, strips, short_strips;
     uint64_t polygon_vertices, short_one, interrupted, dropped, triangles, nonfinite_triangles, zero_area, repeated;
-    uint32_t first_word, tcw[2];
+    uint32_t first_word, tsp[2], tcw[2];
     int has_vertices, polygon;
 } stats;
 
@@ -281,7 +285,40 @@ static struct {
     uint8_t seen[1u << 18];
 } textures;
 
-static void trace_texture(uint32_t tcw) {
+/* A probe is a read of existing storage at header completion. It cannot
+ * establish what the hardware would sample at render time. No texel
+ * values, addresses or hashes are emitted. */
+static struct {
+    int enabled;
+    uint64_t sampled, differing, unsupported, unavailable;
+} probe;
+
+void kr_trace_probe_textures(int enable) { probe.enabled = enable; }
+
+static void probe_texture(uint32_t tsp, uint32_t tcw) {
+    kr_texture_source source = {
+        .vram = kr_vram_ptr(), .vram_size = 8u << 20,
+        .palette = kr_holly_ptr(PVR_PALETTE_RAM), .palette_entries = 1024,
+        .text_control = reg(PVR_TEXT_CONTROL), .pal_ram_ctrl = reg(PVR_PAL_RAM_CTRL)
+    };
+    unsigned w, h;
+    if (!kr_texture_extent(tsp, tcw, source.text_control, &w, &h)) {
+        probe.unsupported++;
+        return;
+    }
+    uint32_t a, b, c;
+    if (!kr_texture_argb(&source, tsp, tcw, 0, 0, &a) ||
+        !kr_texture_argb(&source, tsp, tcw, w / 2, h / 2, &b) ||
+        !kr_texture_argb(&source, tsp, tcw, w - 1, h - 1, &c)) {
+        probe.unavailable++;
+        return;
+    }
+    probe.sampled++;
+    if (a != b || a != c) probe.differing++;
+}
+
+static void trace_texture(uint32_t tsp, uint32_t tcw) {
+    if (probe.enabled) probe_texture(tsp, tcw);
     uint32_t base = tcw & 0x1FFFFFu;
     uint8_t *byte = &textures.seen[base >> 3];
     uint8_t mask = (uint8_t)(1u << (base & 7u));
@@ -337,6 +374,10 @@ static void trace_ta_summary(void) {
     for (unsigned i = 0; i < 8; i++)
         fprintf(stderr, "%s%llu", i ? "," : "", (unsigned long long)textures.formats[i]);
     fputc('\n', stderr);
+    if (probe.enabled)
+        fprintf(stderr, "katana-recomp: ta probe sampled=%llu differing=%llu unsupported=%llu unavailable=%llu\n",
+                (unsigned long long)probe.sampled, (unsigned long long)probe.differing,
+                (unsigned long long)probe.unsupported, (unsigned long long)probe.unavailable);
 }
 
 /* See System Architecture sections 3.7.4.3 and 3.7.6.1. Only an explicit
@@ -401,7 +442,7 @@ static void trace_parameter(void) {
         else { stats.polygons++; stats.polygon = 1; }
         if (pcw & 8u) {
             stats.textured++;
-            trace_texture(stats.tcw[0]);
+            trace_texture(stats.tsp[0], stats.tcw[0]);
             /* Sprites have an offset color in the second slot. For
              * polygons, two-volume mode needs shadow and excludes
              * floating-point color. Do not guess a second TCW there. */
@@ -410,7 +451,7 @@ static void trace_parameter(void) {
                     textures.invalid_dual++;
                 } else {
                     textures.secondary++;
-                    trace_texture(stats.tcw[1]);
+                    trace_texture(stats.tsp[1], stats.tcw[1]);
                 }
             }
         }
@@ -451,7 +492,9 @@ void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
 #ifdef KR_TRACE
     stats.first_word = pcw;
     if ((pcw >> 29 == 4 || pcw >> 29 == 5) && (pcw & 8u)) {
+        stats.tsp[0] = d[2];
         stats.tcw[0] = d[3];
+        stats.tsp[1] = d[4];
         stats.tcw[1] = d[5];
     }
     if (pcw >> 29 == 7 && stats.polygon) {

@@ -90,7 +90,7 @@ Run `python -B tools/test_runtime.py` to check the emitted counts.
 ### Texture references
 
 The `ta textures` line describes references in completed global parameters.
-No texture bytes or addresses are printed. These counts include headers
+No texture bytes or addresses are printed. For optional sample counts see [probing live memory](texture-points.md#probe-live-memory). These counts include headers
 that never receive a vertex. Repeated headers count again.
 
 * `slots` counts one texture control word (TCW) per textured polygon or

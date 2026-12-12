@@ -86,6 +86,33 @@ neighbors and the next row from the converted YUV422 buffer. For the
 first pair, U is 0, V is 64, and the two Y values are 128 and 129. The
 expected outputs are `0xFF28D800` and `0xFF29D900`.
 
-The [texture trace](graphics-trace.md#texture-references) counts submitted
-descriptors separately. It does not sample memory or claim that a game
-uses those colors on screen.
+## Probe live memory
+
+The [descriptor trace](graphics-trace.md#texture-references) runs without
+reading texture memory by default. Set `KR_TEX_PROBE=1` to add three
+point reads per slot when the header is complete. The coordinates are
+`(0, 0)`, `(width / 2, height / 2)` and `(width - 1, height - 1)`.
+The dimensions come from `kr_texture_extent`. Linear stride and the
+square mip rule apply before choosing the sample points.
+
+The probe reads the same VRAM buffer as the runtime and consults
+`TEXT_CONTROL`, `PAL_RAM_CTRL` and palette RAM at the addresses in the
+[register map, p. 101](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=101).
+It does not change guest memory or print texel values.
+
+| Counter | Meaning |
+| --- | --- |
+| `sampled` | All three reads succeeded |
+| `differing` | Sampled slots with at least two different ARGB results |
+| `unsupported` | The descriptor cannot be handled by this reader |
+| `unavailable` | At least one read failed for an otherwise supported layout |
+
+Expect `sampled + unsupported + unavailable` to equal `slots`.
+A uniform result at three points says nothing about the rest of a
+texture. Memory may change between submission and rendering. The probe
+does not establish that a texture upload finished, a coordinate was
+used by a triangle or the displayed color is correct.
+
+[The trace fixture](../tests/test_trace.c) changes a palette entry between
+two identical headers, checks a second volume extending beyond VRAM,
+and changes the stride register before reusing a descriptor.
