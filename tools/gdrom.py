@@ -191,17 +191,49 @@ class GdiImage(_Image):
         base = os.path.dirname(os.path.abspath(path))
         with open(path, "r", encoding="latin-1") as f:
             lines = [ln.strip() for ln in f if ln.strip()]
-        count = int(lines[0])
+        try:
+            count = int(lines[0])
+        except (IndexError, ValueError) as exc:
+            raise GdRomError("invalid GDI track count") from exc
+        if not 1 <= count <= 99 or len(lines) != count + 1:
+            raise GdRomError("invalid GDI track count")
         self.tracks = []
         self._files: dict[int, object] = {}
-        for ln in lines[1:1 + count]:
-            parts = _split_gdi_line(ln)
-            number, lba, ctrl, size, name, offset = (int(parts[0]), int(parts[1]), int(parts[2]),
-                                                     int(parts[3]), parts[4], int(parts[5]))
+        by_file: dict[str, list[TrackSpan]] = {}
+        for i, ln in enumerate(lines[1:], 1):
+            try:
+                n, start, control, width, name, pos = _split_gdi_line(ln)
+                number, lba, ctrl, size, offset = map(int, (n, start, control, width, pos))
+            except ValueError as exc:
+                raise GdRomError(f"invalid GDI track entry {i}") from exc
+            if not 1 <= number <= 99 or (self.tracks and number <= self.tracks[-1].number):
+                raise GdRomError(f"invalid or unordered GDI track number {number}")
+            if size not in (2048, 2352) or offset < 0 or lba < 0 or not 0 <= ctrl <= 15:
+                raise GdRomError(f"invalid GDI parameters for track {number}")
+            if not (ctrl & 4) and size != 2352:
+                raise GdRomError(f"audio track {number} requires 2352-byte sectors")
             track_path = os.path.join(base, name)
-            frames = (os.path.getsize(track_path) - offset) // size
-            self.tracks.append(TrackSpan(number, lba, frames, not (ctrl & 4), path=track_path,
-                                         sector_size=size, file_offset=offset))
+            track = TrackSpan(number, lba, 0, not (ctrl & 4), path=track_path,
+                              sector_size=size, file_offset=offset)
+            self.tracks.append(track)
+            by_file.setdefault(os.path.normcase(os.path.realpath(track_path)), []).append(track)
+
+        # A shared file can switch sector widths. Bound each byte range by the
+        # next offset in that file before converting to physical sector counts.
+        for spans in by_file.values():
+            end = os.path.getsize(spans[0].path)
+            for track in sorted(spans, key=lambda t: t.file_offset, reverse=True):
+                track.frames, remainder = divmod(end - track.file_offset, track.sector_size)
+                if track.frames <= 0 or remainder:
+                    raise GdRomError(f"empty or partial GDI track {track.number}")
+                stop = track.lba + track.frames
+                # Match the 24-bit FAD and density limits in kr_disc.c.
+                if stop + 150 > 0xFFFFFF or track.lba < HD_AREA_LBA < stop:
+                    raise GdRomError(f"invalid GDI track range for track {track.number}")
+                end = track.file_offset
+        for prev, track in zip(self.tracks, self.tracks[1:]):
+            if track.lba < prev.lba + prev.frames:
+                raise GdRomError(f"overlapping GDI tracks {prev.number} and {track.number}")
 
     def close(self) -> None:
         for f in self._files.values():
@@ -213,7 +245,10 @@ class GdiImage(_Image):
         if f is None:
             f = self._files[t.number] = open(t.path, "rb")
         f.seek(t.file_offset + (lba - t.lba) * t.sector_size)
-        return f.read(t.sector_size)
+        data = f.read(t.sector_size)
+        if len(data) != t.sector_size:
+            raise GdRomError(f"truncated GDI track {t.number} at LBA {lba}")
+        return data
 
 
 def _split_gdi_line(line: str) -> list[str]:
@@ -227,6 +262,8 @@ def _split_gdi_line(line: str) -> list[str]:
                 cur = ""
         else:
             cur += ch
+    if quoted:
+        raise GdRomError("unterminated quoted GDI filename")
     if cur:
         out.append(cur)
     return out

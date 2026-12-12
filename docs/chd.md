@@ -90,3 +90,29 @@ decoder test checks the full hunk and user bytes and rejects a damaged FLAC
 frame. It skips if no library is available. The CHD CRC failure, truncated or
 oversized subcode, missing or incompatible library, strict export, fallback
 and output path tests run without a disc or libFLAC.
+
+## GDI track boundaries
+
+See the [GDI field reference](https://dreamcast.wiki/GDI_format) for the
+usual one-file-per-track layout with zero offsets. Katana also accepts
+nonzero byte offsets and shared files as an extension. Audio tracks
+require 2352-byte sectors. As in the [runtime](../runtime/src/kr_disc.c),
+a track must fit in 24-bit frame addresses and stay on one side of the
+density boundary at LBA 45000.
+
+Use a trusted GDI descriptor and its track files. The descriptor supplies the
+input paths, which can point outside its directory. Quote filenames with spaces.
+
+For Mode 1 data tracks, the GDI reader accepts 2048-byte user sectors and
+2352-byte raw sectors. The `tracks` command exports 2048 user bytes per sector
+and lists audio tracks in `disc.toc`. Gaps between track LBAs are allowed.
+
+Each GDI offset is a byte position in its backing file. If tracks share a
+file, the next higher offset in that file ends the current track. The last
+track in each file runs to its end. Each span must contain a positive whole
+number of sectors at that track's declared width. The reader rejects duplicate
+or unordered track numbers, overlapping LBA ranges and short sector reads.
+
+[Synthetic GDI checks](../tests/test_gdi.py) cover shared and separate files,
+mixed sector widths, audio, gaps and truncation. Run them from the Katana root
+with `python -B -m unittest discover -s tests -p "test_gdi.py" -v`.

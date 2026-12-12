@@ -15,7 +15,7 @@ A clean-room toolkit for native PC ports of Sega Dreamcast games built on Sega's
 
 ## Tools so far
 
-Use Python 3.10+ and fresh destinations outside the checkout. The tools open game images read-only. Only `cdfl` hunks require [a local libFLAC library](docs/chd.md).
+Use Python 3.10+ and fresh destinations outside the checkout. The tools open game images read-only. Use trusted [GDI descriptors](docs/chd.md#gdi-track-boundaries) because they supply local track paths. Only `cdfl` hunks require [a local libFLAC library](docs/chd.md).
 
 ```
 python tools/dcdisc.py identify game.chd [--known path/to/known-files.json]
