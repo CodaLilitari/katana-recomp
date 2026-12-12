@@ -166,15 +166,26 @@ class _Image:
 class ChdImage(_Image):
     def __init__(self, path: str):
         self.chd = ChdFile(path)
-        if not any(t.gdrom for t in self.chd.tracks):
-            raise GdRomError("CHD does not describe a GD-ROM (no CHGD track metadata)")
+        try:
+            self._load_tracks()
+        except BaseException:
+            self.chd.close()
+            raise
+
+    def _load_tracks(self) -> None:
+        if not self.chd.tracks or not all(t.gdrom for t in self.chd.tracks):
+            raise GdRomError("GD-ROM CHD requires CHGD metadata for every track")
         self.tracks = []
         lba = 0
         for t in self.chd.tracks:
+            if t.type not in ("MODE1", "MODE1_RAW", "AUDIO"):
+                raise GdRomError(f"unsupported CHD track {t.number} type {t.type!r}")
             # FRAMES includes the PAD frames chdman stores to fill the gaps
             # between tracks, so physical LBAs run on without the 4-frame padding.
+            # MODE1 begins with the user bytes. Only MODE1_RAW has a 16-byte header.
             self.tracks.append(TrackSpan(t.number, lba, t.frames, t.is_audio,
-                                         chd_first_frame=t.chd_first_frame))
+                                         chd_first_frame=t.chd_first_frame,
+                                         sector_size=SECTOR if t.type == "MODE1" else 2352))
             lba += t.frames
 
     def close(self) -> None:
@@ -183,7 +194,7 @@ class ChdImage(_Image):
     def read_raw_sector(self, lba: int) -> bytes:
         t = self.track_for_lba(lba)
         frame = self.chd.read_frame(t.chd_first_frame + (lba - t.lba))
-        return frame[:2352]
+        return frame[:t.sector_size]
 
 
 class GdiImage(_Image):

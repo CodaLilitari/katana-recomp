@@ -29,7 +29,7 @@ python -m unittest discover tests
 
 Output from `sh4scan`, `hwscan` and `strxref` describes a game's code: keep it local, except names and addresses.
 
-`tools/chd.py` reads CHD v5 images of GD-ROMs (`cdlz`, `cdzl` and `cdfl`). Use `tracks --require-cdfl` to prevent zero substitution when the library is missing. See [data-track exports and CRC checks](docs/chd.md). `tools/gdrom.py` maps LBAs for CHD and GDI images and reads IP.BIN and the ISO 9660 file system. `recomp/sh4/isa.py` decodes the whole SH-4 instruction set, and `recomp/sh4/analysis.py` finds functions, literal pools and jump tables.
+`tools/chd.py` reads CHD v5 images of GD-ROMs (`cdlz`, `cdzl` and `cdfl`). The GD-ROM reader handles cooked `MODE1`, raw `MODE1_RAW` and `AUDIO` tracks. Use `tracks --require-cdfl` to prevent zero substitution when the library is missing. See [data-track exports and CRC checks](docs/chd.md). `tools/gdrom.py` maps LBAs for CHD and GDI images and reads IP.BIN and the ISO 9660 file system. `recomp/sh4/isa.py` decodes the whole SH-4 instruction set, and `recomp/sh4/analysis.py` finds functions, literal pools and jump tables.
 
 ## Runtime checks
 

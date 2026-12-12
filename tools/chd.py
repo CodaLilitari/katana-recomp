@@ -358,15 +358,27 @@ class ChdFile:
     def __init__(self, path: str):
         self.path = path
         self.f = open(path, "rb")
+        try:
+            self._load()
+        except BaseException:
+            self.f.close()
+            raise
+
+    def _load(self) -> None:
         hdr = self.f.read(124)
         if hdr[:8] != b"MComprHD":
             raise ChdError("not a CHD file")
+        if len(hdr) != 124:
+            raise ChdError("truncated CHD header")
         length, version = struct.unpack(">II", hdr[8:16])
         if version != 5:
             raise ChdError(f"CHD version {version} not supported (need v5)")
         self.compressors = [hdr[16 + 4 * i:20 + 4 * i].decode("latin-1") for i in range(4)]
         (self.logical_bytes, self.map_offset, self.meta_offset) = struct.unpack(">QQQ", hdr[32:56])
         self.hunk_bytes, self.unit_bytes = struct.unpack(">II", hdr[56:64])
+        if (self.unit_bytes != CD_FRAME or not self.hunk_bytes or self.hunk_bytes % CD_FRAME or
+                not self.logical_bytes or self.logical_bytes % CD_FRAME):
+            raise ChdError("invalid CHD CD frame geometry")
         self.raw_sha1 = hdr[64:84].hex()
         self.sha1 = hdr[84:104].hex()
         self.parent_sha1 = hdr[104:124].hex()
@@ -465,14 +477,24 @@ class ChdFile:
         entries = []
         offset = self.meta_offset
         seen = set()
-        while offset and offset not in seen:
+        end = self.f.seek(0, os.SEEK_END)
+        while offset:
+            if offset in seen:
+                raise ChdError("cyclic CHD metadata chain")
+            if not 124 <= offset <= end - 16:
+                raise ChdError("CHD metadata header outside file")
             seen.add(offset)
             self.f.seek(offset)
             raw = self.f.read(16)
+            if len(raw) != 16:
+                raise ChdError("truncated CHD metadata header")
             tag = raw[0:4].decode("latin-1")
             length = int.from_bytes(raw[5:8], "big")
             nxt = struct.unpack(">Q", raw[8:16])[0]
-            entries.append((tag, self.f.read(length)))
+            data = self.f.read(length)
+            if len(data) != length:
+                raise ChdError("truncated CHD metadata record")
+            entries.append((tag, data))
             offset = nxt
         return entries
 
@@ -483,23 +505,38 @@ class ChdFile:
             if tag not in ("CHGD", "CHT2", "CHTR"):
                 continue
             text = data.rstrip(b"\0").decode("latin-1")
-            fields = dict(item.split(":", 1) for item in text.split() if ":" in item)
-            frames = int(fields.get("FRAMES", 0))
-            track = Track(
-                number=int(fields["TRACK"]),
-                type=fields.get("TYPE", "?"),
-                frames=frames,
-                pad=int(fields.get("PAD", 0)),
-                pregap=int(fields.get("PREGAP", 0)),
-                pgtype=fields.get("PGTYPE", ""),
-                postgap=int(fields.get("POSTGAP", 0)),
-                chd_first_frame=chd_frame,
-                gdrom=(tag == "CHGD"),
-            )
+            fields = {}
+            for item in text.split():
+                key, _, value = item.partition(":")
+                if not key or not value or key in fields:
+                    raise ChdError(f"invalid {tag} track field")
+                fields[key] = value
+            try:
+                frames = int(fields["FRAMES"])
+                track = Track(
+                    number=int(fields["TRACK"]),
+                    type=fields["TYPE"],
+                    frames=frames,
+                    pad=int(fields.get("PAD", 0)),
+                    pregap=int(fields.get("PREGAP", 0)),
+                    pgtype=fields.get("PGTYPE", ""),
+                    postgap=int(fields.get("POSTGAP", 0)),
+                    chd_first_frame=chd_frame,
+                    gdrom=(tag == "CHGD"),
+                )
+            except (KeyError, ValueError) as exc:
+                raise ChdError(f"invalid {tag} track metadata") from exc
+            # Each stored start depends on preceding metadata. Sorting after
+            # assigning offsets could pair a track number with the wrong bytes.
+            if not 1 <= track.number <= 99 or (tracks and track.number <= tracks[-1].number):
+                raise ChdError(f"invalid or unordered CHD track number {track.number}")
+            if not 0 <= track.pad <= frames or track.pregap < 0 or track.postgap < 0:
+                raise ChdError(f"invalid CHD padding for track {track.number}")
+            if frames <= 0 or (chd_frame + frames) * CD_FRAME > self.logical_bytes:
+                raise ChdError(f"invalid CHD frame range for track {track.number}")
             tracks.append(track)
             padded = (frames + CD_TRACK_PADDING - 1) // CD_TRACK_PADDING * CD_TRACK_PADDING
             chd_frame += padded
-        tracks.sort(key=lambda t: t.number)
         return tracks
 
     # hunks and frames -------------------------------------------------------

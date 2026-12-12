@@ -7,6 +7,31 @@ as `trackNN.iso` and lists every track in `disc.toc`. Audio tracks have a dash
 in the file column. The runtime uses the [track lengths](gdrom.md) for drive status.
 Audio samples remain in the image. There is no audible output.
 
+## Where the user bytes begin
+
+The GD-ROM reader uses each CHGD track's own type. Hunk compression and
+sector layout are independent. In a decoded 2448-byte CHD frame, offsets
+start at zero and the end of each slice below is exclusive.
+
+| Track type | Sector returned by `read_raw_sector` | User data returned by `read_sector` |
+| --- | --- | --- |
+| `MODE1` | 2048 bytes | `frame[0:2048]` |
+| `MODE1_RAW` | 2352 bytes | `frame[16:2064]` |
+| `AUDIO` | 2352 bytes | Rejected |
+
+Applying the raw-sector offset to a cooked track silently lost the first
+16 bytes of every sector. File length and hunk CRC could both look correct.
+The [test image](../tests/test_chd.py) includes both layouts, audio and
+padding. Its checks compare the actual bytes from a read and an export.
+For an independent check, four synthetic GDIs were compressed with
+`chdman` 0.285. All eight data tracks matched their source payloads
+across both track orders, uneven track lengths and the `cdzl` and `cdlz` codecs.
+
+Each track in the GD-ROM reader must have CHGD metadata and a supported
+type. The reader rejects mixed CD and GD-ROM metadata, unordered track
+numbers, invalid frame ranges and broken metadata chains. It skips
+storage alignment between tracks when mapping logical sector addresses.
+
 ## Choose fresh output paths
 
 Use separate, fresh directories outside your checkouts. For example, from

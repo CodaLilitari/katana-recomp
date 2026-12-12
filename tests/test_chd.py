@@ -64,6 +64,79 @@ def image(payload=PAYLOAD, crc=chd.crc16(RAW), codec="cdfl"):
     return disc
 
 
+class ChdTracks(unittest.TestCase):
+    """One cdzl hunk with three tracks, each padded to four stored frames."""
+
+    cooked = b"C" * 16 + bytes(2016) + b"D" * 16
+    raw = bytes(16) + b"R" * 2048 + bytes(288)
+
+    def setUp(self):
+        frames = [bytes(2352)] * 12
+        frames[0] = self.cooked + bytes(304)
+        frames[4] = b"A" * 2352
+        frames[8] = self.raw
+        unpacked = b"".join(frame + bytes(96) for frame in frames)
+        base = deflate(b"".join(frames))
+        payload = struct.pack(">HH", 0, len(base)) + base + deflate(bytes(12 * 96))
+        crc = chd.crc16(unpacked)
+        # Flat Huffman tree (test_chd_unit), codec 0, length and CRC, four pad bits.
+        bits = b"\x41\x4c" + ((len(payload) << 20) | (crc << 4)).to_bytes(5, "big")
+        entry = struct.pack(">IQ", len(payload), (124 << 16) | crc)
+        table = struct.pack(">IQBBBB", len(bits), (124 << 16) | chd.crc16(entry), 16, 0, 0, 0) + bits
+        self.meta = 124 + len(payload) + len(table)
+        header = struct.pack(">8sII16sQQQII", b"MComprHD", 124, 5, b"cdzl", len(unpacked),
+                             124 + len(payload), self.meta, len(unpacked), 2448)
+        blob = header + bytes(60) + payload + table
+        for number, kind in enumerate(("MODE1", "AUDIO", "MODE1_RAW"), 1):
+            record = f"TRACK:{number} TYPE:{kind} FRAMES:1 PAD:0\0".encode("ascii")
+            nxt = len(blob) + 16 + len(record) if number < 3 else 0
+            blob += struct.pack(">4sIQ", b"CHGD", len(record), nxt) + record
+        self.blob = blob
+
+    def test_mixed_mode1_and_padding(self):
+        with patch("chd.open", return_value=io.BytesIO(self.blob)), gdrom.ChdImage("mixed.chd") as disc:
+            self.assertEqual([(t.lba, t.chd_first_frame) for t in disc.tracks], [(0, 0), (1, 4), (2, 8)])
+            self.assertEqual(disc.read_raw_sector(0), self.cooked)
+            self.assertEqual(disc.read_sector(0), self.cooked)
+            self.assertEqual(disc.read_raw_sector(1), b"A" * 2352)
+            with self.assertRaises(gdrom.GdRomError):
+                disc.read_sector(1)
+            self.assertEqual(disc.read_raw_sector(2), self.raw)
+            self.assertEqual(disc.read_sector(2), self.raw[16:2064])
+
+    def test_mixed_export(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch("chd.open", return_value=io.BytesIO(self.blob)),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(dcdisc.main(["tracks", "mixed.chd", tmp, "--require-cdfl"]), 0)
+            self.assertEqual((Path(tmp) / "track01.iso").read_bytes(), self.cooked)
+            self.assertFalse((Path(tmp) / "track02.iso").exists())
+            self.assertEqual((Path(tmp) / "track03.iso").read_bytes(), self.raw[16:2064])
+
+    def test_bad_track_metadata(self):
+        cases = {
+            "short file header": self.blob[:56],
+            "partial hunk": self.blob[:56] + struct.pack(">I", 2447) + self.blob[60:],
+            "cycle": self.blob[:self.meta + 8] + struct.pack(">Q", self.meta) + self.blob[self.meta + 16:],
+            "short record header": self.blob[:self.meta + 12],
+            "short payload": self.blob[:-1],
+            "duplicate number": self.blob.replace(b"TRACK:2", b"TRACK:1"),
+            "malformed number": self.blob.replace(b"TRACK:2", b"TRACK:x"),
+            "missing type": self.blob.replace(b"TYPE:", b"NAME:", 1),
+            "duplicate field": self.blob.replace(b"TYPE:AUDIO", b"TRACK:2   "),
+            "empty track": self.blob.replace(b"FRAMES:1", b"FRAMES:0"),
+            "oversized track": self.blob.replace(b"FRAMES:1", b"FRAMES:9"),
+            "oversized padding": self.blob.replace(b"PAD:0", b"PAD:2", 1),
+            "mixed metadata": self.blob.replace(b"CHGD", b"CHT2", 1),
+            "unsupported type": self.blob.replace(b"MODE1", b"MODE2", 1),
+        }
+        for case, bad in cases.items():
+            stream = io.BytesIO(bad)
+            with self.subTest(case=case), patch("chd.open", return_value=stream):
+                with self.assertRaises((chd.ChdError, gdrom.GdRomError)):
+                    gdrom.ChdImage("bad.chd")
+                self.assertTrue(stream.closed)
+
+
 class CdflReader(unittest.TestCase):
     def test_real_decoder(self):
         try:
