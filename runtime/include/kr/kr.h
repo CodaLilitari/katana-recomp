@@ -41,6 +41,7 @@ typedef struct kr_ctx {
     uint32_t sr;         /* SR without T, S, Q, M */
     uint32_t gbr, vbr, ssr, spc, sgr, dbr;
     uint32_t mach, macl, pr;
+    uint32_t resume;     /* zero means no pending non-local continuation */
     uint32_t fpscr, fpul;
     uint32_t fr[16];     /* current floating-point bank */
     uint32_t xf[16];     /* the other bank (XMTRX for ftrv) */
@@ -57,11 +58,16 @@ typedef void (*kr_fn)(kr_ctx *c);
 extern uint64_t kr_cycles;
 extern uint64_t kr_next_event;
 void kr_event(struct kr_ctx *c);
+void kr_event_at(struct kr_ctx *c, uint32_t pc);
 #define KR_CYCLES_PER_CALL 24u
-#define KR_POLL(n) do { kr_cycles += (n); if (kr_cycles >= kr_next_event) kr_event(c); } while (0)
+#define KR_POLL_AT(n, pc) do { kr_cycles += (n); if (kr_cycles >= kr_next_event) { \
+    kr_event_at(c, pc); if (c->resume) return; } } while (0)
+#define KR_POLL(n) do { kr_cycles += (n); if (kr_cycles >= kr_next_event) { \
+    kr_event(c); if (c->resume) return; } } while (0)
 
 /* Function-entry trace for diagnosing hangs: build with -DKR_TRACE. */
 #ifdef KR_TRACE
+void kr_trace_check_timeout(void);
 extern uint32_t kr_trace_ring[256];
 extern uint32_t kr_trace_pos;
 #define KR_TRACE_ENTRY(a) (kr_trace_ring[(kr_trace_pos++) & 255u] = (a))
@@ -69,7 +75,7 @@ extern uint32_t kr_trace_pos;
 #define KR_TRACE_ENTRY(a) ((void)0)
 #endif
 #define KR_ENTER(a) do { KR_TRACE_ENTRY(a); kr_cycles += KR_CYCLES_PER_CALL; \
-    if (kr_cycles >= kr_next_event) kr_event(c); } while (0)
+    if (kr_cycles >= kr_next_event) { kr_event_at(c, a); if (c->resume) return; } } while (0)
 
 typedef struct kr_fn_entry {
     uint32_t addr;

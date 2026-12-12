@@ -67,6 +67,10 @@ class Function:
     literals: dict[int, int] = field(default_factory=dict)   # literal address -> size
     unresolved: list[tuple[int, str]] = field(default_factory=list)  # (address, what)
     tables: list[tuple[int, int, int]] = field(default_factory=list)  # (table, entries, size)
+    # Keep the exact targets per braf. Signed and unsigned offsets can both point at code.
+    braf_targets: dict[int, list[int]] = field(default_factory=dict)
+    # Indirect jmp address -> (absolute table address, entries, targets); entries are u32.
+    absolute_tables: dict[int, tuple[int, int, list[int]]] = field(default_factory=dict)
     bad: list[int] = field(default_factory=list)      # undecodable addresses reached
 
     @property
@@ -257,27 +261,34 @@ def _jump_table(b: Binary, path: list[Instr], braf: Instr) -> tuple[int, int, in
     """GCC's casesi: bound check, mova table, scaled index, mov.b/w @(r0,Rx), braf. Returns
     (table address, entry count, entry size, targets)."""
     reg = braf.n
+    extension = None
     load = None
     for ins in reversed(path[-12:]):
         if _writes(ins, reg):
             if ins.mnem in ("mov.b", "mov.w") and ins.entry.template.startswith(("mov.b @(r0", "mov.w @(r0")):
                 load = ins
-            elif ins.mnem in ("extu.b", "extu.w") and ins.n == reg:
+            elif ins.mnem in ("extu.b", "extu.w") and extension is None:
+                # Follow the source of this extension back to its actual table load.
+                extension = ins.mnem
+                reg = ins.m
                 continue
             break
     if load is None:
         return None
     size = 1 if load.mnem == "mov.b" else 2
-    unsigned = any(i.mnem in ("extu.b", "extu.w") and i.n == reg for i in path[-4:])
+    if extension and extension[-1] != load.mnem[-1]:
+        return None
+    unsigned = extension is not None
     table = _resolve_reg(b, path[:path.index(load)], 0)
     if table is None or not b.contains(table):
         return None
     count = None
     for ins in reversed(path[-16:]):
-        if ins.mnem == "cmp/hi":
+        if ins.mnem in ("cmp/hi", "cmp/hs"):
             bound = _resolve_small(path[:path.index(ins)], ins.m)
             if bound is not None:
-                count = bound + 1
+                # cmp/hi rejects index > bound; cmp/hs rejects index >= bound.
+                count = bound + 1 if ins.mnem == "cmp/hi" else bound
             break
     if count is None or not 0 < count <= 1024:
         return None
@@ -291,6 +302,48 @@ def _jump_table(b: Binary, path: list[Instr], braf: Instr) -> tuple[int, int, in
             raw -= (1 << (8 * size)) if raw >> (8 * size - 1) else 0
         targets.append(braf.addr + 4 + raw)
     return table, count, size, targets
+
+
+def _absolute_jump_table(b: Binary, fn: Function, path: list[Instr], jmp: Instr,
+                         is_data) -> tuple[int, int, list[int]] | None:
+    """Resolve mov.l @(r0,base),target; jmp @target with a local absolute-pointer table.
+
+    There is no reliable bound check for this pattern, so accept only the longest prefix of
+    plausible local code pointers followed by a word that terminates the table. Keeping the
+    targets inside the current function and before the table avoids consuming arbitrary data.
+    """
+    reg = jmp.n
+    load = None
+    for ins in reversed(path):
+        if _writes(ins, reg):
+            if ins.mnem == "mov.l" and ins.entry.template == "mov.l @(r0,r{m}),r{n}" and ins.n == reg:
+                load = ins
+            break
+    if load is None:
+        return None
+    table = _resolve_reg(b, path[:path.index(load)], load.m)
+    if table is None:
+        return None
+    table = b.canon(table & 0xFFFFFFFF)
+    if table & 3 or not b.contains(table, 4):
+        return None
+
+    targets: list[int] = []
+    for k in range(1025):
+        a = table + 4 * k
+        if not b.contains(a, 4):
+            return None                 # no invalid-word terminator (also enforces the cap)
+        target = b.canon(b.u32(a))
+        valid = fn.entry <= target < table and not target & 1 and b.contains(target, 2) and \
+            b.instr(target) is not None and not is_data(target)
+        if not valid:
+            break
+        targets.append(target)
+        if len(targets) > 1024:
+            return None                 # a 1025th valid pointer exceeds the cap
+    if not targets:
+        return None
+    return table, len(targets), targets
 
 
 def _resolve_small(path: list[Instr], reg: int) -> int | None:
@@ -390,6 +443,15 @@ def _trace(b: Binary, fn: Function, data: dict[int, int],
             if m in ("rts", "rte"):
                 break
             if m == "jmp":
+                jt = _absolute_jump_table(b, fn, path[:-1], ins, is_data)
+                if jt is not None:
+                    table, count, targets = jt
+                    fn.absolute_tables[addr] = jt
+                    for k in range(count):
+                        local[table + 4 * k] = 4
+                    for target in targets:
+                        work.append((target, ()))
+                    break
                 tgt = _resolve_reg(b, path[:-1], ins.n)
                 if tgt is not None:
                     tgt = b.canon(tgt & 0xFFFFFFFF)
@@ -406,6 +468,7 @@ def _trace(b: Binary, fn: Function, data: dict[int, int],
                     break
                 table, count, size, targets = jt
                 fn.tables.append((table, count, size))
+                fn.braf_targets[addr] = targets
                 for k in range(count):
                     local[table + k * size] = size
                 for t in targets:
@@ -479,6 +542,9 @@ def discover(binary: Binary, entries: list[int], scan_pointers: bool = True, sca
         for table, count, size in fn.tables:
             for k in range(count):
                 data[table + k * size] = size
+        for table, count, _ in fn.absolute_tables.values():
+            for k in range(count):
+                data[table + 4 * k] = 4
 
     def run() -> None:
         while pending:

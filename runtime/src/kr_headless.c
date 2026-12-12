@@ -2,18 +2,25 @@
  *
  *     kr_headless 1ST_READ.BIN [load-address]
  *
- * With nothing replaced yet, this runs until the first BIOS call or unhandled
- * device access, which is exactly what it is for at this stage.
+ * Trace builds stop at a device event once the diagnostic timeout has elapsed.
+ * The timeout never advances the guest clock or modifies game-visible state.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "kr/kr.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 
 #include <signal.h>
-#include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
 void kr_runtime_init(void);
 void kr_bios_install(kr_ctx *c);
@@ -26,9 +33,24 @@ static kr_ctx ctx;
 uint32_t kr_trace_ring[256];
 uint32_t kr_trace_pos;
 
+static uint64_t deadline_ms;
+
+static uint64_t monotonic_ms(void) {
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        perror("clock_gettime");
+        exit(1);
+    }
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
+}
+
 static void dump_trace(int sig) {
     fprintf(stderr, "katana-recomp: %s at virtual cycle %llu (frame %llu), pr %08x sr %08x\n",
-            sig == SIGALRM ? "timeout" : "stopped", (unsigned long long)kr_cycles,
+            sig == 0 ? "timeout" : "stopped", (unsigned long long)kr_cycles,
             (unsigned long long)(kr_cycles / 3333333u), ctx.pr, kr_get_sr(&ctx));
     fprintf(stderr, "katana-recomp: last function entries, oldest first:\n");
     for (uint32_t i = 0; i < 256; i++) {
@@ -36,7 +58,14 @@ static void dump_trace(int sig) {
         if (a) fprintf(stderr, " %08x", a);
     }
     fprintf(stderr, "\n");
-    _exit(3);
+    fflush(stderr);
+    _Exit(3);
+}
+
+/* Take the snapshot on the guest thread. A watchdog reading ctx or the trace
+ * ring concurrently would race with the generated code that writes them. */
+void kr_trace_check_timeout(void) {
+    if (deadline_ms && monotonic_ms() >= deadline_ms) dump_trace(0);
 }
 #endif
 void kr_call(kr_ctx *c, uint32_t target);
@@ -49,9 +78,10 @@ int main(int argc, char **argv) {
     uint32_t base = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 0) : 0x8C010000u;
     kr_runtime_init();
 #ifdef KR_TRACE
-    signal(SIGALRM, dump_trace);
     signal(SIGABRT, dump_trace);
-    alarm(getenv("KR_TIMEOUT") ? (unsigned)atoi(getenv("KR_TIMEOUT")) : 20u);
+    const char *timeout = getenv("KR_TIMEOUT");
+    unsigned seconds = timeout ? (unsigned)strtoul(timeout, NULL, 10) : 20u;
+    if (seconds) deadline_ms = monotonic_ms() + (uint64_t)seconds * 1000u;
 #endif
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 1; }
@@ -72,6 +102,9 @@ int main(int argc, char **argv) {
     if (disc && kr_disc_open(disc) && kr_disc_read(45000u, 16u, kr_ram + 0x8000u) != 16u)
         fprintf(stderr, "katana-recomp: could not read IP.BIN from the disc\n");
     kr_call(c, base);
+#ifdef KR_TRACE
+    dump_trace(-1);                 /* a boot entry point returning is a diagnostic stop */
+#endif
     fprintf(stderr, "entry point returned\n");
     return 0;
 }

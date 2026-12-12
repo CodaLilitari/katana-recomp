@@ -152,6 +152,15 @@ static int32_t run_command(kr_ctx *c, uint32_t cmd, uint32_t params, uint32_t st
     case CMD_GETTOC:
         get_toc(c, 0, rd(c, params + 4));
         return COMPLETED;
+    case CMD_GETSCD: {
+        uint32_t selector = rd(c, params), length = rd(c, params + 4), buf = rd(c, params + 8);
+        /* Type 1 is the 14-byte Q-channel response. The observed library path only checks
+         * completion, not its fields; keep the payload deterministic until a consumer needs it. */
+        if (selector != 1 || length < 14 || !kr_is_ram(buf) ||
+                (buf & 0x00FFFFFFu) + 14u > (16u << 20)) return FAILED;
+        for (uint32_t i = 0; i < 14; i++) kr_write8(c, buf + i, 0);
+        return COMPLETED;
+    }
     case CMD_INIT:
     case CMD_PAUSE:
     case CMD_RELEASE:

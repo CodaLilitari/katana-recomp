@@ -1,0 +1,119 @@
+/* Channel-2 DMA and YUV port tests using the runtime's real memory mappings.
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#include "kr/kr.h"
+
+#include <assert.h>
+#include <stdio.h>
+
+void kr_runtime_init(void);
+void kr_ta_write(kr_ctx *c, uint32_t phys, const uint32_t data[8]);
+
+const kr_fn_entry kr_fn_table[] = {{0, 0}}, kr_continuation_table[] = {{0, 0}};
+const uint32_t kr_fn_count = 0, kr_continuation_count = 0;
+
+#define SB_C2DSTAT   0x005F6800u
+#define SB_C2DLEN    0x005F6804u
+#define SB_C2DST     0x005F6808u
+#define SB_ISTNRM    0x005F6900u
+#define DMAC_SAR2    0xFFA00020u
+#define DMAC_DMATCR2 0xFFA00028u
+#define DMAC_CHCR2   0xFFA0002Cu
+#define IST_YUV      (1u << 6)
+#define IST_CH2_DMA  (1u << 19)
+#define YUV_BASE     0x005F8148u
+#define YUV_CTRL     0x005F814Cu
+#define YUV_COUNT    0x005F8150u
+#define FIFO         0x10800000u
+#define SRC          0x8C000000u
+#define TEX          0xA4400000u
+
+static void dma(kr_ctx *c, uint32_t src, uint32_t dst, uint32_t len, int completed) {
+    kr_write32(c, SB_ISTNRM, 0xFFFFFFFFu);
+    kr_write32(c, SB_C2DSTAT, dst);
+    kr_write32(c, SB_C2DLEN, len);
+    kr_write32(c, DMAC_SAR2, src);
+    kr_write32(c, DMAC_DMATCR2, len / 32);
+    kr_write32(c, DMAC_CHCR2, 0);
+    kr_write32(c, SB_C2DST, 1);
+    assert(kr_read32(c, SB_C2DST) == 0);
+    assert(kr_read32(c, SB_C2DLEN) == 0);
+    assert(kr_read32(c, DMAC_SAR2) == src + len);
+    assert(kr_read32(c, DMAC_DMATCR2) == 0);
+    assert((kr_read32(c, DMAC_CHCR2) & 2u) != 0);
+    assert(kr_read32(c, SB_ISTNRM) == (IST_CH2_DMA | (completed ? IST_YUV : 0)));
+}
+
+static void test_split_420(kr_ctx *c) {
+    /* Two blocks per row and two rows. Six distinct 8x8 input planes. */
+    kr_write32(c, YUV_BASE, 0x400000u);
+    kr_write32(c, YUV_CTRL, 0x101u);
+    for (unsigned i = 0; i < 384; i++) kr_ram[i] = (uint8_t)i;
+    dma(c, SRC, FIFO, 32, 0);
+    assert(kr_read32(c, YUV_COUNT) == 0);
+    dma(c, SRC + 32, FIFO + 0x02000000u, 224, 0);
+    assert(kr_read32(c, TEX) == 0x81408000u);
+    assert(kr_read32(c, TEX + 4) == 0x83418201u);
+    assert(kr_read32(c, TEX + 16) == 0xC144C004u);
+    assert(kr_read32(c, TEX + 64) == 0x89408800u); /* same chroma for line 1 */
+    assert(kr_read32(c, TEX + 8 * 64) == 0);
+    dma(c, SRC + 256, FIFO, 128, 0);
+    assert(kr_read32(c, TEX + 8 * 64) == 0x01600020u);
+    assert(kr_read32(c, TEX + 15 * 64 + 28) == 0x7F7F7E3Fu);
+    assert(kr_read32(c, YUV_COUNT) == 1);
+    kr_write32(c, YUV_COUNT, 99);
+    assert(kr_read32(c, YUV_COUNT) == 1);
+    for (unsigned i = 1; i < 4; i++) {
+        memset(kr_ram, i, 384);
+        dma(c, SRC, FIFO, 384, i == 3);
+        assert(kr_read32(c, YUV_COUNT) == i + 1);
+    }
+    assert(kr_read32(c, TEX + 32) == 0x01010101u);
+    assert(kr_read32(c, TEX + 16 * 64) == 0x02020202u);
+    assert(kr_read32(c, TEX + 16 * 64 + 32) == 0x03030303u);
+    dma(c, SRC, FIFO, 384, 0);
+    assert(kr_read32(c, TEX) == 0x03030303u);
+    assert(kr_read32(c, YUV_COUNT) == 1);
+}
+
+static void test_422_tiles_and_reset(kr_ctx *c) {
+    kr_write32(c, YUV_CTRL, 0x01010001u);
+    kr_write32(c, YUV_BASE, 0x400000u);
+    dma(c, SRC, FIFO, 32, 0);
+    kr_write32(c, YUV_BASE, 0x400000u);  /* discard the partial block */
+    assert(kr_read32(c, YUV_COUNT) == 0);
+    for (unsigned i = 0; i < 8; i++) memset(kr_ram + i * 64, 0x10 + i, 64);
+    kr_ram[8] = 0x88;
+    dma(c, SRC, FIFO, 512, 0);
+    assert(kr_read32(c, TEX) == 0x12111210u);
+    assert(kr_read32(c, TEX + 32) == 0x12111288u);
+    assert(kr_read32(c, TEX + 256) == 0x16151614u);
+    assert(kr_read32(c, TEX + 508) == 0x17151714u);
+    dma(c, SRC, FIFO, 512, 1);
+    assert(kr_read32(c, TEX + 512) == 0x12111210u);
+}
+
+static void test_port_without_dma(kr_ctx *c) {
+    uint32_t packet[8] = {0};
+    kr_write32(c, SB_ISTNRM, 0xFFFFFFFFu);
+    kr_write32(c, YUV_CTRL, 0);
+    kr_write32(c, YUV_BASE, 0x007FFFF8u);
+    for (unsigned n = 0; n < 12; n++) {
+        memset(packet, 0xBB, sizeof packet);
+        kr_ta_write(c, FIFO, packet);
+    }
+    assert(kr_read32(c, 0xA47FFFFCu) == 0xBBBBBBBBu);
+    assert(kr_read32(c, 0xA4000000u) == 0xBBBBBBBBu);
+    assert(kr_read32(c, SB_ISTNRM) == IST_YUV);
+}
+
+int main(void) {
+    kr_ctx c = {0};
+    kr_runtime_init();
+    dma(&c, SRC, 0x10000000u, 32, 0);
+    test_split_420(&c);
+    test_422_tiles_and_reset(&c);
+    test_port_without_dma(&c);
+    puts("Channel-2 DMA and YUV conversion tests passed");
+    return 0;
+}

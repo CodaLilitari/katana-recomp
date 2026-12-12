@@ -1,0 +1,268 @@
+"""C emitter control-flow tests. Run: python -m unittest discover tests"""
+
+import os
+import struct
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from recomp.sh4.analysis import Analysis, Binary, Function, discover  # noqa: E402
+from recomp.sh4.emit import FunctionEmitter  # noqa: E402
+
+
+class EntryBlocks(unittest.TestCase):
+    def test_reserved_entry_emits_a_trap_instead_of_an_undefined_label(self):
+        binary = Binary(b"\x00\x00", 0x1000)
+        analysis = discover(binary, [binary.base], scan_pointers=False, scan_gaps=False)
+        source = FunctionEmitter(analysis, analysis.functions[binary.base], {binary.base}, {}).emit()
+        self.assertIn("kr_fell_off(c, 0x00001000u); return;", source)
+        self.assertNotIn("goto L_00001000;", source)
+
+    def test_entry_after_shared_tail_starts_at_entry(self):
+        base = 0x8C010000
+        entry = base + 4
+        # Earlier shared tail: rts; nop. Entry: mov #1,r0; rts; nop.
+        binary = Binary(struct.pack("<HHHHH", 0x000B, 0x0009, 0xE001, 0x000B, 0x0009), base)
+        fn = Function(entry=entry, origin="call", instrs={base, base + 2, entry, entry + 2, entry + 4})
+        analysis = Analysis(binary=binary, functions={entry: fn}, code=set(fn.instrs), data={}, vbr=[])
+
+        source = FunctionEmitter(analysis, fn, {entry}, {}).emit()
+
+        prologue = f"void f_{entry:08x}(kr_ctx *c) {{\n    KR_ENTER(0x{entry:08x}u);\n    goto L_{entry:08x};"
+        self.assertTrue(source.startswith(prologue), source[:300])
+        self.assertIn("/* 8c010000: rts */", source)
+        self.assertIn(f"L_{entry:08x}:;", source)
+
+
+class AbsoluteSwitchEmit(unittest.TestCase):
+    def test_uncached_alias_and_backward_case_resume_at_local_label(self):
+        base = 0x8C010000
+        # mov.l @(12,pc),r4; mov.l @(r0,r4),r2; jmp @r2; nop
+        data = struct.pack("<6HIII", 0xD402, 0x024E, 0x422B, 0x0009, 0, 0,
+                           base + 16, 0xAC010002, 0)
+        binary = Binary(data, base)
+        analysis = discover(binary, [base], scan_pointers=False, scan_gaps=False)
+        emitter = FunctionEmitter(analysis, analysis.functions[base], {base}, {})
+        source = emitter.emit()
+        self.assertIn("case 0xac010002u: KR_POLL_AT(3u, 0x8c010002u); goto L_8c010002;", source)
+        self.assertEqual(emitter.continuations, [base + 2])
+        self.assertIn("L_8c010002:;", source)
+
+    def test_untraced_target_does_not_generate_an_undefined_label(self):
+        base = 0x2000
+        data = struct.pack("<2HI", 0x422B, 0x0009, base + 8)
+        binary = Binary(data, base)
+        fn = Function(entry=base, origin="entry", instrs={base, base + 2})
+        fn.absolute_tables = {base: (base + 4, 1, [base + 8])}
+        analysis = Analysis(binary, {base: fn}, fn.instrs, {}, [])
+        source = FunctionEmitter(analysis, fn, {base}, {}).emit()
+        self.assertNotIn("goto L_00002008;", source)
+        self.assertIn("default: kr_bad_jump", source)
+
+    @staticmethod
+    def _emit():
+        base = 0x2000
+        jmp = base + 2
+        table = base + 0x10
+        targets = (base + 6, base + 0x0A)
+        words = [
+            0x024E,  # mov.l @(r0,r4),r2
+            0x422B,  # jmp @r2
+            0xE207,  # mov #7,r2: delay slot overwrites the jump register
+            0x000B, 0x0009,  # first target: rts; nop
+            0x000B, 0x0009,  # second target: rts; nop
+            0x0000,  # alignment padding
+        ]
+        data = struct.pack("<8HII", *words, *targets)
+        binary = Binary(data, base)
+        instrs = {base, jmp, base + 4, base + 6, base + 8, base + 0x0A, base + 0x0C}
+        fn = Function(entry=base, origin="entry", instrs=instrs)
+        fn.absolute_tables = {jmp: (table, 2, list(targets))}
+        analysis = Analysis(
+            binary=binary,
+            functions={base: fn},
+            code=set(instrs),
+            data={table: 4, table + 4: 4},
+            vbr=[],
+        )
+        return FunctionEmitter(analysis, fn, {base}, {}).emit(), jmp, targets
+
+    def test_absolute_switch_cases_labels_and_default(self):
+        source, jmp, targets = self._emit()
+
+        self.assertIn("switch (tgt) {", source)
+        for target in targets:
+            self.assertIn(f"case 0x{target:08x}u: goto L_{target:08x};", source)
+            self.assertIn(f"L_{target:08x}:;", source)
+        self.assertIn(f"default: kr_bad_jump(c, 0x{jmp:08x}u, tgt); return;", source)
+        self.assertNotIn("kr_call(c, tgt); return;", source)
+
+    def test_absolute_switch_captures_target_before_delay_slot(self):
+        source, _, _ = self._emit()
+
+        capture = source.index("uint32_t tgt = c->r[2];")
+        slot = source.index("/* slot ", capture)
+        switch = source.index("switch (tgt) {", capture)
+        self.assertLess(capture, slot)
+        self.assertLess(slot, switch)
+        self.assertIn("c->r[2] = 0x00000007u;", source)
+
+
+class BrafEmit(unittest.TestCase):
+    def test_signed_backward_case_polls_and_registers_its_target(self):
+        base = 0x4000
+        entry = base + 4
+        # rts; nop; mov #1,r1; cmp/hs r1,r0; mov r0,r1; mova 0x4014,r0;
+        # mov.b @(r0,r1),r0; braf r0; nop; padding; signed offset -18
+        data = struct.pack("<10HB", 0x000B, 0x0009, 0xE101, 0x3012, 0x6103, 0xC702,
+                           0x001C, 0x0023, 0x0009, 0, 0xEE)
+        analysis = discover(Binary(data, base), [entry], scan_pointers=False, scan_gaps=False)
+        fn = analysis.functions[entry]
+        self.assertEqual(fn.braf_targets, {base + 14: [base]})
+        emitter = FunctionEmitter(analysis, fn, {entry}, {})
+        self.assertIn("case 0x00004000u: KR_POLL_AT(9u, 0x00004000u); goto L_00004000;", emitter.emit())
+        self.assertEqual(emitter.continuations, [base])
+
+    def test_discovered_unsigned_case_wins_even_if_signed_address_is_also_code(self):
+        base = 0x1000
+        entry = base + 0x80
+        data = bytearray(0x118)
+        # mov #1,r1; cmp/hs r1,r0; bt 0x1010; mov r0,r1; mova 0x1094,r0;
+        # mov.b @(r0,r1),r0; extu.b r0,r0; braf r0; nop
+        struct.pack_into("<9H", data, 0x80, 0xE101, 0x3012, 0x89C4, 0x6103, 0xC702,
+                         0x001C, 0x600C, 0x0023, 0x0009)
+        data[0x94] = 0x80
+        struct.pack_into("<3H", data, 0x10, 0x0009, 0x000B, 0x0009)
+        struct.pack_into("<2H", data, 0x112, 0x000B, 0x0009)
+        analysis = discover(Binary(bytes(data), base), [entry], scan_pointers=False, scan_gaps=False)
+        fn = analysis.functions[entry]
+        self.assertIn(0x1012, fn.instrs)
+        source = FunctionEmitter(analysis, fn, {entry}, {}).emit()
+        self.assertIn("case 0x00001112u: goto L_00001112;", source)
+        self.assertNotIn("case 0x00001012u:", source)
+
+    def test_unsigned_byte_offsets_use_local_targets(self):
+        base = 0x2800
+        data = bytearray(0x88)
+        struct.pack_into("<HHBB", data, 0, 0x0123, 0x0009, 2, 0x80)  # braf r1; nop; table
+        struct.pack_into("<HH", data, 6, 0x000B, 0x0009)
+        struct.pack_into("<HH", data, 0x84, 0x000B, 0x0009)
+        binary = Binary(bytes(data), base)
+        instrs = {base, base + 2, base + 6, base + 8, base + 0x84, base + 0x86}
+        fn = Function(entry=base, origin="entry", instrs=instrs, tables=[(base + 4, 2, 1)])
+        fn.braf_targets = {base: [base + 6, base + 0x84]}
+        analysis = Analysis(binary=binary, functions={base: fn}, code=set(instrs),
+                            data={base + 4: 1, base + 5: 1}, vbr=[])
+
+        source = FunctionEmitter(analysis, fn, {base}, {}).emit()
+
+        self.assertIn("case 0x00002806u: goto L_00002806;", source)
+        self.assertIn("case 0x00002884u: goto L_00002884;", source)
+        self.assertIn("L_00002884:;", source)
+
+
+class NonLocalReturnEmit(unittest.TestCase):
+    def test_post_call_continuation_and_dispatch_entry(self):
+        import tempfile
+        from recomp.sh4.emit import emit_all
+
+        base = 0x3000
+        # Caller: bsr 0x3008; nop; rts; nop. Callee: rts; nop.
+        binary = Binary(struct.pack("<6H", 0xB002, 0x0009, 0x000B, 0x0009, 0x000B, 0x0009), base)
+        caller = Function(entry=base, origin="entry", instrs={base, base + 2, base + 4, base + 6})
+        callee = Function(entry=base + 8, origin="call", instrs={base + 8, base + 10})
+        analysis = Analysis(binary=binary, functions={base: caller, base + 8: callee},
+                            code=set(caller.instrs | callee.instrs), data={}, vbr=[])
+
+        source = FunctionEmitter(analysis, caller, {base, base + 8}, {}).emit()
+
+        self.assertIn("uint32_t resume = c->resume; c->resume = 0;", source)
+        self.assertLess(source.index("c->resume = 0;"), source.index("KR_ENTER"))
+        self.assertIn("case 0x00003004u: goto L_00003004;", source)
+        self.assertIn("L_00003004:;", source)
+        self.assertIn("if (c->pr != 0x00003004u) { c->resume = c->pr; return; }", source)
+        self.assertLess(source.index("f_00003008(c);"), source.index("if (c->pr != 0x00003004u)"))
+        self.assertIn("if (c->resume) return;", source)
+        self.assertLess(source.index("f_00003008(c);"), source.index("if (c->resume) return;"))
+        self.assertLess(source.index("if (c->resume) return;"), source.index("if (c->pr != 0x00003004u)"))
+        with tempfile.TemporaryDirectory() as outdir:
+            emit_all(analysis, outdir)
+            with open(os.path.join(outdir, "dispatch.c"), encoding="utf-8") as generated:
+                dispatch = generated.read()
+        self.assertIn("{ 0x00003004u, f_00003000 }", dispatch)
+        self.assertIn("const uint32_t kr_continuation_count = 1u;", dispatch)
+
+
+class BackwardLoopEmit(unittest.TestCase):
+    def test_sleep_resumes_after_the_instruction(self):
+        base = 0x3400
+        binary = Binary(struct.pack("<3H", 0x001B, 0x000B, 0x0009), base)
+        analysis = discover(binary, [base], scan_pointers=False, scan_gaps=False)
+        emitter = FunctionEmitter(analysis, analysis.functions[base], {base}, {})
+        source = emitter.emit()
+        self.assertEqual(emitter.continuations, [base + 2])
+        self.assertIn("kr_sleep(c, 0x00003402u); if (c->resume) return;", source)
+        self.assertIn("case 0x00003402u: goto L_00003402;", source)
+        self.assertIn("L_00003402:;", source)
+
+    def test_local_static_jump_polls_and_defines_its_target(self):
+        base = 0x3600
+        # mov.l @(8,pc),r2; nop; jmp @r2; nop
+        binary = Binary(struct.pack("<4HI", 0xD201, 0x0009, 0x422B, 0x0009, base + 2), base)
+        fn = Function(entry=base, origin="entry", instrs={base, base + 2, base + 4, base + 6})
+        emitter = FunctionEmitter(Analysis(binary, {base: fn}, fn.instrs, {}, []), fn, {base}, {})
+        source = emitter.emit()
+        self.assertIn("KR_POLL_AT(3u, 0x00003602u); goto L_00003602;", source)
+        self.assertIn("L_00003602:;", source)
+        self.assertEqual(emitter.continuations, [base + 2])
+
+    @staticmethod
+    def _analysis(opcode):
+        base = 0x3200
+        # nop; branch back to base; nop; rts; nop. The first nop after the
+        # branch is its delay slot where the architecture requires one.
+        binary = Binary(struct.pack("<5H", 0x0009, opcode, 0x0009, 0x000B, 0x0009), base)
+        instrs = {base + 2 * i for i in range(5)}
+        fn = Function(entry=base, origin="entry", instrs=instrs)
+        analysis = Analysis(binary=binary, functions={base: fn}, code=set(instrs), data={}, vbr=[])
+        return analysis, fn
+
+    def test_backward_branches_register_exact_loop_continuation(self):
+        base = 0x3200
+        cases = (
+            ("bt", 0x89FD, False),
+            ("bf", 0x8BFD, False),
+            ("bt/s", 0x8DFD, True),
+            ("bf/s", 0x8FFD, True),
+            ("bra", 0xAFFD, True),
+        )
+        for name, opcode, delayed in cases:
+            with self.subTest(branch=name):
+                analysis, fn = self._analysis(opcode)
+                source = FunctionEmitter(analysis, fn, {base}, {}).emit()
+                cost = 3 if delayed else 2
+                self.assertIn(f"KR_POLL_AT({cost}u, 0x{base:08x}u); goto L_{base:08x};", source)
+                loop_case = f"case 0x{base:08x}u: goto L_{base:08x};"
+                self.assertIn(loop_case, source)
+                enter = source.index("KR_ENTER")
+                self.assertLess(source.index("switch (resume) {"), enter)
+                self.assertLess(source.index(loop_case), enter)
+
+    def test_emit_all_writes_backward_loop_continuation(self):
+        import tempfile
+        from recomp.sh4.emit import emit_all
+
+        base = 0x3200
+        analysis, fn = self._analysis(0xAFFD)  # bra base
+        self.assertEqual(FunctionEmitter(analysis, fn, {base}, {}).continuations, [base])
+        with tempfile.TemporaryDirectory() as outdir:
+            emit_all(analysis, outdir)
+            with open(os.path.join(outdir, "dispatch.c"), encoding="utf-8") as generated:
+                dispatch = generated.read()
+        self.assertIn("{ 0x00003200u, f_00003200 }", dispatch)
+        self.assertIn("const uint32_t kr_continuation_count = 1u;", dispatch)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -92,6 +92,7 @@ static void system_call(kr_ctx *c) {
     log_call("system", c);
     if (c->r[4] == 1 || c->r[4] == (uint32_t)-1 || c->r[4] == (uint32_t)-3) {
         fprintf(stderr, "katana-recomp: the program asked to return to the system menu or reset\n");
+        if (getenv("KR_ABORT_ON_MENU")) abort();       /* request a headless trace for diagnosis */
         exit(0);
     }
     c->r[0] = 0;

@@ -78,13 +78,15 @@ def main() -> int:
     origins = collections.Counter(f.origin for f in an.functions.values())
     unresolved = collections.Counter(kind for f in an.functions.values() for _, kind in f.unresolved)
     tables = sum(len(f.tables) for f in an.functions.values())
+    absolute_tables = sum(len(f.absolute_tables) for f in an.functions.values())
     bad = sum(len(f.bad) for f in an.functions.values())
     print(f"binary      {args.binary}: {total} bytes at {args.base:#010x}")
     print(f"functions   {len(an.functions)}  by origin: {dict(origins)}")
     print(f"code        {code} bytes ({100 * code / total:.1f}%), literals and tables {lits} bytes "
           f"({100 * lits / total:.1f}%), rest {total - code - lits} bytes")
     print(f"unresolved  {dict(unresolved)}")
-    print(f"jump tables {tables} resolved; undecodable addresses reached: {bad}")
+    print(f"jump tables {tables} relative + {absolute_tables} absolute resolved; "
+          f"undecodable addresses reached: {bad}")
     print(f"VBR         {[hex(v) for v in sorted(set(an.vbr))]}")
     if args.json:
         out = []
@@ -95,6 +97,9 @@ def main() -> int:
                 "tails": [f"{c:#010x}" for c in sorted(f.tails)],
                 "unresolved": [[f"{a:#010x}", k] for a, k in f.unresolved],
                 "tables": [[f"{t:#010x}", n, s] for t, n, s in f.tables],
+                "absolute_tables": [[f"{a:#010x}", f"{t:#010x}", n,
+                                     [f"{target:#010x}" for target in targets]]
+                                    for a, (t, n, targets) in sorted(f.absolute_tables.items())],
             })
         with open(args.json, "w", encoding="utf-8") as fh:
             json.dump(out, fh, indent=1)

@@ -1,0 +1,136 @@
+/* Minimal generic Maple controller, implemented from the public protocol documentation
+ * cited in docs/maple.md. No peripheral SDK code is used.
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#include "kr/kr_maple.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAPLE_PORT_A       0x20u
+#define MAPLE_FUNCTION     0x01000000u /* controller function code in host memory */
+#define MAPLE_START        0x0008u
+#define MAPLE_NO_RESPONSE  0xFFFFFFFFu
+
+static uint16_t buttons;
+static int start_once = -1;
+
+void kr_maple_set_buttons(uint16_t pressed) {
+    buttons = pressed;
+}
+
+static void put_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static uint32_t bswap32(uint32_t v) {
+    return v >> 24 | (v >> 8 & 0xFF00u) | (v << 8 & 0xFF0000u) | v << 24;
+}
+
+static void padded_text(uint8_t *dst, size_t size, const char *text) {
+    size_t n = strlen(text);
+    if (n > size) n = size;
+    memset(dst, ' ', size);
+    memcpy(dst, text, n);
+}
+
+static void write_info(kr_ctx *c, uint32_t recv, unsigned words) {
+    uint8_t info[192];
+    memset(info, 0, sizeof info);
+
+    /* Multi-byte fields in these structures are big-endian on the wire. */
+    put_be32(info, 0x00000001u);       /* controller function mask */
+    put_be32(info + 4, 0x000F06FEu);   /* standard controller definition */
+    info[16] = 0xFFu;                  /* all regions */
+    info[17] = 0;                      /* connection direction */
+    padded_text(info + 18, 30, "Dreamcast Controller");
+    padded_text(info + 48, 60, "katana-recomp generic controller");
+    put_be16(info + 108, 50);          /* standby: 5.0 mA */
+    put_be16(info + 110, 200);         /* maximum: 20.0 mA */
+    if (words == 48)
+        padded_text(info + 112, 80, "Version 1.000, generic digital and analog controller");
+
+    for (unsigned i = 0; i < words; i++) {
+        const uint8_t *p = info + 4u * i;
+        uint32_t v = (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+                     (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+        kr_write32(c, recv + 4u + 4u * i, v);
+    }
+}
+
+static void respond(kr_ctx *c, uint32_t recv, uint32_t request,
+                    uint32_t command, uint32_t payload_words) {
+    uint32_t recipient = (request >> 8) & 0xFFu;
+    uint32_t header = command << 24 | recipient << 16 |
+                      MAPLE_PORT_A << 8 | payload_words;
+    kr_write32(c, recv, bswap32(header));
+}
+
+void kr_maple_frame(kr_ctx *c, uint32_t desc) {
+    uint32_t recv = kr_read32(c, desc + 4);
+    uint32_t request = bswap32(kr_read32(c, desc + 8));
+    uint32_t command = request >> 24;
+    uint32_t words = request & 0xFFu;
+
+    /* A truncated Get Condition must not take its function word from the
+     * next DMA descriptor or use up the scripted Start press. */
+    if (((request >> 16) & 0xFFu) != MAPLE_PORT_A ||
+        (kr_read32(c, desc) & 0xFFu) != words ||
+        (command == 0x09u && words != 1u)) {
+        kr_write32(c, recv, MAPLE_NO_RESPONSE);
+        return;
+    }
+
+    switch (command) {
+    case 0x01:                              /* Device Info Request */
+        respond(c, recv, request, 0x05, 28);
+        write_info(c, recv, 28);
+        break;
+    case 0x02:                              /* Extended Device Info Request */
+        respond(c, recv, request, 0x06, 48);
+        write_info(c, recv, 48);
+        break;
+    case 0x03:                              /* Reset */
+    case 0x04:                              /* Shutdown */
+        respond(c, recv, request, 0x07, 0);
+        break;
+    case 0x09: {                            /* Get Condition */
+        uint32_t function = kr_read32(c, desc + 12);
+        if (function != MAPLE_FUNCTION) {
+            respond(c, recv, request, 0xFE, 0);
+            break;
+        }
+
+        uint16_t sample = buttons;
+        if (start_once < 0) start_once = getenv("KR_MAPLE_START") != NULL;
+        if (start_once) {
+            sample |= MAPLE_START;
+#ifdef KR_TRACE
+            fprintf(stderr, "katana-recomp: Maple Start supplied on port A\n");
+#endif
+            start_once = 0;                /* exactly one scripted poll */
+        }
+        respond(c, recv, request, 0x08, 3);
+        kr_write32(c, recv + 4, MAPLE_FUNCTION);
+        kr_write32(c, recv + 8, (uint32_t)(uint16_t)~sample);
+        kr_write32(c, recv + 12, 0x80808080u);
+        break;
+    }
+    default:
+        respond(c, recv, request, 0xFD, 0);
+        break;
+    }
+}

@@ -8,7 +8,7 @@ with a run-time check of the mode bit; static mode tracking can remove the check
 
 Control flow:
   * branches inside a function become `goto` to labels; a branch backwards is a loop
-    back edge and passes virtual time (KR_POLL), which is also where interrupts land;
+    back edge and passes virtual time (KR_POLL_AT), which is also where interrupts land;
   * delayed branches evaluate their condition or target first, then the delay slot;
   * calls (bsr, jsr, bsrf) set PR and call the target's C function directly when it is
     known, otherwise through `kr_call` and the dispatch table;
@@ -56,40 +56,44 @@ class FunctionEmitter:
         self.instrs = sorted(fn.instrs)
         self.labels: set[int] = {fn.entry}
         self.slots: set[int] = set()
-        self.tables: dict[int, list[int]] = {}   # braf address -> resolved targets
+        self.static_jumps: dict[int, int] = {}
         self._scan()
 
     # ------------------------------------------------------------------ preparation
     def _scan(self) -> None:
-        tables = {t: (n, s) for t, n, s in self.fn.tables}
-        for a in self.instrs:
+        continuations: set[int] = set()
+
+        def edge(src: int, target: int) -> None:
+            if target in self.fn.instrs:
+                self.labels.add(target)
+                if target <= src:
+                    continuations.add(target)
+
+        for idx, a in enumerate(self.instrs):
             ins = self.b.instr(a)
             if ins is None:
                 continue
             if ins.has("delay"):
                 self.slots.add(a + 2)
-            t = ins.target
-            if t is not None and ins.mnem in ("bt", "bf", "bt/s", "bf/s", "bra") and t in self.fn.instrs:
-                self.labels.add(t)
-            if ins.mnem == "braf":
-                targets = self._braf_targets(a, tables)
-                if targets:
-                    self.tables[a] = targets
-                    self.labels.update(t for t in targets if t in self.fn.instrs)
-
-    def _braf_targets(self, a: int, tables: dict) -> list[int]:
-        """Find the table this braf uses: the nearest table recorded for the function whose
-        targets are relative to this braf (target = braf + 4 + entry)."""
-        best = []
-        for table, (count, size) in tables.items():
-            targets = []
-            for k in range(count):
-                e = self.b.u8(table + k) if size == 1 else self.b.u16(table + 2 * k)
-                e = _sext(e, 8 * size)
-                targets.append(a + 4 + e)
-            if all(t in self.fn.instrs for t in targets) and (not best or abs(table - a) < best[0]):
-                best = [abs(table - a), targets]
-        return best[1] if best else []
+            if ins.has("call") or ins.mnem == "sleep":
+                ret = a + (4 if ins.has("call") else 2)
+                if ret in self.fn.instrs:
+                    continuations.add(ret)
+            elif ins.target is not None:
+                edge(a, ins.target)
+            elif ins.mnem == "braf":
+                for target in self.fn.braf_targets.get(a, ()):
+                    edge(a, target)
+            elif a in self.fn.absolute_tables:
+                for target in self.fn.absolute_tables[a][2]:
+                    edge(a, target)
+            elif ins.mnem == "jmp":
+                static = self._const_target(idx, ins.n)
+                if static is not None:
+                    self.static_jumps[a] = static
+                    edge(a, self.b.canon(static))
+        self.continuations = sorted(continuations)
+        self.labels.update(continuations)
 
     def _const_target(self, idx: int, reg: int) -> int | None:
         """Statically known value of a register used by a call at self.instrs[idx]."""
@@ -108,7 +112,22 @@ class FunctionEmitter:
 
     # ------------------------------------------------------------------ emission
     def emit(self) -> str:
-        out = [f"void {fname(self.fn.entry)}(kr_ctx *c) {{", f"    KR_ENTER({_u32(self.fn.entry)});"]
+        out = [f"void {fname(self.fn.entry)}(kr_ctx *c) {{"]
+        if self.continuations:
+            out.append("    uint32_t resume = c->resume; c->resume = 0;")
+            out += ["    if (resume) {", "        switch (resume) {"]
+            for ret in self.continuations:
+                out.append(f"        case {_u32(ret)}: goto L_{ret:08x};")
+            out += [f"        default: kr_bad_jump(c, {_u32(self.fn.entry)}, resume); return;",
+                    "        }", "    }"]
+        out.append(f"    KR_ENTER({_u32(self.fn.entry)});")
+        if self.fn.entry not in self.fn.instrs:
+            out.append(f"    kr_fell_off(c, {_u32(self.fn.entry)}); return;")
+            out.append("}")
+            return "\n".join(out) + "\n"
+        out.append(f"    goto L_{self.fn.entry:08x};")
+        # Blocks are address-sorted so shared tails keep their labels. A discovered function
+        # can own blocks below its entry, so never rely on the first block being the entry.
         i = 0
         n = len(self.instrs)
         while i < n:
@@ -157,7 +176,7 @@ class FunctionEmitter:
         virtual time for the loop's length and is a safe point for interrupts."""
         if target in self.fn.instrs:
             if src is not None and target <= src:
-                return f"KR_POLL({self._loop_cost(target, src, slot)}u); goto L_{target:08x};"
+                return f"KR_POLL_AT({self._loop_cost(target, src, slot)}u, {_u32(target)}); goto L_{target:08x};"
             return f"goto L_{target:08x};"
         if target in self.known:
             return f"{self._callee(target)}(c); return;"
@@ -191,26 +210,43 @@ class FunctionEmitter:
             return ["{", "    " + self._slot(ins), "    " + self._goto(ins.target, a), "}"]
         if m == "bsr":
             t = ins.target
-            call = (f"c->pr = {_u32(a + 4)}; {self._callee(t)}(c);" if t in self.known or t in self.overrides
-                    else f"c->pr = {_u32(a + 4)}; kr_call(c, {_u32(t)});")
-            return ["{", "    " + self._slot(ins), "    " + call, "}"]
+            ret = _u32(a + 4)
+            call = (f"c->pr = {ret}; {self._callee(t)}(c);" if t in self.known or t in self.overrides
+                    else f"c->pr = {ret}; kr_call(c, {_u32(t)});")
+            return ["{", "    " + self._slot(ins), "    " + call,
+                    "    if (c->resume) return;",
+                    f"    if (c->pr != {ret}) {{ c->resume = c->pr; return; }}", "}"]
         if m == "jsr":
             static = self._const_target(idx, ins.n)
             return ["{", f"    uint32_t tgt = {R(ins.n)};", "    " + self._slot(ins),
-                    "    " + self._call("tgt", static, a + 4), "}"]
+                    "    " + self._call("tgt", static, a + 4),
+                    "    if (c->resume) return;",
+                    f"    if (c->pr != {_u32(a + 4)}) {{ c->resume = c->pr; return; }}", "}"]
         if m == "bsrf":
             return ["{", f"    uint32_t tgt = {_u32(a + 4)} + {R(ins.n)};", "    " + self._slot(ins),
-                    "    " + self._call("tgt", None, a + 4), "}"]
+                    "    " + self._call("tgt", None, a + 4),
+                    "    if (c->resume) return;",
+                    f"    if (c->pr != {_u32(a + 4)}) {{ c->resume = c->pr; return; }}", "}"]
         if m == "rts":
             return ["{", "    " + self._slot(ins), "    return;", "}"]
         if m == "rte":
             return ["{", "    " + self._slot(ins), "    kr_rte(c); return;", "}"]
         if m == "jmp":
-            static = self._const_target(idx, ins.n)
+            static = self.static_jumps.get(a)
             fn = self.b.canon(static & 0xFFFFFFFF) if static is not None else None
             lines = ["{", f"    uint32_t tgt = {R(ins.n)};", "    " + self._slot(ins)]
+            if a in self.fn.absolute_tables:
+                lines.append("    switch (tgt) {")
+                table, _, targets = self.fn.absolute_tables[a]
+                # The guest loads the raw pointer, which can alias the canonical code label.
+                cases = {self.b.u32(table + 4 * k): t for k, t in enumerate(targets)}
+                for raw, target in sorted(cases.items()):
+                    if target in self.fn.instrs:
+                        lines.append(f"    case {_u32(raw)}: {self._goto(target, a)}")
+                lines += [f"    default: kr_bad_jump(c, {_u32(a)}, tgt); return;", "    }", "}"]
+                return lines
             if fn is not None and fn in self.fn.instrs:
-                lines.append(f"    if (tgt == {_u32(static)}) goto L_{fn:08x};")
+                lines.append(f"    if (tgt == {_u32(static)}) {{ {self._goto(fn, a)} }}")
             elif fn is not None and (fn in self.known or fn in self.overrides):
                 lines.append(f"    if (tgt == {_u32(static)}) {{ {self._callee(fn)}(c); return; }}")
             lines += ["    kr_call(c, tgt); return;", "}"]
@@ -218,8 +254,9 @@ class FunctionEmitter:
         if m == "braf":
             lines = ["{", f"    uint32_t tgt = {_u32(a + 4)} + {R(ins.n)};", "    " + self._slot(ins),
                      "    switch (tgt) {"]
-            for t in sorted(set(self.tables.get(a, []))):
-                lines.append(f"    case {_u32(t)}: goto L_{t:08x};")
+            for t in sorted(set(self.fn.braf_targets.get(a, ()))):
+                if t in self.fn.instrs:
+                    lines.append(f"    case {_u32(t)}: {self._goto(t, a)}")
             lines += [f"    default: kr_bad_jump(c, {_u32(a)}, tgt); return;", "    }", "}"]
             return lines
         return [f"kr_bad_jump(c, {_u32(a)}, 0); /* unhandled branch {ins.text()} */"]
@@ -422,7 +459,7 @@ class FunctionEmitter:
         if mn in simple:
             return simple[mn]
         if mn == "sleep":
-            return f"kr_sleep(c, {_u32(ins.addr)});"
+            return f"kr_sleep(c, {_u32(ins.addr + 2)}); if (c->resume) return;"
         if mn == "trapa":
             return f"kr_trapa(c, {imm_u}u, {_u32(ins.addr)});"
         if mn == "pref":
@@ -546,6 +583,7 @@ def emit_all(an: Analysis, outdir: str, overrides: dict[int, str] | None = None,
         f.write("/* generated by katana-recomp: derived from a game's code, do not commit */\n")
         f.write("#pragma once\n" + "\n".join(header) + "\n")
     paths = []
+    continuations: dict[int, str] = {}
     for k in range(0, len(entries), per_file):
         chunk = entries[k:k + per_file]
         path = os.path.join(outdir, f"func_{k // per_file:03d}.c")
@@ -553,8 +591,11 @@ def emit_all(an: Analysis, outdir: str, overrides: dict[int, str] | None = None,
             f.write("/* generated by katana-recomp: derived from a game's code, do not commit */\n")
             f.write('#include "funcs.h"\n\n')
             for e in chunk:
-                f.write(FunctionEmitter(an, an.functions[e], known, overrides, mutable).emit())
+                emitter = FunctionEmitter(an, an.functions[e], known, overrides, mutable)
+                f.write(emitter.emit())
                 f.write("\n")
+                for ret in emitter.continuations:
+                    continuations.setdefault(ret, fname(e))
         paths.append(path)
     path = os.path.join(outdir, "dispatch.c")
     with open(path, "w") as f:
@@ -562,7 +603,14 @@ def emit_all(an: Analysis, outdir: str, overrides: dict[int, str] | None = None,
         f.write('#include "funcs.h"\n\nconst kr_fn_entry kr_fn_table[] = {\n')
         for e in entries:
             f.write(f"    {{ 0x{e:08x}u, {overrides.get(e, fname(e))} }},\n")
-        f.write(f"}};\nconst uint32_t kr_fn_count = {len(entries)}u;\n")
+        f.write(f"}};\nconst uint32_t kr_fn_count = {len(entries)}u;\n\n")
+        f.write("const kr_fn_entry kr_continuation_table[] = {\n")
+        if continuations:
+            for ret, fn in sorted(continuations.items()):
+                f.write(f"    {{ 0x{ret:08x}u, {fn} }},\n")
+        else:
+            f.write("    { 0, 0 },\n")
+        f.write(f"}};\nconst uint32_t kr_continuation_count = {len(continuations)}u;\n")
     paths.append(path)
     return paths
 

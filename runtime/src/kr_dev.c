@@ -3,8 +3,8 @@
  *
  * This is the register-level fallback layer (architecture.md, layer 3), kept minimal:
  * vertical blank from virtual time, Holly's interrupt status and masks, the SH-4 timer
- * unit, channel-2 DMA, the tile accelerator's input paths, Maple DMA answering
- * "no device", and render-done after STARTRENDER. Library replacements take over as
+ * unit, channel-2 DMA, the tile accelerator's input paths, a minimal Maple controller,
+ * and render-done after STARTRENDER. Library replacements take over as
  * they arrive.
  *
  * Time is virtual: kr_cycles counts SH-4 cycles as estimated by the generated code
@@ -12,12 +12,14 @@
  * device reads. Nothing here looks at the host clock, so a run is deterministic.
  *
  * Interrupts are delivered at safe points only: function entries, loop back edges,
- * sleep, and polled device reads. Delivery calls the code at VBR+0x600 as a function;
- * its rte returns to here.
+ * and sleep. MMIO reads advance the clock but have no resumable PC. Defer
+ * interrupt delivery until generated code can unwind to a registered safe point.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr.h"
+#include "kr/kr_aica.h"
+#include "kr/kr_maple.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -57,8 +59,14 @@ uint32_t kr_vram64_to_32(uint32_t off);
 #define PVR_REVISION 0x005F8004u
 #define PVR_STARTRENDER 0x005F8014u
 #define PVR_SPG_STATUS 0x005F810Cu
+#define TA_YUV_TEX_BASE 0x005F8148u
+#define TA_YUV_TEX_CTRL 0x005F814Cu
+#define TA_YUV_TEX_CNT  0x005F8150u
 #define PVR_TA_LIST_INIT 0x005F8144u
 #define PVR_TA_LIST_CONT 0x005F8160u
+#define RTC_HIGH 0x00710000u
+#define RTC_LOW 0x00710004u
+#define RTC_START 1577836800u             /* 2000-01-01 00:00:00 UTC, seconds since 1950 */
 
 /* SH-4 on-chip registers */
 #define INTEVT 0xFF000028u
@@ -71,7 +79,7 @@ uint32_t kr_vram64_to_32(uint32_t off);
 /* Holly ISTNRM bits */
 enum {
     IST_RENDER_VIDEO = 0, IST_RENDER_ISP = 1, IST_RENDER_TSP = 2,
-    IST_VBLANK_IN = 3, IST_VBLANK_OUT = 4,
+    IST_VBLANK_IN = 3, IST_VBLANK_OUT = 4, IST_YUV = 6,
     IST_TA_OPAQUE = 7, IST_TA_OPAQUE_MOD = 8, IST_TA_TRANS = 9, IST_TA_TRANS_MOD = 10,
     IST_MAPLE_DMA = 12, IST_CH2_DMA = 19, IST_TA_PUNCH = 21,
 };
@@ -138,10 +146,10 @@ static int holly_level(void) {
     return 0;
 }
 
-static void take_interrupt(kr_ctx *c, uint32_t intevt) {
+static void take_interrupt(kr_ctx *c, uint32_t intevt, uint32_t pc) {
     uint32_t sr = kr_get_sr(c);
     c->ssr = sr;
-    c->spc = 0;            /* the handler returns to its C caller; there is no real PC */
+    c->spc = pc;
     c->sgr = c->r[15];
     p4_set32(INTEVT, intevt);
     kr_set_sr(c, sr | KR_SR_MD | KR_SR_BL | KR_SR_RB);
@@ -150,12 +158,12 @@ static void take_interrupt(kr_ctx *c, uint32_t intevt) {
     in_irq--;
 }
 
-static void deliver(kr_ctx *c) {
+static void deliver(kr_ctx *c, uint32_t pc) {
     if (in_irq || (c->sr & KR_SR_BL)) return;
     uint32_t imask = (c->sr & KR_SR_IMASK) >> 4;
     int lvl = holly_level();
     if (lvl && (uint32_t)lvl > imask) {
-        take_interrupt(c, lvl == 6 ? 0x320u : lvl == 4 ? 0x360u : 0x3A0u);
+        take_interrupt(c, lvl == 6 ? 0x320u : lvl == 4 ? 0x360u : 0x3A0u, pc);
         return;
     }
     uint16_t ipra = p4_16(IPRA);
@@ -163,7 +171,7 @@ static void deliver(kr_ctx *c) {
         uint16_t tcr = p4_16(0xFFD80010u + 12u * (uint32_t)ch);
         uint32_t prio = (ipra >> (12 - 4 * ch)) & 0xFu;
         if ((tcr & 0x0120u) == 0x0120u && prio > imask) {   /* UNF and UNIE */
-            take_interrupt(c, 0x400u + 0x20u * (uint32_t)ch);
+            take_interrupt(c, 0x400u + 0x20u * (uint32_t)ch, pc);
             return;
         }
     }
@@ -171,7 +179,10 @@ static void deliver(kr_ctx *c) {
 
 static void maple_dma(kr_ctx *c);
 
-void kr_event(kr_ctx *c) {
+void kr_event_at(kr_ctx *c, uint32_t pc) {
+#ifdef KR_TRACE
+    kr_trace_check_timeout();
+#endif
     tmu_update();
     if (kr_cycles >= next_vblank_in) {
         next_vblank_in += CYCLES_PER_FRAME;
@@ -187,13 +198,16 @@ void kr_event(kr_ctx *c) {
     if (render_done_at && render_done_at < next) next = render_done_at;
     if (next > kr_cycles + CYCLES_PER_LINE) next = kr_cycles + CYCLES_PER_LINE;   /* keep timers fresh */
     kr_next_event = next;
-    deliver(c);
+    deliver(c, pc);
+}
+
+void kr_event(kr_ctx *c) {
+    kr_event_at(c, 0);
 }
 
 void kr_sleep(kr_ctx *c, uint32_t pc) {
-    (void)pc;
     if (kr_next_event > kr_cycles) kr_cycles = kr_next_event;
-    kr_event(c);
+    kr_event_at(c, pc);
 }
 
 /* ---- the tile accelerator's input ------------------------------------------------------------
@@ -246,6 +260,54 @@ void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
 /* The FIFO itself. The translator replaces this; the default only tracks framing. */
 __attribute__((weak)) void kr_ta_fifo(kr_ctx *c, const uint32_t data[8]) { kr_ta_track(c, data); }
 
+/* The YUV converter accepts 32-byte writes from either input path. See
+ * docs/yuv.md for macroblock layout, 64-bit texture addresses and events. */
+static struct {
+    uint8_t data[512];
+    uint32_t bytes, block;
+} yuv;
+
+static void yuv_write(const uint32_t data[8]) {
+    uint32_t ctrl = reg(TA_YUV_TEX_CTRL);
+    int input422 = (ctrl & (1u << 24)) != 0;
+    int tiles = (ctrl & (1u << 16)) != 0;
+    uint32_t columns = (ctrl & 63u) + 1u, rows = ((ctrl >> 8) & 63u) + 1u;
+    uint32_t size = input422 ? 512u : 384u;
+
+    memcpy(yuv.data + yuv.bytes, data, 32);
+    yuv.bytes += 32;
+    if (yuv.bytes != 256 && yuv.bytes < size) return;
+
+    /* Each half has two 8x8 luma planes. For 420 the two halves share one
+     * pair of chroma planes, while 422 supplies new U and V for each half. */
+    uint32_t half = yuv.bytes == 256 ? 0 : 1;
+    const uint8_t *u = yuv.data + (input422 ? half * 256 : 0);
+    const uint8_t *v = u + 64;
+    const uint8_t *luma = u + 128 + (input422 ? 0 : half * 128);
+    uint32_t base = reg(TA_YUV_TEX_BASE);
+    uint32_t stride = tiles ? 32u : columns * 32u;
+    uint32_t start = tiles ? yuv.block * 512u :
+                     (yuv.block / columns) * 16u * stride + (yuv.block % columns) * 32u;
+    uint8_t *vram = kr_vram_ptr();
+    for (uint32_t y = 0; y < 8; y++) {
+        uint32_t line = base + start + (half * 8 + y) * stride;
+        for (uint32_t x = 0; x < 16; x += 2) {
+            uint32_t chroma = (input422 ? y : half * 4 + y / 2) * 8 + x / 2;
+            uint32_t lum = (x / 8) * 64 + y * 8 + (x & 7u);
+            uint32_t off = kr_vram64_to_32((line + 2 * x) & 0x007FFFFCu);
+            uint8_t pair[] = {u[chroma], luma[lum], v[chroma], luma[lum + 1]};
+            memcpy(vram + off, pair, sizeof pair);
+        }
+    }
+    if (!half) return;
+    yuv.bytes = 0;
+    set_reg(TA_YUV_TEX_CNT, ++yuv.block);
+    if (yuv.block == columns * rows) {
+        yuv.block = 0;
+        kr_holly_raise(IST_YUV);
+    }
+}
+
 /* Every 32-byte block sent to area 4 (by store queue or channel-2 DMA) arrives here. */
 void kr_ta_write(kr_ctx *c, uint32_t phys, const uint32_t data[8]) {
     /* 0x10000000 and its mirror 0x12000000: polygon FIFO (8 MB), YUV converter (8 MB), then
@@ -253,7 +315,7 @@ void kr_ta_write(kr_ctx *c, uint32_t phys, const uint32_t data[8]) {
     phys &= 0x1FFFFFFFu;
     uint32_t sub = phys & 0x01FFFFFFu;
     if (sub < 0x00800000u) { kr_ta_fifo(c, data); return; }
-    if (sub < 0x01000000u) return;                   /* YUV converter: not yet */
+    if (sub < 0x01000000u) { yuv_write(data); return; }
     int bus32 = (phys & 0x02000000u) ? (reg(SB_LMMODE1) & 1u) : (reg(SB_LMMODE0) & 1u);
     uint8_t *vram = kr_vram_ptr();
     uint32_t off = phys & 0x007FFFE0u;
@@ -284,14 +346,14 @@ static void ch2_dma(kr_ctx *c) {
     kr_holly_raise(IST_CH2_DMA);
 }
 
-/* Maple: walk the descriptor list and answer every frame with "no device" until the
- * peripheral library is replaced. Descriptor: control word (bit 31 last, bits 7-0 frame
- * length in words), receive address, then the frame (header word + length words). */
+/* Maple: walk the descriptor list; the helper answers each frame. Descriptor: control
+ * word (bit 31 last, bits 7-0 frame length in words), receive address, then the frame
+ * (header word + length words). */
 static void maple_dma(kr_ctx *c) {
     uint32_t desc = reg(SB_MDSTAR);
     for (int guard = 0; guard < 64; guard++) {
-        uint32_t w0 = kr_read32(c, desc), recv = kr_read32(c, desc + 4);
-        kr_write32(c, recv, 0xFFFFFFFFu);
+        uint32_t w0 = kr_read32(c, desc);
+        kr_maple_frame(c, desc);
         desc += 12u + 4u * (w0 & 0xFFu);
         if (w0 & 0x80000000u) break;
     }
@@ -305,13 +367,20 @@ static int in_tmu(uint32_t a) { return a >= 0xFFD80000u && a < 0xFFD80030u; }
 
 /* Returns 1 and sets *v if the read is handled here; 0 falls through to plain storage. */
 int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
+    (void)c;
     if (in_tmu(a)) {                                  /* bring the counters up to date */
         kr_cycles += 16;
         tmu_update();
         return 0;
     }
-    if (a >= 0xE0000000u || size != 4) return 0;
+    if (a >= 0xE0000000u) return 0;
     uint32_t p = a & 0x1FFFFFFFu;
+    if ((size == 2 || size == 4) && (p == RTC_HIGH || p == RTC_LOW)) {
+        uint32_t seconds = RTC_START + (uint32_t)(kr_cycles / CPU_HZ);
+        *v = p == RTC_HIGH ? seconds >> 16 : seconds & 0xFFFFu;
+        return 1;                                      /* 16-bit registers, zero-extended on 32-bit reads */
+    }
+    if (size != 4) return 0;
     switch (p) {
     case PVR_ID:                                     /* read-only chip identification: Kamui2 */
         *v = 0x17FD11DBu;                            /* refuses to start on anything but the */
@@ -321,7 +390,6 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
         return 1;
     case PVR_SPG_STATUS: {
         kr_cycles += 200;                            /* a polling loop lets time pass */
-        if (kr_cycles >= kr_next_event) kr_event(c);
         uint32_t line = (uint32_t)((kr_cycles % CYCLES_PER_FRAME) / CYCLES_PER_LINE);
         *v = line | (line >= VBLANK_LINE ? 1u << 11 : 0) |
              (line >= VBLANK_LINE && line < VBLANK_LINE + 3 ? 1u << 13 : 0);
@@ -332,7 +400,6 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
         return 1;
     case SB_ISTNRM:
         kr_cycles += 50;
-        if (kr_cycles >= kr_next_event) kr_event(c);
         *v = (reg(p) & 0x3FFFFFu) | (reg(SB_ISTEXT) ? 1u << 30 : 0) | (reg(SB_ISTERR) ? 1u << 31 : 0);
         return 1;
     case SB_C2DST:
@@ -348,8 +415,17 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
     if (in_tmu(a)) { tmu_update(); return 0; }
     if (a >= 0xE0000000u) return 0;
     uint32_t p = a & 0x1FFFFFFFu;
+    if (p >= 0x00800000u && p < 0x00A00000u &&
+        kr_aica_write(p - 0x00800000u, size, v)) return 1;
     if (size != 4) return 0;
     switch (p) {
+    case TA_YUV_TEX_BASE:
+        set_reg(p, v & 0x00FFFFF8u);
+        set_reg(TA_YUV_TEX_CNT, 0);
+        yuv.bytes = yuv.block = 0;
+        return 1;
+    case TA_YUV_TEX_CNT:                              /* read-only */
+        return 1;
     case SB_ISTNRM:                                  /* write 1 to clear */
     case SB_ISTERR:
         set_reg(p, reg(p) & ~v);

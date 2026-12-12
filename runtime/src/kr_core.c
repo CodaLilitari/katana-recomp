@@ -8,6 +8,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr.h"
+#include "kr/kr_aica.h"
 
 #include <fenv.h>
 #include <stdio.h>
@@ -43,6 +44,7 @@ void kr_runtime_init(void) {
         fprintf(stderr, "katana-recomp: out of memory\n");
         exit(1);
     }
+    kr_aica_reset(kr_aica_ram);
 }
 
 static void warn_once(const char *what, uint32_t a) {
@@ -187,7 +189,22 @@ static kr_fn find_copy(uint32_t target) {
     return found;
 }
 
-void kr_call(kr_ctx *c, uint32_t target) {
+extern const kr_fn_entry kr_continuation_table[];
+extern const uint32_t kr_continuation_count;
+
+static unsigned kr_call_depth;
+
+static kr_fn lookup_continuation(uint32_t target) {
+    uint32_t lo = 0, hi = kr_continuation_count;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (kr_continuation_table[mid].addr < target) lo = mid + 1; else hi = mid;
+    }
+    return (lo < kr_continuation_count && kr_continuation_table[lo].addr == target) ?
+           kr_continuation_table[lo].fn : NULL;
+}
+
+static void kr_call_once(kr_ctx *c, uint32_t target) {
     /* code in RAM is called through any mirror (P2 uncached aliases are common in start-up
      * and cache-control code); the dispatch table is keyed by the P1 (0x8C......) address */
     if (kr_is_ram(target)) target = 0x8C000000u | (target & 0x00FFFFFFu);
@@ -206,6 +223,40 @@ void kr_call(kr_ctx *c, uint32_t target) {
     if (fn) { fn(c); return; }
     fprintf(stderr, "katana-recomp: call to unknown function %08x (pr %08x)\n", target, c->pr);
     abort();
+}
+
+void kr_call(kr_ctx *c, uint32_t target) {
+    unsigned depth = kr_call_depth++;
+    kr_call_once(c, target);
+
+    /* A nested call returns to its generated caller even when that call requested a
+     * non-local continuation. Only once all generated frames have unwound does the outer
+     * trampoline transfer control to the pending interior label. */
+    if (depth == 0) {
+        while (c->resume != 0) {
+            target = c->resume;
+            if (kr_is_ram(target)) target = 0x8C000000u | (target & 0x00FFFFFFu);
+            /* A loop can resume at its own entry address. Prefer the continuation
+             * so the generated switch bypasses KR_ENTER and its event poll. */
+            kr_fn fn = lookup_continuation(target);
+            if (fn) {
+                c->resume = target;   /* the switch also expects the canonical P1 address */
+            } else {
+                c->resume = 0;
+                fn = lookup(target);
+                if (!fn) {
+                    fprintf(stderr, "katana-recomp: unknown non-local resume target %08x (pr %08x)\n",
+                            target, c->pr);
+                    abort();
+                }
+            }
+            fn(c);
+            /* The restored context has no native caller left. If it returned with rts,
+             * continue through its guest PR instead of returning from the outer host call. */
+            if (c->resume == 0) c->resume = c->pr;
+        }
+    }
+    kr_call_depth--;
 }
 
 void kr_bad_jump(kr_ctx *c, uint32_t from, uint32_t target) {
@@ -256,6 +307,7 @@ void kr_set_fpscr(kr_ctx *c, uint32_t v) {
 
 void kr_rte(kr_ctx *c) {
     kr_set_sr(c, c->ssr);
+    if (c->spc != 0) c->resume = c->spc;
 }
 
 /* ---- vector instructions ------------------------------------------------------------------ */
