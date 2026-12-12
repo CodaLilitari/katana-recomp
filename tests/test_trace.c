@@ -91,6 +91,58 @@ static void point(kr_ctx *c, uint32_t word, float x, float y, int wide) {
     if (wide) second_half(c, word == LAST ? 0 : UINT32_MAX);
 }
 
+static void header(kr_ctx *c, uint32_t word, uint32_t tcw0, uint32_t tcw1) {
+    kr_write32(c, SQ0 + 12, tcw0);
+    kr_write32(c, SQ0 + 20, tcw1);
+    send_block(c, word, 0);
+}
+
+static void texture_fixture(kr_ctx *c) {
+    kr_write32(c, 0xFF000038u, 0x10);
+    kr_write32(c, 0xFF00003Cu, 0x10);
+    /* Same low 20 bits, distinct raw bases. Scan order disables mip. */
+    header(c, 0x800000C8u, 0x861FFFFFu, 0x480FFFFFu);
+    /* Split header. Count both fields from its first block, once. */
+    header(c, 0x800000E8u, 0x900FFFFFu, 0x1C000040u);
+    second_half(c, UINT32_MAX);
+    /* Sprite offset color looks like a texture but is never a second TCW. */
+    header(c, 0xA0000008u, 0x20000001u, 0xFFFFFFFFu);
+    /* Palette bank bits must not select linear storage or stride. */
+    header(c, 0x800000F8u, 0xEFE00002u, 0x36000002u);
+    /* Missing shadow on a dual header. Record only the primary slot. */
+    header(c, 0x80000048u, 0x38000001u, 0xFFFFFFFFu);
+    header(c, 0x80000000u, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    send_block(c, 0, 0);
+    header(c, 0x81000008u, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    send_block(c, 0, 0);
+    /* A reset between the halves must discard both texture fields. */
+    header(c, 0x800000E8u, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    kr_write32(c, LIST_CONT, 0x80000000u);
+    header(c, 0x800000E8u, 0xFFFFFFFFu, 0xFFFFFFFFu);
+}
+
+static void xy_fixture(kr_ctx *c) {
+    kr_write32(c, 0xFF000038u, 0x10);
+    send_block(c, 0x80000000u, 0);
+    /* AB, AC, BC, then three coincident projected points. */
+    for (unsigned i = 0; i < 4; ++i) {
+        point(c, VERTEX, 0, 0, 0);
+        point(c, VERTEX, i == 1 || i == 2 ? 1 : 0, 0, 0);
+        kr_write32(c, SQ0 + 12, kr_f_bits(1));
+        point(c, LAST, i == 0 || i == 2 ? 1 : -0.0f, 0, 0);
+        kr_write32(c, SQ0 + 12, 0);
+    }
+    /* Three different points on one line. */
+    point(c, VERTEX, 1, 3, 0);
+    point(c, VERTEX, 2, 2, 0);
+    point(c, LAST, 3, 1, 0);
+    /* One potential repeated pair in a discarded strip. */
+    point(c, VERTEX, 1, 1, 0);
+    point(c, VERTEX, 1, 1, 0);
+    point(c, VERTEX, 2, 2, 0);
+    send_block(c, 0, 0);
+}
+
 static void geometry_fixture(kr_ctx *c) {
     kr_write32(c, 0xFF000038u, 0x10);
     kr_write32(c, 0xFF00003Cu, 0x10);
@@ -174,6 +226,8 @@ static void sq_fixture(kr_ctx *c) {
 static void start(kr_ctx *c) {
     if (getenv("KR_FIXTURE_SQ")) sq_fixture(c);
     if (getenv("KR_FIXTURE_TA")) ta_fixture(c);
+    if (getenv("KR_FIXTURE_TEXTURE")) texture_fixture(c);
+    if (getenv("KR_FIXTURE_XY")) xy_fixture(c);
     if (getenv("KR_FIXTURE_GEOMETRY")) geometry_fixture(c);
     KR_ENTER(0x8C010000u);
     c->r[4] = 0xFFFFFFFFu;

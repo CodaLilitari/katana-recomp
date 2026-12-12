@@ -48,6 +48,7 @@ In the order a game needs them to reach its menus, then gameplay: system and tim
 Register-level handling for what the scanner shows a game's own code doing, one documented case at a time. Demolition already needs one: its game code sends tile-accelerator data through the store queues, so the store queues (with QACR and `pref`) and a **tile-accelerator command translator** that turns TA parameters into GPU draw calls come early, alongside the Kamui2 replacement.
 
 - [x] [Trace guest store-queue destinations and TA parameters](graphics-trace.md), including split blocks, list completion and nonfinite polygon coordinates
+- [x] [Count texture references](graphics-trace.md#texture-references) by raw base, format and layout, and distinguish repeated XY positions from other zero-area candidates
 - [ ] Verify geometry, texture references and material state against a renderer
 
 ## Phase 6: platform features

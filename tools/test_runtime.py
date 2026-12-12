@@ -77,8 +77,15 @@ def check_trace(exe, tmp, env):
           "ta polygons=7 sprites=0 modifiers=0 textured=4 vertices=27 strips=5 lists=1,0,0,0,0",
           "ta orphans=0 invalid_lists=0 partial=1 reserved=0 nonfinite_xyz=1 short_strips=2 pending=1",
           "ta geometry complete_strips=3 short_one=1 short_two=1 interrupted_strips=4 dropped_vertices=9 "
-          "open_vertices=3 triangle_candidates=6 nonfinite_triangles=3 zero_area_xy=1 polygon_vertices=27",
+          "open_vertices=3 triangle_candidates=6 nonfinite_triangles=3 zero_area_xy=1 polygon_vertices=27 repeated_xy=0",
           KR_CYCLES="10000", KR_FIXTURE_GEOMETRY="1")
+    check(0, "ta geometry complete_strips=5 short_one=0 short_two=0 interrupted_strips=1 dropped_vertices=3 "
+          "open_vertices=0 triangle_candidates=5 nonfinite_triangles=0 zero_area_xy=5 polygon_vertices=18 repeated_xy=4",
+          KR_CYCLES="10000", KR_FIXTURE_XY="1")
+    check(0, "ta polygons=5 sprites=1 modifiers=1 textured=5 vertices=0 strips=0 lists=0,0,0,0,0",
+          "ta orphans=0 invalid_lists=0 partial=1 reserved=0 nonfinite_xyz=0 short_strips=0 pending=1",
+          "ta textures slots=8 secondary=3 bases=5 high=1 linear=2 stride=1 mip=2 vq=2 invalid_dual=1 "
+          "formats=1,1,1,1,1,1,1,1", KR_CYCLES="10000", KR_FIXTURE_TEXTURE="1")
     if "sq pc=" in check(0, KR_CYCLES="10000", KR_FIXTURE_SQ="1"):
         raise RuntimeError("unexpected store queue logging")
     check(0, "sq pc=8c011000 low=0c000000 high=0c000040 q0=2 q1=2",

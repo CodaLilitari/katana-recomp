@@ -68,8 +68,9 @@ See [System Architecture, pp. 179 and 190](https://segaretro.org/images/7/78/Dre
 | `triangle_candidates` | Sum of `n - 2` for each complete strip of length `n` |
 | `nonfinite_triangles` | Candidates with a nonfinite X, Y or Z on any of the three vertices |
 | `zero_area_xy` | Remaining candidates whose two XY cross-product terms compare equal in double precision, without a tolerance |
+| `repeated_xy` | Subset of zero-area candidates with at least two equal XY positions. Signed zeros compare equal. A triangle with three identical positions counts once. |
 
-The last two categories are disjoint subsets of the total candidates. A
+The nonfinite and zero-area categories are disjoint subsets of the total candidates. A
 zero-area triangle can be part of a strip connector. Keep it in the total
 when checking the following identities.
 
@@ -85,6 +86,43 @@ and `partial` separately. The [synthetic trace](../tests/test_trace.c)
 covers nonfinite positions in overlapping triangles, collinear points,
 dual-volume headers, multiple strips per header and interruption paths.
 Run `python -B tools/test_runtime.py` to check the emitted counts.
+
+### Texture references
+
+The `ta textures` line describes references in completed global parameters.
+No texture bytes or addresses are printed. These counts include headers
+that never receive a vertex. Repeated headers count again.
+
+* `slots` counts one texture control word (TCW) per textured polygon or
+  sprite header, plus `secondary` for a second volume. The TCWs are at
+  offsets 12 and 20 in the first block. On a sprite the second location
+  is color. Modifier volume headers have no TCW. A split header only
+  counts after the second block arrives.
+* `invalid_dual` counts textured polygon headers that request two volumes
+  without the shadow bit or with floating-point color. Only the primary
+  slot is counted in these cases.
+* `bases` counts distinct raw TCW address fields across the run. Each is
+  an eight-byte unit. A 256 KiB bitmap covers all 21 bits in trace builds.
+  `high` counts references starting at or above 8 MiB. A low base alone
+  cannot show whether an entire texture fits or has been uploaded.
+* `linear` counts non-twiddled slots and `stride` the subset selecting
+  the programmed stride. On paletted textures these bits select a palette.
+  `mip` counts mipmapped twiddled slots. `vq` counts the compression flag
+  independently, so the two counts can overlap. For VQ the base refers to
+  the codebook.
+* `formats` lists eight raw format counts in order. They are ARGB1555,
+  RGB565, ARGB4444, YUV422, bump, 4-bit palette, 8-bit palette and reserved.
+  The hardware treats the last encoding as 1555. The trace keeps it separate.
+
+The sum of the format counts equals `slots`, which also equals
+`textured + secondary`. A single base can hold different data at different
+times. Use the counts for deciding which layouts need support. They cannot
+establish how many unique images were sampled.
+
+See [System Architecture, pp. 184-185](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=184)
+for global parameters, [pp. 212-213](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=212)
+for the TCW and [KallistiOS texture formats](https://kos-docs.dreamcast.wiki/group__pvr__txr__fmts.html)
+for the equivalent format flags.
 
 ## Transfer bounds
 

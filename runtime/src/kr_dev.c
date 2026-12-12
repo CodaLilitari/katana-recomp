@@ -262,15 +262,48 @@ static struct {
 static struct {
     uint64_t polygons, sprites, modifiers, textured, vertices, lists[5];
     uint64_t orphans, invalid, partial, reserved, nonfinite, strips, short_strips;
-    uint64_t polygon_vertices, short_one, interrupted, dropped, triangles, nonfinite_triangles, zero_area;
-    uint32_t first_word;
+    uint64_t polygon_vertices, short_one, interrupted, dropped, triangles, nonfinite_triangles, zero_area, repeated;
+    uint32_t first_word, tcw[2];
     int has_vertices, polygon;
 } stats;
 
 static struct {
-    uint64_t length, nonfinite, zero_area;
+    uint64_t length, nonfinite, zero_area, repeated;
     struct { double x, y; int bad_xyz; } a, b, current;
 } strip;
+
+/* System Architecture pp. 184-185 and 212-213. The raw base field has
+ * 21 bits in units of eight bytes. Count distinct field values without
+ * aliasing the upper half onto the retail 8 MiB of texture memory. */
+static struct {
+    uint64_t slots, secondary, high, linear, stride, mip, vq, formats[8], invalid_dual;
+    uint32_t bases;
+    uint8_t seen[1u << 18];
+} textures;
+
+static void trace_texture(uint32_t tcw) {
+    uint32_t base = tcw & 0x1FFFFFu;
+    uint8_t *byte = &textures.seen[base >> 3];
+    uint8_t mask = (uint8_t)(1u << (base & 7u));
+    if (!(*byte & mask)) {
+        *byte |= mask;
+        textures.bases++;
+    }
+    if (base >= 0x100000u) textures.high++;
+
+    unsigned format = (tcw >> 27) & 7u;
+    textures.slots++;
+    textures.formats[format]++;
+    if (tcw & (1u << 30)) textures.vq++;
+    /* Palette selectors occupy the scan order and stride bits. Mip is
+     * ignored for linear textures. Count flags, without sampling VRAM. */
+    if (format != 5 && format != 6 && (tcw & (1u << 26))) {
+        textures.linear++;
+        if (tcw & (1u << 25)) textures.stride++;
+    } else if (tcw & (1u << 31)) {
+        textures.mip++;
+    }
+}
 
 static void trace_ta_summary(void) {
     fprintf(stderr, "katana-recomp: ta polygons=%llu sprites=%llu modifiers=%llu textured=%llu "
@@ -288,12 +321,22 @@ static void trace_ta_summary(void) {
             (unsigned long long)stats.nonfinite, (unsigned long long)stats.short_strips, ta.skip);
     fprintf(stderr, "katana-recomp: ta geometry complete_strips=%llu short_one=%llu short_two=%llu "
             "interrupted_strips=%llu dropped_vertices=%llu open_vertices=%llu "
-            "triangle_candidates=%llu nonfinite_triangles=%llu zero_area_xy=%llu polygon_vertices=%llu\n",
+            "triangle_candidates=%llu nonfinite_triangles=%llu zero_area_xy=%llu polygon_vertices=%llu repeated_xy=%llu\n",
             (unsigned long long)(stats.strips - stats.short_strips), (unsigned long long)stats.short_one,
             (unsigned long long)(stats.short_strips - stats.short_one), (unsigned long long)stats.interrupted,
             (unsigned long long)stats.dropped, (unsigned long long)strip.length,
             (unsigned long long)stats.triangles, (unsigned long long)stats.nonfinite_triangles,
-            (unsigned long long)stats.zero_area, (unsigned long long)stats.polygon_vertices);
+            (unsigned long long)stats.zero_area, (unsigned long long)stats.polygon_vertices,
+            (unsigned long long)stats.repeated);
+    fprintf(stderr, "katana-recomp: ta textures slots=%llu secondary=%llu bases=%u high=%llu "
+            "linear=%llu stride=%llu mip=%llu vq=%llu invalid_dual=%llu formats=",
+            (unsigned long long)textures.slots, (unsigned long long)textures.secondary, textures.bases,
+            (unsigned long long)textures.high, (unsigned long long)textures.linear,
+            (unsigned long long)textures.stride, (unsigned long long)textures.mip,
+            (unsigned long long)textures.vq, (unsigned long long)textures.invalid_dual);
+    for (unsigned i = 0; i < 8; i++)
+        fprintf(stderr, "%s%llu", i ? "," : "", (unsigned long long)textures.formats[i]);
+    fputc('\n', stderr);
 }
 
 /* See System Architecture sections 3.7.4.3 and 3.7.6.1. Only an explicit
@@ -309,6 +352,7 @@ static void finish_strip(int eos) {
             stats.triangles += strip.length - 2;
             stats.nonfinite_triangles += strip.nonfinite;
             stats.zero_area += strip.zero_area;
+            stats.repeated += strip.repeated;
         }
     } else if (strip.length) {
         stats.interrupted++;
@@ -328,6 +372,12 @@ static void trace_polygon_vertex(uint32_t pcw) {
         } else if ((strip.b.x - strip.a.x) * (strip.current.y - strip.a.y) ==
                    (strip.b.y - strip.a.y) * (strip.current.x - strip.a.x)) {
             strip.zero_area++;
+            /* Count a triangle at most once, including when all three
+             * projected positions coincide. Signed zero compares equal. */
+            if ((strip.a.x == strip.b.x && strip.a.y == strip.b.y) ||
+                (strip.a.x == strip.current.x && strip.a.y == strip.current.y) ||
+                (strip.b.x == strip.current.x && strip.b.y == strip.current.y))
+                strip.repeated++;
         }
     }
     strip.a = strip.b;
@@ -349,7 +399,21 @@ static void trace_parameter(void) {
         if (pcw >> 29 == 5) stats.sprites++;
         else if (ta.list == 1 || ta.list == 3) { stats.modifiers++; break; }
         else { stats.polygons++; stats.polygon = 1; }
-        if (pcw & 8u) stats.textured++;
+        if (pcw & 8u) {
+            stats.textured++;
+            trace_texture(stats.tcw[0]);
+            /* Sprites have an offset color in the second slot. For
+             * polygons, two-volume mode needs shadow and excludes
+             * floating-point color. Do not guess a second TCW there. */
+            if (stats.polygon && (pcw & 0x40u)) {
+                if (!(pcw & 0x80u) || ((pcw >> 4) & 3u) == 1) {
+                    textures.invalid_dual++;
+                } else {
+                    textures.secondary++;
+                    trace_texture(stats.tcw[1]);
+                }
+            }
+        }
         break;
     case 7:
         if (!ta.open) { stats.orphans++; break; }
@@ -386,6 +450,10 @@ void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
     uint32_t pcw = d[0];
 #ifdef KR_TRACE
     stats.first_word = pcw;
+    if ((pcw >> 29 == 4 || pcw >> 29 == 5) && (pcw & 8u)) {
+        stats.tcw[0] = d[3];
+        stats.tcw[1] = d[5];
+    }
     if (pcw >> 29 == 7 && stats.polygon) {
         /* Reject NaNs and infinities before evaluating any guest floats. */
         strip.current.bad_xyz = 0;
