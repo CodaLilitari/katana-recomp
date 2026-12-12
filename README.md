@@ -2,7 +2,9 @@
 
 A clean-room toolkit for native PC ports of Sega Dreamcast games built on Sega's Katana SDK. It recompiles a game's own SH-4 code into C ahead of time and replaces the SDK's libraries (Shinobi, Kamui2, CRI's ADX and Sofdec) with native code, so the game runs as a PC program rather than on an emulated console. Register-level handling of the hardware is kept only for what a game's own code does directly.
 
-**Headless progress.** A local US V1.001 Demolition build now reads the logo movies, responds to scripted input, streams from disc, enters the level loop and handles pause and resume on Windows and Linux. The [game project](https://github.com/CodaLilitari/demolition-dc-recomp/blob/main/docs/startup.md) records the checks. The renderer and audio output remain unfinished. See [architecture](docs/architecture.md), [roadmap](docs/roadmap.md) and [handoff](docs/handoff.md).
+**First project** · [OpenDemolition](https://github.com/CodaLilitari/demolition-dc-recomp) is a native PC port of *Star Wars: Demolition* for Dreamcast. Its [21 headless checks](https://github.com/CodaLilitari/demolition-dc-recomp/blob/main/docs/startup.md#check-the-build) produced matching summaries on Windows and Linux. The [arena report](https://github.com/CodaLilitari/demolition-dc-recomp/blob/main/docs/arenas.md#cross-platform-retest) covers all eight level loops. The [Desert graph](https://github.com/CodaLilitari/demolition-dc-recomp/blob/main/docs/motion.md#reading-the-graph) shows how controller input changes vehicle positions. Rendering and audible playback remain unfinished.
+
+[Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Developer handoff](docs/handoff.md)
 
 ## Why
 

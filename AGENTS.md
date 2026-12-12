@@ -4,7 +4,7 @@ These rules apply to human contributors and AI agents alike. The design is in [d
 
 ## Generic only
 
-This repository holds what every Katana game can use: the recompiler, the runtime, the native replacements for the SDK libraries, and the tools. Anything that belongs to one game (its addresses, symbol names, config, patches, feature glue) lives in that game's repository, which uses this one as a submodule. The first is [demolition-dc-recomp](https://github.com/CodaLilitari/demolition-dc-recomp).
+This repository holds what every Katana game can use: the recompiler, the runtime, the native replacements for the SDK libraries, and the tools. Anything that belongs to one game (its addresses, symbol names, config, patches, feature glue) lives in that game's repository, which uses this one as a submodule. The first is [OpenDemolition](https://github.com/CodaLilitari/demolition-dc-recomp).
 
 ## Never commit game files or SDK code
 

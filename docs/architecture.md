@@ -66,5 +66,5 @@ Some game code skips the libraries: writing tile-accelerator lists through the s
 | Repository | Holds |
 | --- | --- |
 | katana-recomp (this one) | the recompiler, runtime, library replacements, signature sets and tools; nothing specific to one game |
-| one repository per game, e.g. [demolition-dc-recomp](https://github.com/CodaLilitari/demolition-dc-recomp) | the game's config, symbol names, patches and feature glue; uses this repository as a submodule |
+| one repository per game, e.g. [OpenDemolition](https://github.com/CodaLilitari/demolition-dc-recomp) | the game's config, symbol names, patches and feature glue; uses this repository as a submodule |
 | a decompilation repository per game, later | matching C source of a game's own code, which is game-derived and so never lives in the repositories above |

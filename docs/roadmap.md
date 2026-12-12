@@ -1,6 +1,6 @@
 # Roadmap
 
-The design is in [architecture.md](architecture.md). The first game is Star Wars: Demolition ([demolition-dc-recomp](https://github.com/CodaLilitari/demolition-dc-recomp)), so its libraries come first: Shinobi 1.68, Kamui2, CRI ADX/ADXF 5.55 and Sofdec 1.31.
+The design is in [architecture.md](architecture.md). The first game is Star Wars: Demolition ([OpenDemolition](https://github.com/CodaLilitari/demolition-dc-recomp)), so its libraries come first: Shinobi 1.68, Kamui2, CRI ADX/ADXF 5.55 and Sofdec 1.31.
 
 ## Phase 0: disc tools
 
