@@ -4,7 +4,8 @@ A CHD v5 hunk can span a data track and an audio track. A data sector in a
 `cdfl` hunk needs a FLAC decoder even when the caller only wants its 2048 user
 bytes. Katana reads the image in place. The `tracks` command writes data tracks
 as `trackNN.iso` and lists every track in `disc.toc`. Audio tracks have a dash
-in the file column. There is no CD audio export or playback.
+in the file column. The runtime uses the [track lengths](gdrom.md) for drive status.
+Audio samples remain in the image. There is no audible output.
 
 ## Choose fresh output paths
 

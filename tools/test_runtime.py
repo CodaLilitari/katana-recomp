@@ -17,6 +17,7 @@ SUITES = {
     "gdrom_getscd": ("disc",),
     "dev_dma": CORE,
     "ocram": CORE,
+    "disc_audio": CORE,
     "resume": CORE,
     "trace": (*CORE, "headless"),
 }
@@ -78,6 +79,32 @@ def main():
             extra = ["-DKR_TRACE"] if name == "trace" else []
             subprocess.run([args.cc, *flags, *extra, *sources, *libs, "-o", exe],
                            check=True, cwd=tmp, timeout=90)
+            if name == "disc_audio":
+                # One sector, two adjacent tracks, a gap and a data track.
+                (Path(tmp) / "disc.toc").write_text(
+                    "1 data 0 45000 -\n2 audio 45000 1 -\n3 audio 45001 74 -\n"
+                    "4 audio 45100 75 -\n5 data 45175 150 -\n", encoding="ascii")
+                # Reopen another disc while a PLAY result is outstanding.
+                for folder, body in {
+                    "second": "1 data 0 1 track01.iso\n7 audio 45000 75 -\n",
+                    "empty": "# comment only\n",
+                    "duplicate": "1 data 0 1 track01.iso\n1 audio 1 1 -\n",
+                    "overlap": "2 audio 5 10 -\n3 audio 9 10 -\n",
+                    "crossing": "3 audio 44999 2 -\n",
+                    "empty_track": "3 audio 45000 0 -\n",
+                    "large": "3 audio 45000 16777215 -\n",
+                    "overflow": "3 audio 45000 4294967297 -\n",
+                    "invalid": "3 audio 45000 -1 -\n",
+                    "extra": "3 audio 45000 1 - trailing\n",
+                    "high_number": "100 audio 45000 1 -\n",
+                    "bad_path": "1 data 0 1 ../test.bin\n",
+                    "missing_file": "3 data 45000 1 track03.iso\n",
+                }.items():
+                    target = Path(tmp) / folder
+                    target.mkdir()
+                    (target / "disc.toc").write_text(body, encoding="ascii")
+                    if "track01.iso" in body:
+                        (target / "track01.iso").write_bytes(b"\x5a" * 2048)
             if name == "trace":
                 check_trace(exe, tmp, env)
             else:

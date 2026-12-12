@@ -28,35 +28,6 @@ static struct track {
 static int n_tracks;
 static int log_gdrom;
 
-int kr_disc_open(const char *dir) {
-    char path[1024];
-    snprintf(path, sizeof path, "%s/disc.toc", dir);
-    FILE *toc = fopen(path, "r");
-    if (!toc) { perror(path); return 0; }
-    char line[512];
-    while (fgets(line, sizeof line, toc) && n_tracks < 100) {
-        if (line[0] == '#') continue;
-        struct track *t = &tracks[n_tracks];
-        char type[16], file[256];
-        unsigned lba, frames;
-        if (sscanf(line, "%d %15s %u %u %255s", &t->number, type, &lba, &frames, file) != 5) continue;
-        t->data = strcmp(type, "data") == 0;
-        t->lba = lba;
-        t->frames = frames;
-        t->f = NULL;
-        if (strcmp(file, "-") != 0) {
-            snprintf(path, sizeof path, "%s/%s", dir, file);
-            t->f = fopen(path, "rb");
-            if (!t->f) perror(path);
-        }
-        n_tracks++;
-    }
-    fclose(toc);
-    log_gdrom = getenv("KR_LOG_GDROM") != NULL;
-    fprintf(stderr, "katana-recomp: disc with %d tracks from %s\n", n_tracks, dir);
-    return n_tracks > 0;
-}
-
 /* Read 2048-byte sectors by LBA. Returns the number read. */
 uint32_t kr_disc_read(uint32_t lba, uint32_t count, uint8_t *dst) {
     uint32_t done = 0;
@@ -79,7 +50,7 @@ uint32_t kr_disc_read(uint32_t lba, uint32_t count, uint8_t *dst) {
 /* ---- the GD-ROM calls ---------------------------------------------------------------------- */
 
 enum { NO_ACTIVE = 0, PROCESSING = 1, COMPLETED = 2, FAILED = -1 };
-enum { DRIVE_PAUSED = 1, DRIVE_STANDBY = 2 };
+enum { DRIVE_PAUSED = 1, DRIVE_STANDBY = 2, DRIVE_PLAYING = 3 };
 #define DISC_GDROM 0x80u
 
 enum {
@@ -91,6 +62,136 @@ enum {
 static struct request { uint32_t id; int32_t result; uint32_t status[4]; } active;
 static uint32_t next_id = 1;
 static uint32_t sector_mode[4] = {0, 0x2000, 0x400, 2048};
+
+/* CDDA transport only. The TOC supplies durations even when no audio samples
+ * were exported. Keep the elapsed interval in cycles across pause/resume so
+ * fractional sectors never depend on the polling frequency. */
+enum { AUDIO_PLAYING = 0x11, AUDIO_PAUSED = 0x12, AUDIO_ENDED = 0x13 };
+static struct {
+    uint32_t first, sectors, repeat, state;
+    uint64_t origin, elapsed;
+} audio;
+
+static void audio_clear(void) {
+    memset(&audio, 0, sizeof audio);
+}
+
+/* Accept only the local track names produced by dcdisc.py. Parse numbers
+ * without overflowing scanf conversions, including on 32-bit hosts. */
+static int number(const char *s, uint32_t *out) {
+    if (!s || !*s) return 0;
+    uint32_t v = 0;
+    for (; *s; ++s) {
+        unsigned digit = (unsigned)(*s - '0');
+        if (digit > 9 || v > (0xFFFFFFu - digit) / 10u) return 0;
+        v = v * 10u + digit;
+    }
+    *out = v;
+    return 1;
+}
+
+static int parse_toc(FILE *toc, const char *dir, struct track *list, int *count) {
+    const char *ws = " \t\r\n";
+    char line[512], path[1024];
+    while (fgets(line, sizeof line, toc)) {
+        if (!strchr(line, '\n') && !feof(toc)) return 0;
+        char *first = strtok(line, ws);
+        if (!first || *first == '#') continue;
+        uint32_t n, lba, frames;
+        if (!number(first, &n) || n < 1 || n > 99) return 0;
+        char *type = strtok(NULL, ws);
+        if (!type || (strcmp(type, "audio") && strcmp(type, "data"))) return 0;
+        if (!number(strtok(NULL, ws), &lba) || !number(strtok(NULL, ws), &frames) ||
+            !frames || lba + frames + FAD_OFFSET > 0xFFFFFFu ||
+            (lba < 45000u && lba + frames > 45000u)) return 0;
+        char *file = strtok(NULL, ws);
+        if (!file || strtok(NULL, ws)) return 0;
+        if (*count) {
+            const struct track *prev = &list[*count - 1];
+            if ((int)n <= prev->number || lba < prev->lba + prev->frames) return 0;
+        }
+        struct track *t = &list[*count];
+        *t = (struct track){(int)n, !strcmp(type, "data"), lba, frames, NULL};
+        if (strcmp(file, "-")) {
+            char expected[16];
+            snprintf(expected, sizeof expected, "track%02u.iso", (unsigned)n);
+            if (!t->data || strcmp(file, expected)) return 0;
+            int len = snprintf(path, sizeof path, "%s/%s", dir, file);
+            if (len < 0 || (size_t)len >= sizeof path) return 0;
+            t->f = fopen(path, "rb");
+            if (!t->f) { perror(path); return 0; }
+        }
+        (*count)++;
+    }
+    return *count > 0 && !ferror(toc);
+}
+
+static void close_tracks(struct track *list, int count) {
+    for (int i = 0; i < count; ++i)
+        if (list[i].f) fclose(list[i].f);
+}
+
+int kr_disc_open(const char *dir) {
+    char path[1024];
+    int len = snprintf(path, sizeof path, "%s/disc.toc", dir);
+    if (len < 0 || (size_t)len >= sizeof path) return 0;
+    FILE *toc = fopen(path, "r");
+    if (!toc) { perror(path); return 0; }
+    struct track pending[99];
+    int count = 0;
+    int ok = parse_toc(toc, dir, pending, &count);
+    fclose(toc);
+    if (!ok) {
+        close_tracks(pending, count);
+        fprintf(stderr, "katana-recomp: invalid or incomplete disc.toc in %s\n", dir);
+        return 0;
+    }
+    close_tracks(tracks, n_tracks);
+    memcpy(tracks, pending, (size_t)count * sizeof *tracks);
+    n_tracks = count;
+    audio_clear();
+    active.id = 0;
+    log_gdrom = getenv("KR_LOG_GDROM") != NULL;
+    fprintf(stderr, "katana-recomp: disc with %d tracks from %s\n", n_tracks, dir);
+    return 1;
+}
+
+static void audio_update(void) {
+    if (audio.state != AUDIO_PLAYING) return;
+    audio.elapsed = kr_cycles - audio.origin;
+    uint64_t frames = audio.elapsed / KR_CPU_HZ * 75u +
+                      audio.elapsed % KR_CPU_HZ * 75u / KR_CPU_HZ;
+    if (audio.repeat != 15 && frames >= (uint64_t)audio.sectors * (1u + audio.repeat)) {
+        audio.state = AUDIO_ENDED;
+        if (log_gdrom) fprintf(stderr, "gdrom: cdda ended track %u\n", audio.first);
+    }
+}
+
+static int32_t play_tracks(uint32_t first, uint32_t last, uint32_t repeat) {
+    if (!first || last > 99 || last < first || repeat > 15) return FAILED;
+    uint32_t start = 0, end = 0;
+    for (uint32_t n = first; n <= last; n++) {
+        const struct track *track = NULL;
+        for (int i = 0; i < n_tracks; i++) {
+            if (tracks[i].number != (int)n) continue;
+            track = &tracks[i];
+            break;
+        }
+        if (!track || track->data) return FAILED;
+        if (n == first) start = track->lba;
+        else if (end != track->lba || (start >= 45000u) != (track->lba >= 45000u)) return FAILED;
+        end = track->lba + track->frames;
+    }
+    audio.origin = kr_cycles;
+    audio.elapsed = 0;
+    audio.first = first;
+    audio.sectors = end - start;
+    audio.repeat = repeat;
+    audio.state = AUDIO_PLAYING;
+    if (log_gdrom) fprintf(stderr, "gdrom: cdda play tracks %u-%u repeat %u sectors %u\n",
+                           first, last, repeat, audio.sectors);
+    return COMPLETED;
+}
 
 static uint32_t rd(kr_ctx *c, uint32_t a) { return kr_read32(c, a); }
 
@@ -133,6 +234,7 @@ static void get_toc(kr_ctx *c, uint32_t area, uint32_t buf) {
 
 static int32_t run_command(kr_ctx *c, uint32_t cmd, uint32_t params, uint32_t status[4]) {
     memset(status, 0, 4 * sizeof status[0]);
+    audio_update();
     switch (cmd) {
     case CMD_PIOREAD:
     case CMD_DMAREAD: {
@@ -154,23 +256,37 @@ static int32_t run_command(kr_ctx *c, uint32_t cmd, uint32_t params, uint32_t st
         return COMPLETED;
     case CMD_GETSCD: {
         uint32_t selector = rd(c, params), length = rd(c, params + 4), buf = rd(c, params + 8);
-        /* Type 1 is the 14-byte Q-channel response. The observed library path only checks
-         * completion, not its fields; keep the payload deterministic until a consumer needs it. */
+        /* Only byte 1 is modeled in the 14-byte Q-channel response. */
         if (selector != 1 || length < 14 || !kr_is_ram(buf) ||
                 (buf & 0x00FFFFFFu) + 14u > (16u << 20)) return FAILED;
-        for (uint32_t i = 0; i < 14; i++) kr_write8(c, buf + i, 0);
+        for (uint32_t i = 0; i < 14; i++) kr_write8(c, buf + i, i == 1 ? (uint8_t)audio.state : 0);
         return COMPLETED;
     }
-    case CMD_INIT:
+    case CMD_PLAY: {
+        if (!params) return FAILED;
+        uint32_t first = rd(c, params), last = rd(c, params + 4), repeat = rd(c, params + 8);
+        return play_tracks(first, last, repeat);
+    }
     case CMD_PAUSE:
+        if (audio.state == AUDIO_PLAYING) {
+            audio.state = AUDIO_PAUSED;
+            if (log_gdrom) fprintf(stderr, "gdrom: cdda pause track %u\n", audio.first);
+        }
+        return COMPLETED;
     case CMD_RELEASE:
+        if (audio.state == AUDIO_PAUSED) {
+            audio.origin = kr_cycles - audio.elapsed;
+            audio.state = AUDIO_PLAYING;
+            if (log_gdrom) fprintf(stderr, "gdrom: cdda resume track %u\n", audio.first);
+        }
+        return COMPLETED;
+    case CMD_INIT:
     case CMD_STOP:
     case CMD_SEEK:
+        audio_clear();
         return COMPLETED;
     }
-    fprintf(stderr, "katana-recomp: gdrom command %u not implemented (params %08x: %08x %08x %08x %08x)\n",
-            cmd, params, params ? rd(c, params) : 0, params ? rd(c, params + 4) : 0,
-            params ? rd(c, params + 8) : 0, params ? rd(c, params + 12) : 0);
+    fprintf(stderr, "katana-recomp: gdrom command %u not implemented (params %08x)\n", cmd, params);
     return FAILED;
 }
 
@@ -213,11 +329,13 @@ int kr_gdrom_call(kr_ctx *c) {
         return 1;
     case 3:                                           /* initialise */
     case 9:                                           /* reset */
+        audio_clear();
         active.id = 0;
         c->r[0] = 0;
         return 1;
     case 4:                                           /* drive status: r4 status[2] */
-        kr_write32(c, c->r[4], DRIVE_PAUSED);
+        audio_update();
+        kr_write32(c, c->r[4], audio.state == AUDIO_PLAYING ? DRIVE_PLAYING : DRIVE_PAUSED);
         kr_write32(c, c->r[4] + 4, DISC_GDROM);
         c->r[0] = 0;
         return 1;

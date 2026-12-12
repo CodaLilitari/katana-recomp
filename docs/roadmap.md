@@ -2,12 +2,13 @@
 
 The design is in [architecture.md](architecture.md). The first game is Star Wars: Demolition ([demolition-dc-recomp](https://github.com/CodaLilitari/demolition-dc-recomp)), so its libraries come first: Shinobi 1.68, Kamui2, CRI ADX/ADXF 5.55 and Sofdec 1.31.
 
-## Phase 0: disc tools (done)
+## Phase 0: disc tools
 
 - [x] CHD v5 reader for GD-ROMs (`cdlz`, `cdzl`; sync and parity restored; per-hunk CRC16 check) and GDI reader
 - [x] LBA mapping across both density areas, IP.BIN, ISO 9660, a command line (`tools/dcdisc.py`)
 - [x] Decode `cdfl` hunks with [optional libFLAC](chd.md) for strict data-track exports and verify their CRC16
-- [ ] Export CD audio tracks for the runtime and implement CD playback
+- [x] Use the track map to [time CD audio requests and report pause, resume and completion](gdrom.md)
+- [ ] Export CD audio samples and mix them with the other sound sources
 
 ## Phase 1: analysis tools (mostly done)
 

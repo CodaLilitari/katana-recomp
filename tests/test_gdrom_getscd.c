@@ -12,6 +12,7 @@ enum { PARAMS = 0x0C001000u, BUF = 0x0C002000u, STATUS = 0x0C003000u };
 /* Synthetic guest RAM; unused non-RAM accesses are stubbed for linking. */
 static uint8_t ram[16u << 20];
 uint8_t *kr_ram = ram;
+uint64_t kr_cycles;
 
 uint8_t kr_read8_slow(kr_ctx *c, uint32_t a) {
     (void)c; (void)a; assert(0 && "unexpected slow read8"); return 0;

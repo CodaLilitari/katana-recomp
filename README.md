@@ -35,7 +35,7 @@ Use [the headless build guide](docs/headless.md) to build outside a checkout, re
 
 See [graphics tracing](docs/graphics-trace.md) for the SH-4 operand cache RAM map, store-queue destinations and polygon parameter checks.
 
-Run `python tools/test_runtime.py` for eight disc-free C11 suites. Use `--cc` to select GCC or Clang by name or full path. The runner builds in a temporary directory. The tests cover the [Maple controller](docs/maple.md), [AICA requests and interrupts](docs/aica.md), [YUV converter and DMA](docs/yuv.md), clock, [GD-ROM command ownership](docs/gdrom.md), interrupt returns and reproducible trace stops. Rebuild generated code after updating the runtime because dispatch now includes a continuation table.
+Run `python tools/test_runtime.py` for nine disc-free C11 suites. Use `--cc` to select GCC or Clang by name or full path. The runner builds in a temporary directory. The tests cover the [Maple controller](docs/maple.md), [AICA requests and interrupts](docs/aica.md), [YUV converter and DMA](docs/yuv.md), clock, [GD-ROM command ownership and CD audio timing](docs/gdrom.md), interrupt returns and reproducible trace stops. Rebuild generated code after updating the runtime because dispatch now includes a continuation table.
 
 ## No game data, no SDK code
 
