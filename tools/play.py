@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Build the play front end (a live window) for a boot executable, outside Git checkouts.
+
+The front end needs SDL3 (zlib licence) and an OpenGL 3.3 driver. Where an SDL3
+development package is installed, pkg-config finds it. Otherwise pass --sdl with
+either an SDL3 development archive unpacked from
+https://github.com/libsdl-org/SDL/releases (the "VC" one for Clang on Windows, the
+"mingw" one for GCC) or the prefix SDL3 was installed to after building from source.
+
+    python -B tools/play.py ../dc-work/boot/1ST_READ.BIN --scratch ../dc-work/builds
+
+prints the path of the new kr_play executable. Run it with --disc TRACKS.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from headless import ROOT, input_file, new_build, positive
+
+
+def sdl_flags(args, windows):
+    """Compiler flags, linker flags and an SDL3.dll to copy (or None)."""
+    if args.sdl_cflags is not None or args.sdl_libs is not None:
+        return shlex.split(args.sdl_cflags or ""), shlex.split(args.sdl_libs or ""), None
+    if args.sdl:
+        root = args.sdl.resolve()
+        mingw = root / "x86_64-w64-mingw32"
+        if (mingw / "include" / "SDL3" / "SDL.h").is_file():          # the "mingw" archive
+            return (["-I", str(mingw / "include")],
+                    ["-L", str(mingw / "lib"), "-lSDL3"], mingw / "bin" / "SDL3.dll")
+        if (root / "include" / "SDL3" / "SDL.h").is_file():
+            vc = root / "lib" / "x64"
+            if (vc / "SDL3.lib").is_file():                              # the "VC" archive
+                return ["-I", str(root / "include")], [str(vc / "SDL3.lib")], vc / "SDL3.dll"
+            lib = root / "lib"                                           # an install prefix
+            return ["-I", str(root / "include")], ["-L", str(lib), "-lSDL3", f"-Wl,-rpath,{lib}"], None
+        raise ValueError(f"no SDL3 development files found under {root}")
+    config = shutil.which(args.pkg_config)
+    found = config and subprocess.run([config, "--exists", "sdl3"]).returncode == 0
+    if not found:
+        raise ValueError("SDL3 development files not found: pass --sdl with an SDL3 development "
+                         "archive or install prefix" + ("" if windows else ", or install the SDL3 development package"))
+    def ask(option):
+        return shlex.split(subprocess.run([config, option, "sdl3"], check=True, capture_output=True, text=True).stdout)
+    return ask("--cflags"), ask("--libs"), None
+
+
+def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
+    windows = os.name == "nt" or "mingw" in cc.name.lower()
+    cflags, libs, dll = sdl_flags(args, windows)
+    gen = work / "generated"
+    env = dict(os.environ, TMPDIR=str(work), TMP=str(work), TEMP=str(work))
+
+    def run(command, timeout):
+        subprocess.run(command, cwd=work, env=env, timeout=timeout, check=True)
+
+    cmd = [sys.executable, "-I", "-B", ROOT / "tools/recompile.py", args.binary,
+           "--out", gen, "--base", hex(args.base), "--per-file", str(args.per_file)]
+    if args.overrides:
+        cmd.extend(["--overrides", args.overrides])
+    run(cmd, 90)
+
+    # The same floating-point and aliasing rules as the headless build, without tracing.
+    flags = ["-std=c11", args.opt, "-ffp-contract=off", "-fno-strict-aliasing",
+             "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src", "-I", ROOT / "runtime/play",
+             "-I", gen, *cflags]
+    flags.append("-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE")
+    runtime = [p for p in sorted((ROOT / "runtime/src").glob("*.c")) if p.name != "kr_headless.c"]
+    sources = sorted(gen.glob("*.c")) + runtime + sorted((ROOT / "runtime/play").glob("*.c"))
+
+    def compile_one(src):
+        warnings = ["-w"] if src.parent == gen else ["-Wall", "-Wextra", "-Werror"]
+        run([cc, *flags, *warnings, "-c", src, "-o", src.stem + ".o"], 900)
+
+    print(f"Compiling {len(sources)} files with {cc} {args.opt} (-j {args.jobs})", flush=True)
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        jobs = [pool.submit(compile_one, src) for src in sources]
+        try:
+            for job in as_completed(jobs):
+                job.result()
+        finally:
+            for job in jobs:
+                job.cancel()
+
+    (work / "objects.rsp").write_text("".join(src.stem + ".o\n" for src in sources), encoding="utf-8")
+    exe = output_dir / ("kr_play.exe" if windows else "kr_play")
+    run([cc, "@objects.rsp", *libs, *([] if windows else ["-lm"]), "-o", exe], 120)
+    if dll and dll.is_file():
+        shutil.copy2(dll, output_dir / dll.name)
+    return exe
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary", type=input_file, help="local SH-4 boot executable")
+    parser.add_argument("--scratch", type=Path, help="external build parent (default: system temp)")
+    parser.add_argument("--cc", default=os.environ.get("CC", "clang" if os.name == "nt" else "cc"),
+                        help="GCC or Clang executable name or path (default: CC, then clang or cc)")
+    parser.add_argument("-j", "--jobs", type=int, choices=range(1, 9), default=min(4, os.cpu_count() or 1))
+    parser.add_argument("--opt", default="-O2", choices=("-O1", "-O2", "-O3"), help="optimisation level")
+    parser.add_argument("--base", type=lambda s: int(s, 0), default=0x8C010000, help="SH-4 load address")
+    parser.add_argument("--per-file", type=positive, default=300, help="functions per generated C file")
+    parser.add_argument("--overrides", type=input_file, help="native replacement CSV for recompile.py")
+    parser.add_argument("--sdl", type=Path,
+                        help="an unpacked SDL3 development archive (VC or mingw) or an SDL3 install prefix")
+    parser.add_argument("--pkg-config", default="pkg-config", help="pkg-config program (default: from PATH)")
+    parser.add_argument("--sdl-cflags", help="explicit SDL3 compiler flags, replacing detection")
+    parser.add_argument("--sdl-libs", help="explicit SDL3 linker flags, replacing detection")
+    parser.add_argument("--discard-intermediates", action="store_true",
+                        help="only retain the executable after compiling in a fresh temporary subdirectory")
+    args = parser.parse_args(argv)
+    if not 0 <= args.base <= 0xFFFFFFFF:
+        parser.error("--base must be a 32-bit address")
+    cc = shutil.which(args.cc)
+    if not cc:
+        parser.error(f"compiler not found: {args.cc!r}. Set --cc to the path of GCC or Clang")
+    try:
+        work = new_build(args.scratch or Path(tempfile.gettempdir()))
+        print(f"Build directory: {work}", flush=True)
+        compiler = Path(cc).absolute()
+        if args.discard_intermediates:
+            with tempfile.TemporaryDirectory(prefix="compile-", dir=work) as tmp:
+                directory = Path(tmp).resolve(strict=True)
+                if directory.parent != work.resolve(strict=True):
+                    raise ValueError("unexpected temporary build path")
+                exe = build(args, directory, compiler, output_dir=work)
+        else:
+            exe = build(args, work, compiler, output_dir=work)
+        print(f"Built: {exe}", flush=True)
+        return 0
+    except subprocess.TimeoutExpired as exc:
+        print(f"play build: {exc}", file=sys.stderr)
+        return 124
+    except subprocess.CalledProcessError as exc:
+        print(f"play build: {exc}", file=sys.stderr)
+        return exc.returncode
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

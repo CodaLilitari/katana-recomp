@@ -22,12 +22,17 @@
 #include "kr/kr_maple.h"
 #include "kr/kr_texture.h"
 #include "kr_capture.h"
+#include "kr_host.h"
 
 #include <stdio.h>
 #include <string.h>
 
 uint64_t kr_cycles;
 uint64_t kr_next_event;
+
+/* A front end's hooks (kr_host.h). Unset in headless runs. */
+static const kr_host *host;
+void kr_host_attach(const kr_host *h) { host = h; }
 
 #ifdef KR_TRACE
 static uint64_t yuv_textures, ta_blocks, render_requests;
@@ -225,6 +230,7 @@ void kr_event_at(kr_ctx *c, uint32_t pc) {
     sync_sound_irq();
     if (kr_cycles >= next_vblank_in) {
         next_vblank_in += CYCLES_PER_FRAME;
+        if (host && host->vblank) host->vblank(c);   /* host input for this frame, then pacing */
         kr_holly_raise(IST_VBLANK_IN);
         if ((reg(SB_MDEN) & 1u) && (reg(SB_MDTSEL) & 1u)) maple_dma(c);   /* vblank-triggered Maple */
     }
@@ -262,6 +268,10 @@ static struct {
     uint32_t vsize;      /* vertex parameter size for the global parameter in force */
     int skip;            /* blocks still to come of a 64-byte parameter */
 } ta;
+
+/* The parameter being assembled, kept only while something records scenes. */
+static uint32_t packet[16];
+static unsigned packet_words;
 
 #ifdef KR_TRACE
 /* Use the same parameter boundaries as the interrupt tracker. Keep only
@@ -432,9 +442,6 @@ static void trace_polygon_vertex(uint32_t pcw) {
 
 /* Record from the same boundaries as the interrupt and counter logic.
  * With no preview requested the tracker still retains no block payloads. */
-static uint32_t packet[16];
-static unsigned packet_words;
-
 static void trace_parameter(void) {
     if (kr_capture) kr_scene_submit(kr_capture, packet, packet_words, ta.open ? ta.list : 0);
     uint32_t pcw = stats.first_word;
@@ -482,7 +489,14 @@ static void trace_parameter(void) {
 #define trace_parameter() ((void)0)
 #endif
 
+/* A complete parameter: 8 words, or 16 once the second block has arrived. */
+static void complete_parameter(void) {
+    if (host && host->ta_parameter) host->ta_parameter(packet, packet_words, ta.open ? ta.list : 0);
+    trace_parameter();
+}
+
 void kr_ta_reset(void) {
+    if (host && host->ta_parameter && (ta.skip || ta.open)) host->ta_parameter(NULL, 0, 0);
 #ifdef KR_TRACE
     if (kr_capture && (ta.skip || ta.open)) kr_scene_submit(kr_capture, NULL, 0, 0);
     if (ta.skip) stats.partial++;
@@ -494,15 +508,17 @@ void kr_ta_reset(void) {
 
 void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
     (void)c;
+    int recording = host && host->ta_parameter;
 #ifdef KR_TRACE
-    if (kr_capture) {
+    if (kr_capture) recording = 1;
+#endif
+    if (recording) {
         memcpy(packet + (ta.skip ? 8 : 0), d, 8 * sizeof *d);
         packet_words = ta.skip ? 16 : 8;
     }
-#endif
     if (ta.skip) {
         ta.skip = 0;
-        trace_parameter();
+        complete_parameter();
         return;
     }
     uint32_t pcw = d[0];
@@ -528,7 +544,7 @@ void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
     switch (pcw >> 29) {
     case 0: {                                        /* end of list */
         static const int bit[5] = {IST_TA_OPAQUE, IST_TA_OPAQUE_MOD, IST_TA_TRANS, IST_TA_TRANS_MOD, IST_TA_PUNCH};
-        trace_parameter();
+        complete_parameter();
         if (ta.open && ta.list < 5) kr_holly_raise((uint32_t)bit[ta.list]);
         ta.open = 0;
         ta.vsize = 0;
@@ -552,7 +568,7 @@ void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
     default:                                         /* user tile clip, object list set */
         break;
     }
-    if (!ta.skip) trace_parameter();
+    if (!ta.skip) complete_parameter();
 }
 
 /* The FIFO itself. The translator replaces this; the default only tracks framing. */
@@ -741,6 +757,7 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
     if (p >= 0x00800000u && p < 0x00A00000u &&
         kr_aica_write(p - 0x00800000u, size, v)) return 1;
     if (size != 4) return 0;
+    if (host && host->pvr_write && (p == 0x005F811Cu || p == 0x005F8080u)) host->pvr_write(p, v);
 #ifdef KR_TRACE
     if (kr_capture && (p == 0x005F811Cu || p == 0x005F8080u)) kr_capture_write(p, v);
 #endif
@@ -771,6 +788,7 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
 #ifdef KR_TRACE
         if (kr_capture) kr_capture_render(render_requests, ta.skip || ta.open);
 #endif
+        if (host && host->render) host->render(ta.skip || ta.open);
         render_done_at = kr_cycles + CYCLES_PER_FRAME / 4;
         if (render_done_at < kr_next_event) kr_next_event = render_done_at;
         return 1;
@@ -784,6 +802,9 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
                 kr_scene_begin(kr_capture, p == PVR_TA_LIST_CONT, reg(PVR_TA_OL_BASE),
                                reg(PVR_TA_GLOB_TILE_CLIP), reg(PVR_TA_ALLOC_CTRL));
 #endif
+            if (host && host->ta_begin)
+                host->ta_begin(p == PVR_TA_LIST_CONT, reg(PVR_TA_OL_BASE),
+                               reg(PVR_TA_GLOB_TILE_CLIP), reg(PVR_TA_ALLOC_CTRL));
         }
         return 1;
     }

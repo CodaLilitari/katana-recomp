@@ -1,0 +1,86 @@
+# The play front end
+
+`runtime/play` turns a recompiled program into a window you can play in: frames drawn on the GPU as the game requests them, keyboard and controller input, and the virtual 60 Hz held against the host clock. **There is no sound yet.** The headless runner and its traces are unchanged; this is a second front end on the same runtime.
+
+It needs [SDL3](https://www.libsdl.org) (zlib licence) and an OpenGL 3.3 driver. Nothing from SDL or OpenGL is vendored here. SDL3 is the current SDL line; its audio streams and GPU API are what the sound work and a later renderer will build on.
+
+## Build and run
+
+Use your own boot executable and disc tracks, and keep everything generated outside the checkout, as for [headless builds](headless.md).
+
+```sh
+python -B tools/play.py ../dc-work/boot/1ST_READ.BIN --scratch ../dc-work/builds
+PATH_TO/kr_play ../dc-work/boot/1ST_READ.BIN --disc ../dc-work/tracks
+```
+
+- **Linux and macOS:** install the SDL3 development package and `pkg-config` finds it. If your distribution has none (Ubuntu 24.04, for example), [build SDL3 from source](https://wiki.libsdl.org/SDL3/README-cmake), install it to a prefix outside the checkout and pass that prefix with `--sdl`.
+- **Windows:** download an SDL3 development archive from the [SDL releases](https://github.com/libsdl-org/SDL/releases) (`SDL3-devel-…-VC.zip` for Clang, `…-mingw.zip` for GCC), unpack it outside the checkout and pass its folder with `--sdl`. The build copies `SDL3.dll` next to `kr_play.exe`.
+- **Windows from Linux:** `--cc x86_64-w64-mingw32-gcc --sdl DIR` with the unpacked `mingw` archive cross-compiles the same program.
+- The build is optimised (`-O2`) and has no tracing. On two cores Demolition's 30 MB of generated C takes a little over a minute.
+
+`--scale N` multiplies the internal resolution (default 2, so 1280 × 960 for a 640 × 480 game). `--fullscreen` starts full screen.
+
+| Input | Controller |
+| --- | --- |
+| Arrow keys or W A S D | D-pad |
+| J (or Space), K, U, I | A, B, X, Y |
+| Q, E | Left and right triggers |
+| Enter | Start |
+| A game controller, if connected | Buttons, D-pad, left stick and triggers as labelled |
+| Tab (hold) | Fast forward |
+| F11, F12, Esc | Full screen, save the frame as `katana-frame-NNN.ppm`, quit |
+
+The bindings are fixed for now. Rebinding and mouse input belong to the game repositories' quality-of-life work.
+
+## How it fits the runtime
+
+A front end attaches a [`kr_host`](../runtime/src/kr_host.h) before calling the boot entry. The device layer then calls back on the guest thread:
+
+| Hook | When | What the play front end does |
+| --- | --- | --- |
+| `vblank` | every vertical blank, before the controller is read | reads host input, shows the frame, waits for the next 1/60 s |
+| `ta_begin`, `ta_parameter` | tile accelerator initialised or continued; each completed parameter | records the scene ([kr_scene.c](../runtime/src/kr_scene.c)) |
+| `pvr_write` | writes to `PT_ALPHA_REF` and `HALF_OFFSET` | tells a written zero from the reset value |
+| `render` | a write to `STARTRENDER` | draws the recorded scene on the GPU |
+
+With no host attached every hook is skipped, so headless runs behave exactly as before. A host must not change anything the game can observe except through the controller ([kr_maple.h](../runtime/include/kr/kr_maple.h)), which is sampled once per vertical blank. A run therefore stays a pure function of the disc and the per-frame input, which is what save states and online play will rely on. `KR_MAPLE_SCRIPT` ([maple.md](maple.md)) still works and is combined with live input.
+
+**Pacing.** The virtual clock is exactly 60 frames per second of 3,333,333 cycles. The front end sleeps at each vertical blank until the next 1/60 s of host time. More than a quarter of a second late, it starts again from "now" instead of racing to catch up. Demolition's logic runs about ten times faster than real time on one modest core, so there is plenty of room.
+
+## The GPU renderer
+
+[kr_gl.c](../runtime/play/kr_gl.c) draws one render request from the same inputs as the [CPU preview](preview.md), which remains the reference: the recorded parameters, the region array, texture memory and the PowerVR2 registers at the request. `kr_scene.c` and `kr_geometry.c` produce triangles with their ISP/TSP words; the renderer maps those onto GPU state and one shader pair.
+
+- **Positions and perspective.** Vertices arrive in screen space with `q = 1/w`. They go to the GPU as clip coordinates `(x·w, y·w, 0, w)`, so colours and texture coordinates get the same perspective correction as the hardware's plane equations.
+- **Depth** is `q` itself, larger is nearer. The fragment shader writes `q / (1 + q)` into a 32-bit float depth buffer, which keeps the order and the precision far away. The background depth (`ISP_BACKGND_D`) is the clear value.
+- **Lists and passes.** Each pass draws opaque, punch-through, then translucent polygons. The k-th region header for a tile belongs to pass k, and a pass draws, per list, the segment most of its tiles point at; depth is cleared between passes when the headers ask.
+- **Shading, blending, fog, colour clamp** follow `kr_shade`, `kr_blend` and `kr_fog` in the reference, including the fog table.
+- **Textures** are decoded with the runtime's own reader ([kr_texture.c](../runtime/src/kr_texture.c)) into RGBA and cached. A hash of the source bytes (and the palette entries, for paletted formats), checked once per frame in use, catches uploads and movie frames.
+- **Internal resolution** is the tile grid's size times `--scale`; the window shows it letterboxed.
+
+Known differences from the reference:
+
+| Feature | Status |
+| --- | --- |
+| Per-pixel sorting of translucent polygons | Sorted per triangle by mean depth, submission order on ties |
+| Modifier volumes, two-volume polygons | Not drawn (area 0 only); counted as `unsupported` |
+| Secondary accumulation buffer, "outside" user clip | Ignored; counted as `unsupported` |
+| Bump maps | Not decoded |
+| Triangles with a vertex at or behind the eye plane | Skipped; counted as `dropped` |
+| Mip-map selection | Largest level only, like the reference |
+| Framebuffer writes that bypass the tile accelerator | Not shown |
+
+The program prints these counters when it exits.
+
+## Checking it
+
+`python -B tools/test_play.py` builds the disc-free [Afterglow scene](preview.md#try-it-without-a-disc) as a play program, draws it on the GPU and compares the frame with the CPU preview's image in `docs/images/afterglow.png`. It takes the same `--sdl` option as the build. It passes when at least 99.5% of pixels are within 8/255 per channel. On 14 December 2026, with SDL 3.4.22 and Mesa's software renderer (llvmpipe 25.2) under Xvfb, 99.976% were. It exits with status 77 when SDL3 or a display is missing. On Linux without a display it uses `xvfb-run` when installed.
+
+For a game, `--shot REQUEST=FILE.ppm` saves the frame drawn for a given render request, and `--unthrottled` removes the pacing; with the same `KR_MAPLE_SCRIPT` the request numbers match the headless runner's, so a GPU frame can be compared with the CPU preview of the same request. OpenDemolition's [play guide](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md) has the measured comparisons.
+
+## Not done yet
+
+- **Sound:** a mixer for the sound driver's voices ([aica.md](aica.md) already tracks them) and CD audio from the disc's audio tracks.
+- **Presentation detail:** frames are shown when rendered rather than when the game flips the display address.
+- **Input:** rebinding, more than one controller, memory-unit saves.
+- **A live GPU check on Windows and on hardware drivers.** The measurements above are from Mesa's software renderer.

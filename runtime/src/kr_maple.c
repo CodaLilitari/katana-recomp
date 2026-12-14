@@ -19,6 +19,7 @@
 #define MAPLE_MAX_CHANGES  1024u
 
 static uint16_t buttons;
+static uint8_t stick_x = 0x80u, stick_y = 0x80u, trigger_l, trigger_r;
 static int start_once = -1;
 static struct {
     uint64_t frame;
@@ -87,6 +88,8 @@ static void load_inputs(void) {
 
 void kr_maple_reset(void) {
     buttons = 0;
+    stick_x = stick_y = 0x80u;
+    trigger_l = trigger_r = 0;
     load_inputs();
 }
 
@@ -110,6 +113,13 @@ static uint16_t scripted_buttons(void) {
 
 void kr_maple_set_buttons(uint16_t pressed) {
     buttons = pressed;
+}
+
+void kr_maple_set_analog(uint8_t x, uint8_t y, uint8_t left_trigger, uint8_t right_trigger) {
+    stick_x = x;
+    stick_y = y;
+    trigger_l = left_trigger;
+    trigger_r = right_trigger;
 }
 
 static void put_be16(uint8_t *p, uint16_t v) {
@@ -214,8 +224,11 @@ void kr_maple_frame(kr_ctx *c, uint32_t desc) {
         }
         respond(c, recv, request, 0x08, 3);
         kr_write32(c, recv + 4, MAPLE_FUNCTION);
-        kr_write32(c, recv + 8, (uint32_t)(uint16_t)~sample);
-        kr_write32(c, recv + 12, 0x80808080u);
+        /* Condition bytes in order: buttons (two), right trigger, left trigger, then
+         * stick X, stick Y and the unused second stick. */
+        kr_write32(c, recv + 8, (uint32_t)(uint16_t)~sample |
+                                (uint32_t)trigger_r << 16 | (uint32_t)trigger_l << 24);
+        kr_write32(c, recv + 12, 0x80800000u | (uint32_t)stick_y << 8 | stick_x);
         break;
     }
     default:

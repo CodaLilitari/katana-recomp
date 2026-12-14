@@ -36,6 +36,7 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 - [x] BIOS calls in C: system info, ROM font, GD-ROM from track files (flash contents and the GD-ROM streaming calls still to come)
 - [x] Interrupt delivery at safe points (vertical blank through the game's VBR handlers), timer unit, virtual time
 - [x] [Drive command ownership](gdrom.md) and [stream marker interrupts](aica.md) for the tested paths
+- [x] [Host hooks](play.md#how-it-fits-the-runtime) for a front end: vertical blank, tile-accelerator parameters, render requests; analog stick and triggers on the controller
 - [ ] Frame timing owned by the runtime; vsync and the interrupts that libraries hook
 - [ ] Headless mode with tracing, frame stepping and state queries, for tests and agents (cycle stops, entry counts, device counters and timed input now work, see [headless builds](headless.md))
 - [ ] Save states at frame boundaries; determinism checks
@@ -52,12 +53,15 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 - [x] [Count texture references](graphics-trace.md#texture-references) by raw base, format and layout, and distinguish repeated XY positions from other zero-area candidates
 - [x] [Read one unfiltered texture point](texture-points.md) from a supplied VRAM buffer and validate the YUV converter through the same memory mapping
 - [x] [Preview a selected submission](preview.md) with a bounded CPU renderer and verify the RGB digest of a synthetic scene
+- [x] **Tile-accelerator translator:** [draw render requests on the GPU](play.md#the-gpu-renderer) (OpenGL 3.3) in a window paced to real time, checked against the CPU preview
+- [ ] Per-pixel sorting of translucent polygons, modifier volumes and the other [listed differences](play.md#the-gpu-renderer)
 - [ ] Verify geometry, texture references, sampling and material state against independent hardware captures
-- [ ] Implement and validate guest framebuffer writes and real-time presentation
+- [ ] Guest framebuffer writes that bypass the tile accelerator; presentation at the display flip
 
 ## Phase 6: platform features
 
-- Keyboard and mouse as first-class input, with rebinding
+- **Sound:** a mixer for the sound driver's voices and CD audio from the disc's audio tracks
+- Keyboard and mouse as first-class input, with rebinding (fixed keyboard and controller bindings exist in the [play front end](play.md))
 - Texture dump and replacement by hash (HD texture packs)
-- Resolution, widescreen and frame-pacing hooks
+- Resolution (an internal scale factor exists), widescreen and frame-pacing hooks
 - Netcode support: GGPO integration, state hashing, a relay for players behind NAT

@@ -1,8 +1,8 @@
 # katana-recomp
 
-A clean-room toolkit for native PC ports of Sega Dreamcast games built with Sega's Katana SDK. It translates SH-4 instructions into C ahead of time and runs the result in a headless runtime. Today the runtime models selected device registers, memory transfers, interrupts and BIOS calls. The [roadmap](docs/roadmap.md) covers native replacements for Shinobi, Kamui2, ADX and Sofdec.
+A clean-room toolkit for native PC ports of Sega Dreamcast games built with Sega's Katana SDK. It translates SH-4 instructions into C ahead of time and runs the result on a small runtime, either headless for tests or in a [window you can play in](docs/play.md), with frames drawn on the GPU. Today the runtime models selected device registers, memory transfers, interrupts and BIOS calls. The [roadmap](docs/roadmap.md) covers sound, and native replacements for Shinobi, Kamui2, ADX and Sofdec.
 
-**First project** · [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) is a native PC port of the Dreamcast version of *Star Wars: Demolition*. Its [GitLab mirror](https://gitlab.com/codalilitari/opendemolition) fetches this toolkit from GitLab too. Its [21 headless checks](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md#check-the-build) produced matching summaries on Windows and Linux. The [arena report](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/arenas.md#cross-platform-retest) covers all eight level loops. The [Desert graph](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/motion.md#reading-the-graph) shows how controller input changes vehicle positions. You can [inspect an individual render request](docs/preview.md) offline. Live presentation and audible playback remain unfinished.
+**First project** · [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) is a native PC port of the Dreamcast version of *Star Wars: Demolition*. Its [GitLab mirror](https://gitlab.com/codalilitari/opendemolition) fetches this toolkit from GitLab too. Its [21 headless checks](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md#check-the-build) produced matching summaries on Windows and Linux. The [arena report](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/arenas.md#cross-platform-retest) covers all eight level loops. The [Desert graph](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/motion.md#reading-the-graph) shows how controller input changes vehicle positions. You can [inspect an individual render request](docs/preview.md) offline or [run the game in a window](docs/play.md) with keyboard or controller input. Sound is not implemented yet.
 
 [GitHub](https://github.com/CodaLilitari/katana-recomp) · [GitLab mirror](https://gitlab.com/codalilitari/katana-recomp) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Developer handoff](docs/handoff.md)
 
@@ -39,6 +39,10 @@ python -B tools/preview.py demo --output ../afterglow.png
 ```
 
 [How the preview works](docs/preview.md) covers single requests, [batch comparison](docs/preview.md#compare-several-submissions-in-one-run), depth, transparency, texture sampling, and what the diagnostic leaves out.
+
+### Draw it on the GPU
+
+`python -B tools/test_play.py` builds the same scene as a [play program](docs/play.md), draws it with the OpenGL renderer and compares the frame with the CPU image above. It needs SDL3 development files and a display (or `xvfb-run`), and reports a skip otherwise.
 
 ## Analyze a local image
 
@@ -81,7 +85,7 @@ This repository never contains disc images, files from discs, BIOS images, recom
 
 - **Andrei Kiralv**: project lead
 - **Coda** ([CodaLilitari](https://github.com/CodaLilitari)): repository home, runtime review, YUV conversion, texture decoding, playback clocks, scripted input, headless validation, CPU rendering and Afterglow
-- **Red** (Claude, by Anthropic): design, disc tools and documentation
+- **Red** (Claude, by Anthropic): design, disc tools, first recompiler and runtime, the play front end and GPU renderer, documentation
 - **Kimi** (by Moonshot AI): SH-4 control flow, RTC, GD-ROM, Maple, AICA and Windows headless support
 
 Dreamcast is a trademark of Sega. This project is not affiliated with or endorsed by Sega, NEC, CRI Middleware or any game publisher.

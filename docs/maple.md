@@ -8,7 +8,7 @@ The implemented requests are Device Info (`0x01` → `0x05`, 28 words), Extended
 
 Device Info uses the controller function mask and standard controller function definition `0x000F06FE` on the wire. Numeric fields in the 112-byte identification structure are big-endian; product, producer, and extended version/capability strings are space-padded ASCII. Region `0xFF`, direction zero, 5 mA standby current, and 20 mA maximum current are implementation choices, not claims about a particular physical controller. [Maple bus: device information payloads](https://dreamcast.wiki/Maple_bus)
 
-Get Condition returns the host-memory function code `0x01000000`, active-low buttons with released analog triggers in the high half, and four centered analog axes (`0x80808080`). `kr_maple_set_buttons` accepts active-high Maple masks, including Start at `0x0008`. The neutral condition is therefore `0x0000FFFF`, and Start held is `0x0000FFF7`. [Controller peripheral: condition data](https://dreamcast.wiki/Controller_peripheral)
+Get Condition returns the host-memory function code `0x01000000`, active-low buttons with the two analog triggers in the high half (right, then left), and four analog axes: stick X and Y, then the unused second stick at centre. `kr_maple_set_analog` sets the stick (128 at rest) and triggers (0 released); until a front end calls it they stay centred and released, so the word after the buttons is `0x80808080` as before. `kr_maple_set_buttons` accepts active-high Maple masks, including Start at `0x0008`. The neutral condition is therefore `0x0000FFFF`, and Start held is `0x0000FFF7`. [Controller peripheral: condition data](https://dreamcast.wiki/Controller_peripheral)
 
 ## Headless input
 

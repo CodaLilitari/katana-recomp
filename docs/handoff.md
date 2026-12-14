@@ -1,6 +1,6 @@
 # Handoff, December 2026
 
-For the next contributor. Read [AGENTS.md](../AGENTS.md) first; its rules apply. The design is in [architecture.md](architecture.md). Kimi worked on startup on 10 December. Coda reviewed and retested the changes on 12 December.
+For the next contributor. Read [AGENTS.md](../AGENTS.md) first; its rules apply. The design is in [architecture.md](architecture.md). Kimi worked on startup on 10 December. Coda reviewed and retested the changes on 12 December. Red rebuilt and rechecked everything on 14 December and added the play front end.
 
 ## Why this repository exists
 
@@ -8,7 +8,15 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
-**Headless execution now reaches a repeated level loop.** The US V1.001 test covers three logo movies, memory-unit retry, three shell handlers, streaming, loading, a separate confirmation, pause and resume. Windows Clang and Linux GCC agree on the counters and virtual-cycle stops in [the startup cases](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md). These traces do not establish visible graphics, audible playback or correct gameplay.
+**The game now runs in a window.** The [play front end](play.md) (`runtime/play`, built by `tools/play.py`, on SDL3) draws every render request on the GPU with OpenGL 3.3, reads the keyboard or a controller, and holds the virtual 60 Hz against the host clock. Under Mesa's software renderer, GPU frames for eleven Demolition cases (logos, the main menu, the selection screen and all eight arenas) had 98.7% to 100% of pixels within 8/255 of the CPU preview; the one below 99.9% is two coplanar translucent decals blending in the other order. 600 paced frames took 10.3 s. **There is no sound**, and nobody has yet run it on Windows or on a hardware GPU driver.
+
+**Headless execution reaches a repeated level loop.** The US V1.001 test covers three logo movies, memory-unit retry, three shell handlers, streaming, loading, a separate confirmation, pause and resume. Windows Clang and Linux GCC agree on the counters and virtual-cycle stops in [the startup cases](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md). On 14 December a fourth build (Linux, GCC 13.3) matched all 21 reference summaries, and the play build (`-O2`, no tracing) reached the same render-request counts at the same frames. The traces themselves do not establish correct gameplay.
+
+- **Play front end** (`runtime/play`, [play.md](play.md)):
+  - `kr_host.h` in `runtime/src` is the seam: hooks for vertical blank, tile-accelerator parameters, the two PowerVR2 registers with meaningful reset values, and render requests. With no host attached they are skipped, and the 21 reference summaries are unchanged.
+  - `kr_gl.c` is the tile-accelerator translator the roadmap called for. It reuses `kr_scene.c`, `kr_geometry.c` and `kr_texture.c`, so the CPU preview stays the reference for it. `--shot REQUEST=FILE.ppm` saves a GPU frame and `--probe X,Y` lists the polygons under a pixel with their state words, which is how to chase a difference.
+  - `kr_play.c` owns the window, input and pacing. `kr_maple_set_analog` carries the stick and triggers.
+  - `tools/test_play.py` is the disc-free check (Afterglow on the GPU against the committed CPU image). `tools/play.py` also cross-compiles for Windows with MinGW (`--cc x86_64-w64-mingw32-gcc --sdl DIR`). Ubuntu 24.04 has no SDL3 package, so on 14 December SDL 3.4.22 was built from source into a prefix and passed with `--sdl`.
 
 - **Disc tools.** `tools/chd.py`, `tools/gdrom.py` and `tests/test_chd_unit.py` came over from OpenDemolition (its commit `4e499bd`). The CHD reader handles the hunk map, `cdlz` and `cdzl` with optional parity reconstruction, and [`cdfl` with libFLAC](chd.md). Use `tools/dcdisc.py tracks image.chd ../fresh-output --require-cdfl` to export 2048-byte data sectors and a track map without any zero substitution. Missing requested files, conflicting names and existing targets are errors. Audio tracks appear in the map but their samples are not exported.
 - **Recompiler.** `recomp/sh4/isa.py` decodes the whole SH-4 instruction set; `recomp/sh4/analysis.py` (`tools/sh4scan.py`) discovers functions, with pointer and gap candidates kept tentative; `recomp/sh4/emit.py` (`tools/recompile.py`) writes C.
@@ -34,13 +42,15 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Open threads, roughly in order
 
-1. **Validate other audio paths.** Check additional command types, especially `0xAD`, and GD-ROM subcode consumers. Audio event timing, mixing, drive timing and the command busy response need independent comparison with hardware.
-2. **Keep the different stages observable.** A command accepted, a texture written and a render requested are distinct. Compare the whole-run strip and texture counts with the selected submission and inspect differences in timing, clipping and rejected primitives.
-3. **Flash memory contents** (system settings partition) if a game insists on them; today every flash call fails, which Katana libraries treat as "use defaults".
-4. **CD audio.** The offline `cdfl` reader covers mixed hunks. Test the track clock against hardware, then address sector-based playback, sample export and mixing.
-5. **Validate graphics.** Check sampling, clipping and sort order against independent hardware evidence. Address mip selection, modifier volumes and framebuffer packing before relying on the CPU preview as a reference for a GPU path.
-6. **Library signatures** (format, matcher), then the library replacements in the order Demolition needs them.
-7. **Better register tracking** in discovery: stack slots and struct loads, to resolve more indirect calls. Every "call to unknown function" abort names a function discovery missed; fix discovery for its pattern rather than listing addresses by hand.
+1. **Sound.** The play front end is silent. The pieces: a mixer fed by the voices `kr_aica.c` already tracks (sample address, length, format, pitch, loop points, level and pan are in the requests), CD audio from the disc's audio tracks (the CHD reader decodes `cdfl` with libFLAC but nothing exports samples yet), and an SDL3 audio stream that pulls from both by virtual time. Request `0xAD` is still unhandled and is sent constantly in levels.
+2. **Run the play build on Windows and on real GPU drivers,** then per-pixel sorting of translucent polygons and the other [listed differences](play.md#the-gpu-renderer).
+3. **Validate other audio paths.** Check additional command types, especially `0xAD`, and GD-ROM subcode consumers. Audio event timing, mixing, drive timing and the command busy response need independent comparison with hardware.
+4. **Keep the different stages observable.** A command accepted, a texture written and a render requested are distinct. Compare the whole-run strip and texture counts with the selected submission and inspect differences in timing, clipping and rejected primitives.
+5. **Flash memory contents** (system settings partition) if a game insists on them; today every flash call fails, which Katana libraries treat as "use defaults".
+6. **CD audio.** The offline `cdfl` reader covers mixed hunks. Test the track clock against hardware, then address sector-based playback, sample export and mixing.
+7. **Validate graphics.** Check sampling, clipping and sort order against independent hardware evidence. Address mip selection, modifier volumes and framebuffer packing before relying on the CPU preview as a reference for a GPU path.
+8. **Library signatures** (format, matcher), then the library replacements, if that is still the plan (see the question under Housekeeping).
+9. **Better register tracking** in discovery: stack slots and struct loads, to resolve more indirect calls. Every "call to unknown function" abort names a function discovery missed; fix discovery for its pattern rather than listing addresses by hand.
 
 ### Floating point
 
@@ -64,5 +74,6 @@ On 12 December 2026 the disc-free checks passed with `python -B -m unittest disc
 
 - **Credits** live in `NOTICE`; the addendum makes every derivative keep the AI credits.
 - **Open question for Andrei:** which name goes on `NOTICE`'s copyright line (it follows OpenOutwars for now).
+- **Open question for Andrei: the library boundary.** The design agreed on 9 December replaces the SDK libraries natively. What was built since recompiles the libraries too and models the devices under them at protocol level (the sound driver's request ring, GD-ROM commands, Maple frames, the tile accelerator's parameter stream), and that carried the game to its arenas in days. [architecture.md](architecture.md#where-the-implementation-stands) describes both honestly. Deciding which libraries are still worth replacing, and why, is his call.
 
 Red, with updates by Kimi and Coda

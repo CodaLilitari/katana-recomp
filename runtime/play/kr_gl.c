@@ -1,0 +1,1023 @@
+/* Live renderer: draws one PowerVR2 render request on the GPU (OpenGL 3.3 core).
+ *
+ * It takes the same inputs as the CPU preview in runtime/src (kr_raster.c), which stays
+ * the reference: the recorded tile-accelerator parameters, the region array that picks
+ * the submissions to draw, texture memory and the PowerVR2 registers at the render
+ * request. kr_scene.c and kr_geometry.c turn those into triangles with their ISP/TSP
+ * state; this file maps that state onto GPU state and one shader pair.
+ *
+ * How the PowerVR2 model maps:
+ *   - Vertices arrive in screen space with q = 1/w. They are sent to the GPU as clip
+ *     coordinates (x*w, y*w, 0, w), so colours and texture coordinates interpolate with
+ *     perspective correction exactly as the hardware's plane equations do.
+ *   - Depth is q itself: larger is nearer. The fragment shader writes q / (1 + q) to a
+ *     32-bit float depth buffer, which keeps the ordering and the far-range precision.
+ *   - Lists are drawn per pass in hardware order: opaque, punch-through, translucent. A
+ *     tile visited twice by the region array is a second pass, with depth cleared when
+ *     the region header asks.
+ *   - Translucent polygons that the hardware would sort per pixel are sorted per
+ *     triangle here (farthest first, submission order on ties). That is the main
+ *     difference from the CPU reference.
+ *   - Textures are decoded from texture memory with the runtime's own reader
+ *     (kr_texture.c) into RGBA and cached; a hash of the source bytes, checked once per
+ *     frame in use, catches uploads and movie frames.
+ *
+ * Not done yet, each counted in `unsupported`: modifier volumes, two-volume polygons
+ * (area 0 only), the secondary accumulation buffer, "outside" user clipping, bump maps.
+ *
+ * Sources: Dreamcast/Dev.Box System Architecture (tile accelerator and CORE sections
+ * 3.7.x, register descriptions in section 8.4); the CPU preview in this repository.
+ * No code from other Dreamcast projects.
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#include "kr_gl.h"
+
+#include "kr/kr.h"
+#include "kr/kr_texture.h"
+#include "kr_geometry.h"
+#include "kr_material.h"
+#include "kr_scene.h"
+
+#include <SDL3/SDL_opengl.h>
+
+#include <math.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* storage owned by the runtime core */
+uint32_t *kr_holly_ptr(uint32_t phys);
+uint8_t *kr_vram_ptr(void);
+
+/* ---- OpenGL entry points ------------------------------------------------------------------------
+ * Everything is resolved through the loader, including the OpenGL 1.1 calls, so the
+ * program links against no OpenGL library. */
+
+#define GL_API(X) \
+    X(void, ActiveTexture, (GLenum)) \
+    X(void, AttachShader, (GLuint, GLuint)) \
+    X(void, BindBuffer, (GLenum, GLuint)) \
+    X(void, BindFramebuffer, (GLenum, GLuint)) \
+    X(void, BindSampler, (GLuint, GLuint)) \
+    X(void, BindTexture, (GLenum, GLuint)) \
+    X(void, BindVertexArray, (GLuint)) \
+    X(void, BlendFunc, (GLenum, GLenum)) \
+    X(void, BlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum)) \
+    X(void, BufferData, (GLenum, GLsizeiptr, const void *, GLenum)) \
+    X(GLenum, CheckFramebufferStatus, (GLenum)) \
+    X(void, Clear, (GLbitfield)) \
+    X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat)) \
+    X(void, ClearDepth, (GLdouble)) \
+    X(void, ColorMask, (GLboolean, GLboolean, GLboolean, GLboolean)) \
+    X(void, CompileShader, (GLuint)) \
+    X(GLuint, CreateProgram, (void)) \
+    X(GLuint, CreateShader, (GLenum)) \
+    X(void, DeleteTextures, (GLsizei, const GLuint *)) \
+    X(void, DepthFunc, (GLenum)) \
+    X(void, DepthMask, (GLboolean)) \
+    X(void, Disable, (GLenum)) \
+    X(void, DrawArrays, (GLenum, GLint, GLsizei)) \
+    X(void, Enable, (GLenum)) \
+    X(void, EnableVertexAttribArray, (GLuint)) \
+    X(void, FramebufferTexture2D, (GLenum, GLenum, GLenum, GLuint, GLint)) \
+    X(void, GenBuffers, (GLsizei, GLuint *)) \
+    X(void, GenFramebuffers, (GLsizei, GLuint *)) \
+    X(void, GenSamplers, (GLsizei, GLuint *)) \
+    X(void, GenTextures, (GLsizei, GLuint *)) \
+    X(void, GenVertexArrays, (GLsizei, GLuint *)) \
+    X(void, GetProgramInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *)) \
+    X(void, GetProgramiv, (GLuint, GLenum, GLint *)) \
+    X(void, GetShaderInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *)) \
+    X(void, GetShaderiv, (GLuint, GLenum, GLint *)) \
+    X(const GLubyte *, GetString, (GLenum)) \
+    X(GLint, GetUniformLocation, (GLuint, const GLchar *)) \
+    X(void, LinkProgram, (GLuint)) \
+    X(void, PixelStorei, (GLenum, GLint)) \
+    X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)) \
+    X(void, SamplerParameteri, (GLuint, GLenum, GLint)) \
+    X(void, Scissor, (GLint, GLint, GLsizei, GLsizei)) \
+    X(void, ShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *)) \
+    X(void, TexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *)) \
+    X(void, TexParameteri, (GLenum, GLenum, GLint)) \
+    X(void, Uniform1f, (GLint, GLfloat)) \
+    X(void, Uniform1i, (GLint, GLint)) \
+    X(void, Uniform2f, (GLint, GLfloat, GLfloat)) \
+    X(void, Uniform3f, (GLint, GLfloat, GLfloat, GLfloat)) \
+    X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat)) \
+    X(void, UseProgram, (GLuint)) \
+    X(void, VertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *)) \
+    X(void, Viewport, (GLint, GLint, GLsizei, GLsizei))
+
+static struct {
+#define X(ret, name, args) ret (APIENTRY *name) args;
+    GL_API(X)
+#undef X
+} gl;
+
+/* ---- shaders -------------------------------------------------------------------------------------- */
+
+static const char vertex_source[] =
+    "#version 330 core\n"
+    "layout(location = 0) in vec3 a_position;\n"   /* x, y in pixels, q = 1/w */
+    "layout(location = 1) in vec2 a_uv;\n"
+    "layout(location = 2) in vec4 a_base;\n"       /* bytes B, G, R, A */
+    "layout(location = 3) in vec4 a_offset;\n"
+    "uniform vec3 u_view;\n"                       /* 2/width, 2/height, position bias */
+    "uniform vec2 u_uv_scale;\n"
+    "out vec2 v_uv;\n"
+    "out vec4 v_base;\n"
+    "out vec4 v_offset;\n"
+    "void main() {\n"
+    "    float w = 1.0 / a_position.z;\n"
+    "    vec2 p = (a_position.xy + u_view.z) * u_view.xy;\n"
+    "    gl_Position = vec4((p.x - 1.0) * w, (1.0 - p.y) * w, 0.0, w);\n"
+    "    v_uv = a_uv * u_uv_scale;\n"
+    "    v_base = a_base.bgra;\n"
+    "    v_offset = a_offset.bgra;\n"
+    "}\n";
+
+/* u_flags: 1 textured, 2 offset colour, 4 use vertex alpha, 8 ignore texture alpha,
+ * 16 punch-through, 32 colour clamp. The order of operations follows kr_shade and
+ * kr_fog in the CPU reference. */
+static const char fragment_source[] =
+    "#version 330 core\n"
+    "in vec2 v_uv;\n"
+    "in vec4 v_base;\n"
+    "in vec4 v_offset;\n"
+    "uniform sampler2D u_texture;\n"
+    "uniform sampler2D u_fog_table;\n"
+    "uniform int u_flags;\n"
+    "uniform int u_shading;\n"
+    "uniform int u_fog;\n"
+    "uniform float u_alpha_ref;\n"
+    "uniform vec3 u_fog_ram;\n"
+    "uniform vec3 u_fog_vert;\n"
+    "uniform float u_fog_density;\n"
+    "uniform vec4 u_clamp_min;\n"
+    "uniform vec4 u_clamp_max;\n"
+    "out vec4 o_color;\n"
+    "float fog_alpha(float q) {\n"
+    "    float z = q * u_fog_density;\n"
+    "    if (!(z > 1.0)) return texelFetch(u_fog_table, ivec2(0, 0), 0).r;\n"
+    "    if (z >= 256.0) return texelFetch(u_fog_table, ivec2(127, 0), 0).g;\n"
+    "    float e = clamp(floor(log2(z)), 0.0, 7.0);\n"
+    "    float scaled = clamp((z / exp2(e) - 1.0) * 16.0, 0.0, 15.9999);\n"
+    "    float bin = floor(scaled);\n"
+    "    vec2 pair = texelFetch(u_fog_table, ivec2(int(e) * 16 + int(bin), 0), 0).rg;\n"
+    "    return mix(pair.r, pair.g, scaled - bin);\n"
+    "}\n"
+    "void main() {\n"
+    "    float q = gl_FragCoord.w;\n"
+    "    vec4 base = v_base;\n"
+    "    if ((u_flags & 4) == 0) base.a = 1.0;\n"
+    "    vec4 c = base;\n"
+    "    if ((u_flags & 1) != 0) {\n"
+    "        vec4 t = texture(u_texture, v_uv);\n"
+    "        if ((u_flags & 8) != 0) t.a = 1.0;\n"
+    "        if (u_shading == 0) c = t;\n"
+    "        else if (u_shading == 1) c = vec4(base.rgb * t.rgb, t.a);\n"
+    "        else if (u_shading == 2) c = vec4(mix(base.rgb, t.rgb, t.a), base.a);\n"
+    "        else c = vec4(base.rgb * t.rgb, base.a * t.a);\n"
+    "        if ((u_flags & 2) != 0) c.rgb = min(c.rgb + v_offset.rgb, vec3(1.0));\n"
+    "    }\n"
+    "    if ((u_flags & 16) != 0 && floor(c.a * 255.0 + 0.5) < u_alpha_ref) discard;\n"
+    "    if ((u_flags & 32) != 0) c = clamp(c, u_clamp_min, u_clamp_max);\n"
+    "    if (u_fog == 0) c.rgb = mix(c.rgb, u_fog_ram, fog_alpha(q));\n"
+    "    else if (u_fog == 1) c.rgb = mix(c.rgb, u_fog_vert, v_offset.a);\n"
+    "    else if (u_fog == 3) c = vec4(u_fog_ram, fog_alpha(q));\n"
+    "    if ((u_flags & 16) != 0) c.a = 1.0;\n"
+    "    o_color = c;\n"
+    "    gl_FragDepth = q / (1.0 + q);\n"
+    "}\n";
+
+/* ---- state ------------------------------------------------------------------------------------------ */
+
+#define MAX_TRIANGLES 131072u
+#define MAX_PASSES 8u
+#define LISTS 5u
+#define TEXTURE_SLOTS 2048u          /* open addressing; a scene uses a few hundred at most */
+#define TILE 32u
+
+typedef struct {
+    float x, y, q, u, v;
+    uint32_t base, offset;
+} vertex;
+
+typedef struct {
+    kr_triangle tri;
+    double key;             /* sort key for translucent polygons: mean q */
+    unsigned next;          /* one-based chain within (segment, list); zero ends it */
+} primitive;
+
+typedef struct {
+    unsigned first, count;                   /* vertices */
+    uint32_t pcw, isp, tsp, tcw;
+    unsigned list, clip, xmin, ymin, xmax, ymax;
+    int sorted, background, depth_only, clear_depth;
+} batch;
+
+typedef struct {
+    uint64_t key, hash, checked;             /* checked: frame number + 1 of the last hash */
+    GLuint id;
+    unsigned width, height;
+    float u_scale;
+    int used;
+} texture;
+
+static struct {
+    int ready;
+    unsigned scale, width, height;           /* internal frame: the tile grid's size times scale */
+    unsigned grid_width, grid_height;        /* the tile grid in pixels, 640 x 480 for most games */
+    kr_recorder *recorder;
+    uint32_t alpha_ref, half_offset;
+
+    GLuint program, vao, vbo, fbo, color, depth, fog_table, white;
+    GLuint samplers[2][3][3];
+    GLint u_view, u_uv_scale, u_flags, u_shading, u_fog, u_alpha_ref;
+    GLint u_fog_ram, u_fog_vert, u_fog_density, u_clamp_min, u_clamp_max;
+
+    primitive *items;
+    unsigned count, capacity, segment;
+    unsigned first[KR_MAX_SEGMENTS][LISTS], last[KR_MAX_SEGMENTS][LISTS];
+    double cull;
+
+    vertex *vertices;
+    unsigned vertex_count, vertex_capacity;
+    batch *batches;
+    unsigned batch_count, batch_capacity;
+    unsigned *order;
+    unsigned order_capacity;
+
+    texture textures[TEXTURE_SLOTS];
+    kr_texture_source source;
+    uint32_t *texels;
+    size_t texel_capacity;
+
+    kr_gl_stats stats;
+    int probing;
+    double probe_x, probe_y;
+} g;
+
+static uint32_t reg(uint32_t offset) { return *kr_holly_ptr(0x005F8000u + offset); }
+
+const kr_gl_stats *kr_gl_statistics(void) { return &g.stats; }
+
+void kr_gl_size(unsigned *width, unsigned *height) {
+    *width = g.width;
+    *height = g.height;
+}
+
+/* ---- tile-accelerator input ------------------------------------------------------------------- */
+
+void kr_gl_ta_begin(int continuation, uint32_t ol_base, uint32_t glob_tile_clip, uint32_t alloc_ctrl) {
+    if (g.recorder) kr_scene_begin(g.recorder, continuation, ol_base, glob_tile_clip, alloc_ctrl);
+}
+
+void kr_gl_ta_parameter(const uint32_t *data, unsigned count, unsigned list) {
+    if (g.recorder) kr_scene_submit(g.recorder, data, count, list);
+}
+
+/* The two reset values the hardware starts with, until the game writes its own. */
+void kr_gl_pvr_write(uint32_t address, uint32_t value) {
+    if (address == 0x005F811Cu) g.alpha_ref = value & 255u;
+    if (address == 0x005F8080u) g.half_offset = value & 7u;
+}
+
+/* ---- set-up ----------------------------------------------------------------------------------------- */
+
+static GLuint compile(GLenum type, const char *source) {
+    GLuint shader = gl.CreateShader(type);
+    gl.ShaderSource(shader, 1, &source, NULL);
+    gl.CompileShader(shader);
+    GLint ok = 0;
+    gl.GetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        gl.GetShaderInfoLog(shader, sizeof log, NULL, log);
+        fprintf(stderr, "katana-recomp: shader compilation failed:\n%s\n", log);
+        return 0;
+    }
+    return shader;
+}
+
+static GLuint target(GLuint id, GLenum internal, GLenum format, GLenum type, unsigned w, unsigned h) {
+    if (!id) gl.GenTextures(1, &id);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, id);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, (GLint)internal, (GLsizei)w, (GLsizei)h, 0, format, type, NULL);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return id;
+}
+
+/* Size the internal frame for a tile grid of grid_width x grid_height pixels. */
+static int resize(unsigned grid_width, unsigned grid_height) {
+    g.grid_width = grid_width;
+    g.grid_height = grid_height;
+    g.width = grid_width * g.scale;
+    g.height = grid_height * g.scale;
+    g.color = target(g.color, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, g.width, g.height);
+    g.depth = target(g.depth, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, g.width, g.height);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.color, 0);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g.depth, 0);
+    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "katana-recomp: cannot create the %u x %u frame\n", g.width, g.height);
+        return 0;
+    }
+    gl.Viewport(0, 0, (GLsizei)g.width, (GLsizei)g.height);
+    gl.ClearColor(0, 0, 0, 1);
+    gl.Clear(GL_COLOR_BUFFER_BIT);
+    return 1;
+}
+
+int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
+    if (!load || scale < 1 || scale > 8) return 0;
+#define X(ret, name, args) \
+    gl.name = (ret (APIENTRY *) args)load("gl" #name); \
+    if (!gl.name) { fprintf(stderr, "katana-recomp: OpenGL 3.3 is required (gl" #name " is missing)\n"); return 0; }
+    GL_API(X)
+#undef X
+
+    GLuint vs = compile(GL_VERTEX_SHADER, vertex_source);
+    GLuint fs = compile(GL_FRAGMENT_SHADER, fragment_source);
+    if (!vs || !fs) return 0;
+    g.program = gl.CreateProgram();
+    gl.AttachShader(g.program, vs);
+    gl.AttachShader(g.program, fs);
+    gl.LinkProgram(g.program);
+    GLint ok = 0;
+    gl.GetProgramiv(g.program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        gl.GetProgramInfoLog(g.program, sizeof log, NULL, log);
+        fprintf(stderr, "katana-recomp: shader link failed:\n%s\n", log);
+        return 0;
+    }
+    gl.UseProgram(g.program);
+    g.u_view = gl.GetUniformLocation(g.program, "u_view");
+    g.u_uv_scale = gl.GetUniformLocation(g.program, "u_uv_scale");
+    g.u_flags = gl.GetUniformLocation(g.program, "u_flags");
+    g.u_shading = gl.GetUniformLocation(g.program, "u_shading");
+    g.u_fog = gl.GetUniformLocation(g.program, "u_fog");
+    g.u_alpha_ref = gl.GetUniformLocation(g.program, "u_alpha_ref");
+    g.u_fog_ram = gl.GetUniformLocation(g.program, "u_fog_ram");
+    g.u_fog_vert = gl.GetUniformLocation(g.program, "u_fog_vert");
+    g.u_fog_density = gl.GetUniformLocation(g.program, "u_fog_density");
+    g.u_clamp_min = gl.GetUniformLocation(g.program, "u_clamp_min");
+    g.u_clamp_max = gl.GetUniformLocation(g.program, "u_clamp_max");
+    gl.Uniform1i(gl.GetUniformLocation(g.program, "u_texture"), 0);
+    gl.Uniform1i(gl.GetUniformLocation(g.program, "u_fog_table"), 1);
+
+    gl.GenVertexArrays(1, &g.vao);
+    gl.BindVertexArray(g.vao);
+    gl.GenBuffers(1, &g.vbo);
+    gl.BindBuffer(GL_ARRAY_BUFFER, g.vbo);
+    gl.EnableVertexAttribArray(0);
+    gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(vertex), (const void *)offsetof(vertex, x));
+    gl.EnableVertexAttribArray(1);
+    gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(vertex), (const void *)offsetof(vertex, u));
+    gl.EnableVertexAttribArray(2);
+    gl.VertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(vertex), (const void *)offsetof(vertex, base));
+    gl.EnableVertexAttribArray(3);
+    gl.VertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(vertex), (const void *)offsetof(vertex, offset));
+
+    g.scale = scale;
+    gl.GenFramebuffers(1, &g.fbo);
+    if (!resize(640, 480)) return 0;
+
+    g.fog_table = target(0, GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 128, 1);
+    static const uint32_t white = 0xFFFFFFFFu;
+    g.white = target(0, GL_RGBA8, GL_BGRA, GL_UNSIGNED_BYTE, 1, 1);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_BGRA, GL_UNSIGNED_BYTE, &white);
+
+    static const GLint wraps[3] = {GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE};
+    for (unsigned f = 0; f < 2; f++)
+        for (unsigned s = 0; s < 3; s++)
+            for (unsigned t = 0; t < 3; t++) {
+                GLuint id;
+                gl.GenSamplers(1, &id);
+                gl.SamplerParameteri(id, GL_TEXTURE_MIN_FILTER, f ? GL_LINEAR : GL_NEAREST);
+                gl.SamplerParameteri(id, GL_TEXTURE_MAG_FILTER, f ? GL_LINEAR : GL_NEAREST);
+                gl.SamplerParameteri(id, GL_TEXTURE_WRAP_S, wraps[s]);
+                gl.SamplerParameteri(id, GL_TEXTURE_WRAP_T, wraps[t]);
+                g.samplers[f][s][t] = id;
+            }
+
+    g.recorder = kr_recorder_create();
+    if (!g.recorder) {
+        fprintf(stderr, "katana-recomp: out of memory for the scene recorder\n");
+        return 0;
+    }
+    g.alpha_ref = 255;
+    g.half_offset = 7;
+    g.ready = 1;
+    fprintf(stderr, "katana-recomp: OpenGL %s on %s, %u x %u\n", (const char *)gl.GetString(GL_VERSION),
+            (const char *)gl.GetString(GL_RENDERER), g.width, g.height);
+    return 1;
+}
+
+/* ---- textures --------------------------------------------------------------------------------------- */
+
+static uint64_t mix_hash(uint64_t h, const uint8_t *p, size_t n) {
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        h = (h ^ w) * UINT64_C(0x9E3779B97F4A7C15);
+        h ^= h >> 29;
+        p += 8;
+        n -= 8;
+    }
+    while (n--) h = (h ^ *p++) * UINT64_C(0x100000001B3);
+    return h;
+}
+
+/* Hash the texture's source bytes. Texture addresses are on the 64-bit bus, where
+ * consecutive 32-bit words alternate between the two 4 MB banks, so a texture is one
+ * contiguous slice of each bank in the runtime's 32-bit layout. The span runs from the
+ * texture's base to the end of its largest level, which also covers a VQ code book. */
+static uint64_t source_hash(uint32_t tsp, uint32_t tcw, unsigned w, unsigned h) {
+    unsigned format = (tcw >> 27) & 7u;
+    int linear = format != 5 && format != 6 && (tcw & (1u << 26));
+    int mip = !linear && (tcw & (1u << 31));
+    size_t texels = (size_t)w * h + (mip ? ((size_t)w * w + 8u) / 3u : 0);
+    size_t bytes;
+    if (tcw & (1u << 30)) bytes = 2048u + texels / 4u + 8u;
+    else if (format == 5) bytes = texels / 2u + 8u;
+    else if (format == 6) bytes = texels + 8u;
+    else bytes = 2u * texels + 8u;
+
+    size_t start = ((size_t)(tcw & 0x1FFFFFu) << 3) >> 1;      /* offset within each bank */
+    size_t length = (bytes + 7u) / 8u * 4u;
+    if (start >= 0x400000u) return 0;
+    if (length > 0x400000u - start) length = 0x400000u - start;
+    uint64_t hash = UINT64_C(0xCBF29CE484222325) ^ tsp;
+    hash = mix_hash(hash, g.source.vram + start, length);
+    hash = mix_hash(hash, g.source.vram + 0x400000u + start, length);
+    if (format == 5 || format == 6) {
+        unsigned first = format == 5 ? ((tcw >> 21) & 63u) << 4 : ((tcw >> 25) & 3u) << 8;
+        unsigned n = format == 5 ? 16u : 256u;
+        hash = mix_hash(hash ^ (g.source.pal_ram_ctrl & 3u), (const uint8_t *)(g.source.palette + first),
+                        n * sizeof *g.source.palette);
+    }
+    return hash;
+}
+
+/* Returns the texture to bind for a polygon's TSP and TCW words, decoding or
+ * re-decoding it when its source bytes changed. NULL if the layout is unsupported. */
+static const texture *lookup(uint32_t tsp, uint32_t tcw) {
+    unsigned w, h;
+    if (!kr_texture_extent(tsp, tcw, g.source.text_control, &w, &h)) return NULL;
+    uint64_t key = (uint64_t)tcw | (uint64_t)(tsp & 0x3Fu) << 32 |
+                   (uint64_t)(g.source.text_control & 31u) << 40 | UINT64_C(1) << 63;
+    unsigned slot = (unsigned)((key * UINT64_C(0x9E3779B97F4A7C15)) >> 40) % TEXTURE_SLOTS;
+    texture *t = NULL;
+    for (unsigned i = 0; i < TEXTURE_SLOTS; i++) {
+        texture *probe = &g.textures[(slot + i) % TEXTURE_SLOTS];
+        if (!probe->used || probe->key == key) { t = probe; break; }
+    }
+    if (!t) {                                   /* table full: start again with an empty cache */
+        for (unsigned i = 0; i < TEXTURE_SLOTS; i++)
+            if (g.textures[i].id) gl.DeleteTextures(1, &g.textures[i].id);
+        memset(g.textures, 0, sizeof g.textures);
+        t = &g.textures[slot];
+    }
+    if (t->used && t->checked == g.stats.frames + 1) return t;
+
+    uint64_t hash = source_hash(tsp, tcw, w, h);
+    if (!t->used || t->hash != hash || !t->id) {
+        size_t count = (size_t)w * h;
+        if (count > g.texel_capacity) {
+            uint32_t *texels = realloc(g.texels, count * sizeof *texels);
+            if (!texels) return NULL;
+            g.texels = texels;
+            g.texel_capacity = count;
+        }
+        for (unsigned v = 0; v < h; v++)
+            for (unsigned u = 0; u < w; u++)
+                if (!kr_texture_argb(&g.source, tsp, tcw, u, v, &g.texels[(size_t)v * w + u]))
+                    g.texels[(size_t)v * w + u] = 0;
+        if (!t->id) gl.GenTextures(1, &t->id);
+        gl.ActiveTexture(GL_TEXTURE0);
+        gl.BindTexture(GL_TEXTURE_2D, t->id);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_BGRA, GL_UNSIGNED_BYTE, g.texels);
+        g.stats.texture_decodes++;
+    }
+    t->used = 1;
+    t->key = key;
+    t->hash = hash;
+    t->checked = g.stats.frames + 1;
+    t->width = w;
+    t->height = h;
+    t->u_scale = (float)(8u << ((tsp >> 3) & 7u)) / (float)w;   /* a stride narrower than the nominal width */
+    return t;
+}
+
+/* ---- triangles ------------------------------------------------------------------------------------- */
+
+static double signed_area(const kr_vertex *v) {
+    return (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[1].y - v[0].y) * (v[2].x - v[0].x);
+}
+
+static int collect(void *context, const kr_triangle *tri) {
+    (void)context;
+    if (tri->list != 0 && tri->list != 2 && tri->list != 4) return 1;
+    if (kr_culled(tri->isp, signed_area(tri->v), g.cull)) return 1;
+    for (unsigned i = 0; i < 3; i++)
+        if (!(tri->v[i].q > 0) || !isfinite(tri->v[i].q) || !isfinite(tri->v[i].x) || !isfinite(tri->v[i].y)) {
+            g.stats.dropped++;
+            return 1;
+        }
+    if (g.count == MAX_TRIANGLES) return 1;
+    if (g.count == g.capacity) {
+        unsigned n = g.capacity ? g.capacity * 2 : 4096;
+        primitive *items = realloc(g.items, n * sizeof *items);
+        if (!items) return 0;
+        g.items = items;
+        g.capacity = n;
+    }
+    primitive *item = &g.items[g.count++];
+    item->tri = *tri;
+    item->key = (tri->v[0].q + tri->v[1].q + tri->v[2].q) / 3.0;
+    item->next = 0;
+    unsigned *last = &g.last[g.segment][tri->list];
+    if (*last) g.items[*last - 1].next = g.count;
+    else g.first[g.segment][tri->list] = g.count;
+    *last = g.count;
+    if ((tri->tsp & (3u << 24)) || ((tri->pcw >> 16) & 3u) == 3u) g.stats.unsupported++;
+    return 1;
+}
+
+static vertex *reserve_vertices(unsigned n) {
+    if (g.vertex_count + n > g.vertex_capacity) {
+        unsigned cap = g.vertex_capacity ? g.vertex_capacity * 2 : 65536;
+        while (cap < g.vertex_count + n) cap *= 2;
+        vertex *v = realloc(g.vertices, cap * sizeof *v);
+        if (!v) return NULL;
+        g.vertices = v;
+        g.vertex_capacity = cap;
+    }
+    vertex *out = g.vertices + g.vertex_count;
+    g.vertex_count += n;
+    return out;
+}
+
+static batch *new_batch(void) {
+    if (g.batch_count == g.batch_capacity) {
+        unsigned cap = g.batch_capacity ? g.batch_capacity * 2 : 1024;
+        batch *b = realloc(g.batches, cap * sizeof *b);
+        if (!b) return NULL;
+        g.batches = b;
+        g.batch_capacity = cap;
+    }
+    batch *b = &g.batches[g.batch_count++];
+    memset(b, 0, sizeof *b);
+    b->first = g.vertex_count;
+    return b;
+}
+
+static void put(vertex *out, const kr_vertex *v) {
+    out->x = (float)v->x;
+    out->y = (float)v->y;
+    out->q = (float)v->q;
+    out->u = (float)v->u;
+    out->v = (float)v->v;
+    out->base = v->base;
+    out->offset = v->offset;
+}
+
+/* A repeating texture looks the same when a triangle's coordinates all move by a whole
+ * number of periods. Moving them next to zero keeps the single-precision interpolation
+ * on the GPU as exact as the reference's for ground that tiles hundreds of times. */
+static void uv_origin(const kr_triangle *t, double *du, double *dv) {
+    *du = *dv = 0;
+    if (!(t->pcw & 8u)) return;
+    unsigned format = (t->tcw >> 27) & 7u;
+    if (format != 5 && format != 6 && (t->tcw & (1u << 26)) && (t->tcw & (1u << 25))) return;   /* stride: period is not 1 */
+    const kr_vertex *v = t->v;
+    if (!(t->tsp & (1u << 16))) {
+        double low = floor(fmin(v[0].u, fmin(v[1].u, v[2].u)));
+        *du = (t->tsp & (1u << 18)) ? 2 * floor(low / 2) : low;       /* mirrored: period 2 */
+    }
+    if (!(t->tsp & (1u << 15))) {
+        double low = floor(fmin(v[0].v, fmin(v[1].v, v[2].v)));
+        *dv = (t->tsp & (1u << 17)) ? 2 * floor(low / 2) : low;
+    }
+}
+
+#define ISP_STATE 0xFC000000u        /* depth mode and depth-write disable; culling is done here */
+#define PCW_STATE 0x0003000Cu        /* user clip mode, texture, offset */
+
+static int same_state(const batch *b, const kr_triangle *t) {
+    return b->pcw == (t->pcw & PCW_STATE) && b->isp == (t->isp & ISP_STATE) && b->tsp == t->tsp &&
+           b->tcw == t->tcw && b->xmin == t->xmin && b->ymin == t->ymin && b->xmax == t->xmax &&
+           b->ymax == t->ymax;
+}
+
+static int by_depth(const void *left, const void *right) {
+    unsigned a = *(const unsigned *)left, b = *(const unsigned *)right;
+    double ka = g.items[a].key, kb = g.items[b].key;
+    if (ka != kb) return ka < kb ? -1 : 1;
+    return (a > b) - (a < b);                 /* submission order on ties */
+}
+
+void kr_gl_probe(int x, int y) {
+    g.probing = x >= 0 && y >= 0;
+    g.probe_x = x + 0.5;
+    g.probe_y = y + 0.5;
+}
+
+/* Diagnostic: describe a triangle that covers the probed pixel, in drawing order. */
+static void probe(const kr_triangle *t, unsigned segment, int sorted) {
+    const kr_vertex *v = t->v;
+    double area = signed_area(v);
+    double w[3];
+    for (unsigned k = 0; k < 3; k++) {
+        const kr_vertex *a = &v[(k + 1) % 3], *b = &v[(k + 2) % 3];
+        w[k] = ((a->x - g.probe_x) * (b->y - g.probe_y) - (a->y - g.probe_y) * (b->x - g.probe_x)) / area;
+        if (!(w[k] >= 0)) return;
+    }
+    double q = w[0] * v[0].q + w[1] * v[1].q + w[2] * v[2].q;
+    double u = (w[0] * v[0].q * v[0].u + w[1] * v[1].q * v[1].u + w[2] * v[2].q * v[2].u) / q;
+    double tv = (w[0] * v[0].q * v[0].v + w[1] * v[1].q * v[1].v + w[2] * v[2].q * v[2].v) / q;
+    unsigned tw = 0, th = 0;
+    if (t->pcw & 8u) kr_texture_extent(t->tsp, t->tcw, g.source.text_control, &tw, &th);
+    fprintf(stderr, "katana-recomp: probe segment=%u list=%u%s pcw=%08x isp=%08x tsp=%08x tcw=%08x "
+            "q=%.9g u=%.6f v=%.6f texture=%ux%u base=%08x offset=%08x\n",
+            segment, t->list, sorted ? " sorted" : "", t->pcw, t->isp, t->tsp, t->tcw, q, u, tv, tw, th,
+            v[2].base, v[2].offset);
+}
+
+/* Append one list of one segment to the frame's vertex and batch arrays. */
+static int add_list(unsigned segment, unsigned list, int sorted, int depth_only) {
+    unsigned n = 0;
+    for (unsigned i = g.first[segment][list]; i; i = g.items[i - 1].next) n++;
+    if (!n) return 1;
+    if (n > g.order_capacity) {
+        unsigned *order = realloc(g.order, n * sizeof *order);
+        if (!order) return 0;
+        g.order = order;
+        g.order_capacity = n;
+    }
+    n = 0;
+    for (unsigned i = g.first[segment][list]; i; i = g.items[i - 1].next) g.order[n++] = i - 1;
+    if (sorted) qsort(g.order, n, sizeof *g.order, by_depth);
+
+    batch *current = NULL;
+    for (unsigned i = 0; i < n; i++) {
+        const kr_triangle *t = &g.items[g.order[i]].tri;
+        if (depth_only && (t->isp & (1u << 26))) { current = NULL; continue; }
+        if (g.probing && !depth_only) probe(t, segment, sorted);
+        if (!current || !same_state(current, t)) {
+            current = new_batch();
+            if (!current) return 0;
+            current->pcw = t->pcw & PCW_STATE;
+            current->isp = t->isp & ISP_STATE;
+            current->tsp = t->tsp;
+            current->tcw = t->tcw;
+            current->list = list;
+            current->clip = (t->pcw >> 16) & 3u;
+            current->xmin = t->xmin; current->ymin = t->ymin;
+            current->xmax = t->xmax; current->ymax = t->ymax;
+            current->sorted = sorted;
+            current->depth_only = depth_only;
+        }
+        vertex *out = reserve_vertices(3);
+        if (!out) return 0;
+        double du, dv;
+        uv_origin(t, &du, &dv);
+        for (unsigned k = 0; k < 3; k++) {
+            put(out + k, &t->v[k]);
+            out[k].u = (float)(t->v[k].u - du);
+            out[k].v = (float)(t->v[k].v - dv);
+        }
+        current->count += 3;
+    }
+    return 1;
+}
+
+/* The background is a plane through three vertices, drawn over the whole screen with
+ * no edge tests. Evaluate it at the four screen corners: q is linear in screen space,
+ * and everything else is perspective-interpolated, as the reference does per pixel. */
+static int add_background(const kr_triangle *plane, unsigned width, unsigned height) {
+    const kr_vertex *v = plane->v;
+    double area = signed_area(v);
+    if (!isfinite(area) || area == 0) return 0;
+    kr_vertex corner[4];
+    for (unsigned i = 0; i < 4; i++) {
+        double x = (i & 1) ? width : 0, y = (i & 2) ? height : 0;
+        double wb = ((x - v[0].x) * (v[2].y - v[0].y) - (y - v[0].y) * (v[2].x - v[0].x)) / area;
+        double wc = ((v[1].x - v[0].x) * (y - v[0].y) - (v[1].y - v[0].y) * (x - v[0].x)) / area;
+        double w[3] = {1 - wb - wc, wb, wc};
+        double q = w[0] * v[0].q + w[1] * v[1].q + w[2] * v[2].q;
+        if (!(q > 0) || !isfinite(q)) return 0;
+        kr_vertex *c = &corner[i];
+        memset(c, 0, sizeof *c);
+        c->x = x; c->y = y; c->q = q;
+        for (unsigned k = 0; k < 3; k++) {
+            double p = w[k] * v[k].q / q;
+            c->u += p * v[k].u;
+            c->v += p * v[k].v;
+        }
+        for (unsigned shift = 0; shift < 32; shift += 8) {
+            double b = 0, o = 0;
+            for (unsigned k = 0; k < 3; k++) {
+                double p = (plane->pcw & 2u) ? w[k] * v[k].q / q : (k == 2);
+                b += p * ((v[k].base >> shift) & 255u);
+                o += p * ((v[k].offset >> shift) & 255u);
+            }
+            c->base |= (uint32_t)(b < 0 ? 0 : b > 255 ? 255 : b + 0.5) << shift;
+            c->offset |= (uint32_t)(o < 0 ? 0 : o > 255 ? 255 : o + 0.5) << shift;
+        }
+    }
+    batch *b = new_batch();
+    vertex *out = reserve_vertices(6);
+    if (!b || !out) return 0;
+    static const unsigned quad[6] = {0, 1, 2, 2, 1, 3};
+    for (unsigned k = 0; k < 6; k++) put(out + k, &corner[quad[k]]);
+    b->count = 6;
+    b->pcw = plane->pcw & PCW_STATE;
+    b->tsp = plane->tsp;
+    b->tcw = (plane->pcw & 8u) ? plane->tcw : 0;
+    b->background = 1;
+    b->xmax = 63; b->ymax = 15;
+    return 1;
+}
+
+/* ---- drawing ---------------------------------------------------------------------------------------- */
+
+static void rgb(GLint location, uint32_t color) {
+    gl.Uniform3f(location, (float)((color >> 16) & 255u) / 255.0f, (float)((color >> 8) & 255u) / 255.0f,
+                 (float)(color & 255u) / 255.0f);
+}
+
+static void argb(GLint location, uint32_t color) {
+    gl.Uniform4f(location, (float)((color >> 16) & 255u) / 255.0f, (float)((color >> 8) & 255u) / 255.0f,
+                 (float)(color & 255u) / 255.0f, (float)(color >> 24) / 255.0f);
+}
+
+static GLenum blend_factor(unsigned mode, int source) {
+    switch (mode) {
+    case 0: return GL_ZERO;
+    case 1: return GL_ONE;
+    case 2: return source ? GL_DST_COLOR : GL_SRC_COLOR;                    /* the other input */
+    case 3: return source ? GL_ONE_MINUS_DST_COLOR : GL_ONE_MINUS_SRC_COLOR;
+    case 4: return GL_SRC_ALPHA;
+    case 5: return GL_ONE_MINUS_SRC_ALPHA;
+    case 6: return GL_DST_ALPHA;
+    default: return GL_ONE_MINUS_DST_ALPHA;
+    }
+}
+
+static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1, unsigned fb_y1) {
+    static const GLenum depth_func[8] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL,
+                                         GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
+    if (b->clear_depth) {
+        gl.Scissor(0, 0, (GLsizei)g.width, (GLsizei)g.height);
+        gl.DepthMask(GL_TRUE);
+        gl.Clear(GL_DEPTH_BUFFER_BIT);
+        return;
+    }
+    if (!b->count) return;
+
+    /* Framebuffer clip, narrowed by an "inside" user clip given in tiles. */
+    unsigned x0 = fb_x0, y0 = fb_y0, x1 = fb_x1, y1 = fb_y1;      /* inclusive */
+    if (b->clip == 2) {
+        if (b->xmin * TILE > x0) x0 = b->xmin * TILE;
+        if (b->ymin * TILE > y0) y0 = b->ymin * TILE;
+        if (b->xmax * TILE + TILE - 1 < x1) x1 = b->xmax * TILE + TILE - 1;
+        if (b->ymax * TILE + TILE - 1 < y1) y1 = b->ymax * TILE + TILE - 1;
+    }
+    if (x0 > x1 || y0 > y1) return;
+    gl.Scissor((GLint)(x0 * g.scale), (GLint)(g.height - (y1 + 1) * g.scale),
+               (GLsizei)((x1 - x0 + 1) * g.scale), (GLsizei)((y1 - y0 + 1) * g.scale));
+
+    int flags = 0;
+    float u_scale = 1.0f;
+    GLuint id = g.white, sampler = g.samplers[0][2][2];
+    if (b->pcw & 8u) {
+        const texture *t = lookup(b->tsp, b->tcw);
+        if (t) {
+            unsigned format = (b->tcw >> 27) & 7u, filter = (b->tsp >> 13) & 3u;
+            int mip = (b->tcw >> 31) && (format == 5 || format == 6 || !(b->tcw & (1u << 26)));
+            int linear = filter == 1 || (filter >= 2 && mip);
+            unsigned s = (b->tsp & (1u << 16)) ? 2u : (b->tsp & (1u << 18)) ? 1u : 0u;
+            unsigned v = (b->tsp & (1u << 15)) ? 2u : (b->tsp & (1u << 17)) ? 1u : 0u;
+            id = t->id;
+            sampler = g.samplers[linear][s][v];
+            u_scale = t->u_scale;
+        }
+        flags |= 1;
+        if (b->pcw & 4u) flags |= 2;
+        if (b->tsp & (1u << 19)) flags |= 8;
+    }
+    if (b->tsp & (1u << 20)) flags |= 4;
+    if (b->list == 4) flags |= 16;
+    if (b->tsp & (1u << 21)) flags |= 32;
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, id);
+    gl.BindSampler(0, sampler);
+    gl.Uniform1i(g.u_flags, flags);
+    gl.Uniform1i(g.u_shading, (GLint)((b->tsp >> 6) & 3u));
+    gl.Uniform1i(g.u_fog, (GLint)((b->tsp >> 22) & 3u));
+    gl.Uniform2f(g.u_uv_scale, u_scale, 1.0f);
+
+    if (b->background) {
+        gl.BlendFunc(GL_ONE, GL_ZERO);
+        gl.DepthFunc(GL_ALWAYS);
+        gl.DepthMask(GL_FALSE);
+    } else {
+        /* Punch-through and hardware-sorted translucent polygons test against what is
+         * already there with "nearer or equal"; other lists use the polygon's own mode. */
+        if (b->list == 4) gl.BlendFunc(GL_ONE, GL_ZERO);
+        else gl.BlendFunc(blend_factor(b->tsp >> 29, 1), blend_factor((b->tsp >> 26) & 7u, 0));
+        gl.DepthFunc(b->list == 4 || b->sorted ? GL_GEQUAL : depth_func[b->isp >> 29]);
+        /* Sorted fragments all reach the accumulation buffer, so their own depth must
+         * not hide each other; a depth-only pass afterwards records it for later passes. */
+        gl.DepthMask(b->sorted && !b->depth_only ? GL_FALSE : !(b->isp & (1u << 26)));
+    }
+    GLboolean colour = b->depth_only ? GL_FALSE : GL_TRUE;
+    gl.ColorMask(colour, colour, colour, colour);
+    gl.DrawArrays(GL_TRIANGLES, (GLint)b->first, (GLsizei)b->count);
+    g.stats.batches++;
+}
+
+static void fail(const char *why) {
+    g.stats.failed++;
+    g.stats.last_error = why;
+}
+
+void kr_gl_render(int incomplete) {
+    if (!g.ready) return;
+    uint8_t *vram = kr_vram_ptr();
+    const char *error = NULL;
+    const kr_scene *scene = kr_scene_select(g.recorder, vram, 8u << 20, reg(0x2C), reg(0x7C), reg(0x98),
+                                            incomplete, &error);
+    if (!scene) { fail(error ? error : "no_scene"); return; }
+    if (scene->width > 1280 || scene->height > 480) { fail("tile_grid"); return; }
+    if ((scene->width != g.grid_width || scene->height != g.grid_height) &&
+        !resize(scene->width, scene->height)) { fail("frame_size"); return; }
+
+    g.source = (kr_texture_source){vram, 8u << 20, kr_holly_ptr(0x005F9000u), 1024, reg(0xE4), reg(0x108)};
+    uint32_t cull_bits = reg(0x78) & 0x7FFFFFFFu, depth_bits = reg(0x88) & 0xFFFFFFF0u;
+    g.cull = (cull_bits & 0x7F800000u) == 0x7F800000u ? 0 : kr_bits_f(cull_bits);
+    double background_q = (depth_bits & 0x7F800000u) == 0x7F800000u ? 0 : kr_bits_f(depth_bits);
+    if (!(background_q >= 0)) background_q = 0;
+
+    /* Decode every segment once, chaining triangles by segment and list. */
+    g.count = g.vertex_count = g.batch_count = 0;
+    memset(g.first, 0, sizeof g.first);
+    memset(g.last, 0, sizeof g.last);
+    for (unsigned i = 0; i < scene->segment_count; i++) {
+        kr_geometry_stats stats;
+        g.segment = i;
+        if (!kr_decode_segment(&scene->segments[i], collect, NULL, &stats)) { fail("decode"); return; }
+        g.stats.unsupported += stats.modifiers + stats.dual;
+    }
+
+    /* The k-th region header for a tile belongs to pass k. Each pass draws, per list,
+     * the segment most of its tiles point at. */
+    static unsigned char visits[64 * 16];
+    struct {
+        unsigned tiles, clear_z, presort, votes[LISTS][KR_MAX_SEGMENTS];
+    } pass[MAX_PASSES];
+    memset(visits, 0, sizeof visits);
+    memset(pass, 0, sizeof pass);
+    unsigned passes = 0;
+    for (size_t i = 0; i < scene->region_count; i++) {
+        const kr_region *r = &scene->regions[i];
+        if (r->x >= 64 || r->y >= 16) continue;
+        unsigned k = visits[r->y * 64u + r->x]++;
+        if (k >= MAX_PASSES) continue;
+        if (k + 1 > passes) passes = k + 1;
+        pass[k].tiles++;
+        pass[k].clear_z += r->clear_z;
+        pass[k].presort += r->presort;
+        for (unsigned list = 0; list < LISTS; list++)
+            if (r->segment[list] != KR_NO_SEGMENT && r->segment[list] < KR_MAX_SEGMENTS)
+                pass[k].votes[list][r->segment[list]]++;
+    }
+
+    kr_triangle plane;
+    uint32_t tag = reg(0x8C);
+    int have_plane = tag && kr_decode_background(vram, 8u << 20, reg(0x20), tag, &plane) &&
+                     add_background(&plane, scene->width, scene->height);
+
+    static const unsigned order[3] = {0, 4, 2};
+    for (unsigned k = 0; k < passes; k++) {
+        if (k && 2 * pass[k].clear_z > pass[k].tiles) {
+            batch *b = new_batch();
+            if (!b) { fail("allocation"); return; }
+            b->clear_depth = 1;
+        }
+        int sorted = 2 * pass[k].presort <= pass[k].tiles;
+        for (unsigned n = 0; n < 3; n++) {
+            unsigned list = order[n], best = KR_NO_SEGMENT, most = 0;
+            for (unsigned s = 0; s < scene->segment_count; s++)
+                if (pass[k].votes[list][s] > most) { most = pass[k].votes[list][s]; best = s; }
+            if (best == KR_NO_SEGMENT) continue;
+            int sort_this = list == 2 && sorted;
+            if (!add_list(best, list, sort_this, 0)) { fail("allocation"); return; }
+            if (sort_this && k + 1 < passes && !add_list(best, list, 1, 1)) { fail("allocation"); return; }
+        }
+    }
+
+    /* Draw. */
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    gl.Viewport(0, 0, (GLsizei)g.width, (GLsizei)g.height);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.Disable(GL_CULL_FACE);
+    gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl.DepthMask(GL_TRUE);
+    gl.ClearColor(0, 0, 0, 1);
+    gl.ClearDepth(background_q / (1.0 + background_q));
+    gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    gl.UseProgram(g.program);
+    gl.BindVertexArray(g.vao);
+    gl.BindBuffer(GL_ARRAY_BUFFER, g.vbo);
+    gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g.vertex_count * sizeof(vertex)), g.vertices, GL_STREAM_DRAW);
+
+    /* HALF_OFFSET bit 0 clear means pixels are sampled at their top-left corner. */
+    gl.Uniform3f(g.u_view, 2.0f / (float)g.grid_width, 2.0f / (float)g.grid_height,
+                 (g.half_offset & 1u) ? 0.0f : 0.5f);
+    gl.Uniform1f(g.u_alpha_ref, (float)g.alpha_ref);
+    rgb(g.u_fog_ram, reg(0xB0));
+    rgb(g.u_fog_vert, reg(0xB4));
+    uint32_t density = reg(0xB8);
+    int exponent = (int)(density & 255u);
+    if (exponent >= 128) exponent -= 256;
+    gl.Uniform1f(g.u_fog_density, (float)ldexp((double)((density >> 8) & 255u), exponent - 7));
+    argb(g.u_clamp_max, reg(0xBC));
+    argb(g.u_clamp_min, reg(0xC0));
+    uint8_t table[256];
+    for (unsigned i = 0; i < 128; i++) {
+        uint32_t entry = reg(0x200 + 4 * i);
+        table[2 * i] = (uint8_t)(entry >> 8);
+        table[2 * i + 1] = (uint8_t)entry;
+    }
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    gl.ActiveTexture(GL_TEXTURE1);
+    gl.BindTexture(GL_TEXTURE_2D, g.fog_table);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RG8, 128, 1, 0, GL_RG, GL_UNSIGNED_BYTE, table);
+    gl.BindSampler(1, 0);
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+    gl.Enable(GL_BLEND);
+    gl.Enable(GL_DEPTH_TEST);
+    gl.Enable(GL_SCISSOR_TEST);
+    uint32_t clip_x = reg(0x68), clip_y = reg(0x6C);
+    unsigned x0 = clip_x & 2047u, x1 = (clip_x >> 16) & 2047u, y0 = clip_y & 1023u, y1 = (clip_y >> 16) & 1023u;
+    if (x1 > g.grid_width - 1) x1 = g.grid_width - 1;
+    if (y1 > g.grid_height - 1) y1 = g.grid_height - 1;
+    (void)have_plane;
+    for (unsigned i = 0; i < g.batch_count; i++) draw(&g.batches[i], x0, y0, x1, y1);
+
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl.DepthMask(GL_TRUE);
+    gl.BindSampler(0, 0);
+    g.stats.triangles += g.count;
+    g.stats.frames++;
+}
+
+void kr_gl_present(int window_width, int window_height) {
+    if (!g.ready || window_width <= 0 || window_height <= 0) return;
+    /* The largest rectangle of the frame's shape that fits, centred. */
+    int w = window_width, h = window_height;
+    if ((long long)w * g.grid_height > (long long)h * g.grid_width) w = (int)((long long)h * g.grid_width / g.grid_height);
+    else h = (int)((long long)w * g.grid_height / g.grid_width);
+    int x = (window_width - w) / 2, y = (window_height - h) / 2;
+    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.Viewport(0, 0, window_width, window_height);
+    gl.ClearColor(0, 0, 0, 1);
+    gl.Clear(GL_COLOR_BUFFER_BIT);
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.fbo);
+    gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, x, y, x + w, y + h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+}
+
+int kr_gl_read_rgb(uint8_t *out) {
+    if (!g.ready || !out) return 0;
+    size_t row = (size_t)g.width * 4u;
+    uint8_t *rgba = malloc(row * g.height);
+    if (!rgba) return 0;
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.fbo);
+    gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
+    gl.ReadPixels(0, 0, (GLsizei)g.width, (GLsizei)g.height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    for (unsigned y = 0; y < g.height; y++) {
+        const uint8_t *src = rgba + (size_t)(g.height - 1 - y) * row;    /* OpenGL rows run bottom-up */
+        for (unsigned x = 0; x < g.width; x++) {
+            *out++ = src[4 * x];
+            *out++ = src[4 * x + 1];
+            *out++ = src[4 * x + 2];
+        }
+    }
+    free(rgba);
+    return 1;
+}

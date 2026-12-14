@@ -1,0 +1,38 @@
+/* Optional host front end: live video, input and pacing.
+ *
+ * The headless runner attaches nothing, and every hook below is then skipped. A front
+ * end (runtime/play) attaches one kr_host before calling the boot entry. Hooks run on
+ * the guest thread at device events, so they may read guest memory but must not change
+ * anything the game can observe except through the controller interface (kr_maple.h).
+ * That keeps a run a pure function of the disc and the input stream.
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#ifndef KR_HOST_H
+#define KR_HOST_H
+
+#include "kr/kr.h"
+
+typedef struct {
+    /* Every vertical blank, before the controller is read for that frame: sample host
+     * input, present, pace to real time. */
+    void (*vblank)(kr_ctx *c);
+    /* The game asked the PowerVR2 to render (a write to STARTRENDER). incomplete is
+     * nonzero when a tile-accelerator list was still open. */
+    void (*render)(int incomplete);
+    /* A write to a PowerVR2 register whose reset value the renderer needs to tell from
+     * a written zero (PT_ALPHA_REF, HALF_OFFSET). address is physical. */
+    void (*pvr_write)(uint32_t address, uint32_t value);
+    /* The tile accelerator was initialised (TA_LIST_INIT) or continued (TA_LIST_CONT)
+     * with these latched TA_OL_BASE, TA_GLOB_TILE_CLIP and TA_ALLOC_CTRL values. */
+    void (*ta_begin)(int continuation, uint32_t ol_base, uint32_t glob_tile_clip, uint32_t alloc_ctrl);
+    /* One complete tile-accelerator parameter: 8 or 16 host words and the latched list
+     * (0 opaque ... 4 punch-through). data is NULL when a parameter or list was cut
+     * short by a reset. The words are valid only during the call. */
+    void (*ta_parameter)(const uint32_t *data, unsigned count, unsigned list);
+} kr_host;
+
+/* The structure must outlive the run. Pass NULL to detach. */
+void kr_host_attach(const kr_host *host);
+
+#endif
