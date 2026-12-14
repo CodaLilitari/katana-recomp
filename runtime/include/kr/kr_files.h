@@ -16,6 +16,11 @@
 extern "C" {
 #endif
 
+/* Finish a read when it is asked for (1), or when the library is next served, as the
+ * library itself did (0, the default). Requests to the drive itself keep the library's
+ * timing either way. Set it before the game starts the library. */
+void kr_files_instant(int on);
+
 /* Starting and stopping. */
 void kr_files_start(kr_ctx *c);           /* R4 files, R5 work area, R6 entries, R7 directory buffer */
 void kr_files_finish(kr_ctx *c);

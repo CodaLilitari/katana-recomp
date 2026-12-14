@@ -19,6 +19,10 @@
  * result (the offset of a field, the status register), the replacement leaves the same:
  * a caller was found that tests what closing a file leaves there.
  *
+ * kr_files_instant(1) drops that for reads: a read is finished when it is asked for,
+ * whatever else is outstanding. Requests to the drive itself (the music) keep the
+ * library's timing; a game's music code can depend on seeing them take a frame.
+ *
  * KR_LOG_FILES prints what is opened, read and played.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
@@ -70,6 +74,10 @@ static struct {
     int log;
     int quiet;                       /* make no calls back into the game: see kr_files_check */
 } lib;
+
+static int instant;                  /* reads finish when they are asked for */
+
+void kr_files_instant(int on) { instant = on != 0; }
 
 static uint32_t r32(kr_ctx *c, uint32_t a) { return kr_read32(c, a); }
 static int32_t r16(kr_ctx *c, uint32_t a) { return (int16_t)kr_read16(c, a); }
@@ -299,32 +307,38 @@ void kr_files_info(kr_ctx *c) {
 
 /* ---- requests --------------------------------------------------------------------------------- */
 
-/* Report the outstanding request finished. */
-static void serve(kr_ctx *c) {
-    uint32_t file = lib.active;
-    if (!file || lib.serving) return;
-    lib.serving = 1;
+/* Report a request finished: what the game sees of it changes here. */
+static void finish(kr_ctx *c, uint32_t file, int failed) {
     int32_t kind = r16(c, file + F_KIND);
-    lib.active = 0;
     w32(c, file + F_REQUEST, 0);
     w16(c, file + F_KIND, 0);
-    if (lib.failed) {
-        lib.failed = 0;
+    if (failed) {
         w16(c, file + F_STATE, FAILED);
         w16(c, file + F_ERROR, READ_FAILED);
         uint32_t fn = r32(c, file + F_ERROR_FN), arg = r32(c, file + F_ERROR_ARG);
         if (lib.error_fn && !lib.quiet) kr_lib_call(c, lib.error_fn, lib.error_arg, (uint32_t)READ_FAILED, 0, 0);
         if (fn && !lib.quiet) kr_lib_call(c, fn, arg, (uint32_t)READ_FAILED, 0, 0);
-    } else {
-        w16(c, file + F_STATE, FINISHED);
-        if (kind == KIND_READ) {
-            uint32_t asked = r32(c, file + F_ASKED), fn = r32(c, file + F_DONE_FN);
-            w32(c, file + F_TRANSFERRED, asked * SECTOR);
-            w32(c, file + F_POSITION, r32(c, file + F_POSITION) + asked);
-            w16(c, file + F_PHASE, 2);
-            if (fn && !lib.quiet) kr_lib_call(c, fn, r32(c, file + F_DONE_ARG), 0, 0, 0);
-        }
+        return;
     }
+    w16(c, file + F_STATE, FINISHED);
+    if (kind == KIND_READ) {
+        uint32_t asked = r32(c, file + F_ASKED), fn = r32(c, file + F_DONE_FN);
+        w32(c, file + F_TRANSFERRED, asked * SECTOR);
+        w32(c, file + F_POSITION, r32(c, file + F_POSITION) + asked);
+        w16(c, file + F_PHASE, 2);
+        if (fn && !lib.quiet) kr_lib_call(c, fn, r32(c, file + F_DONE_ARG), 0, 0, 0);
+    }
+}
+
+/* Report the outstanding request finished. */
+static void serve(kr_ctx *c) {
+    uint32_t file = lib.active;
+    if (!file || lib.serving) return;
+    lib.serving = 1;
+    int failed = lib.failed;
+    lib.active = 0;
+    lib.failed = 0;
+    finish(c, file, failed);
     lib.serving = 0;
 }
 
@@ -335,7 +349,7 @@ void kr_files_interrupt(kr_ctx *c) { (void)c; }
 static void ask(kr_ctx *c, int aligned) {
     uint32_t file = c->r[4], count = c->r[5], buffer = c->r[6];
     if (!is_open(c, file)) { c->r[0] = (uint32_t)NOT_OPEN; return; }
-    if (lib.active) { c->r[0] = 0; return; }                    /* the drive is busy: nothing is read */
+    if (lib.active && !instant) { c->r[0] = 0; return; }        /* the drive is busy: nothing is read */
     if (aligned && (buffer & 31u)) { c->r[0] = (uint32_t)NOT_ALIGNED; return; }
     int32_t first = (int32_t)r32(c, file + F_FIRST), at = first + (int32_t)r32(c, file + F_POSITION);
     int32_t end = first + (int32_t)r32(c, file + F_SECTORS);
@@ -346,8 +360,8 @@ static void ask(kr_ctx *c, int aligned) {
         c->r[0] = 0;
         return;
     }
-    lib.failed = at < (int32_t)FRAME || !kr_disc_read_guest(c, (uint32_t)at - FRAME, count, buffer);
-    if (lib.failed)
+    int failed = at < (int32_t)FRAME || !kr_disc_read_guest(c, (uint32_t)at - FRAME, count, buffer);
+    if (failed)
         fprintf(stderr, "katana-recomp: files: reading %u sectors at frame address %d failed\n", count, at);
     if (lib.log)
         fprintf(stderr, "files: read fad %d count %u -> %08x%s\n", at, count, buffer, aligned ? "" : " unaligned");
@@ -357,7 +371,12 @@ static void ask(kr_ctx *c, int aligned) {
     w16(c, file + F_PHASE, 1);
     w16(c, file + F_KIND, KIND_READ);
     w32(c, file + F_TRANSFERRED, 0);
-    lib.active = file;
+    if (instant) {                          /* finished already; the drive's own request, if any, stays out */
+        finish(c, file, failed);
+    } else {
+        lib.failed = failed;
+        lib.active = file;
+    }
     c->r[0] = count;
 }
 

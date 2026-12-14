@@ -27,7 +27,7 @@ Sectors come from the track files through [`kr/kr_disc.h`](../runtime/include/kr
 
 A replacement takes no virtual time. **A request is carried out when it is made and reported finished when the library is next served**: by `kr_files_frame` once a frame, by `kr_files_serve`, or by a wait for it. Until then nothing else can be asked of the drive: a read returns 0 and a play, pause or poll of the music returns −13. That is how the library behaved over a drive that answers at once, so a game steps through its loads on the same frames.
 
-It is not the same as running the library, though. The library's own code took time, and a game can be sensitive to that: Demolition's movie player reads more when its decoder has had more time. Expect a build with the replacement to differ from the baseline by a frame here and there. Scripts that [wait for the game](maple.md#waiting-for-the-game) keep input lined up; a game that seeds its random numbers from the clock at start-up needs that seed pinned as well. Instant reads (finished when asked) are not in yet.
+It is not the same as running the library, though. The library's own code took time, and a game can be sensitive to that: Demolition's movie player reads more when its decoder has had more time. Expect a build with the replacement to differ from the baseline by a frame here and there. Scripts that [wait for the game](maple.md#waiting-for-the-game) keep input lined up; a game that seeds its random numbers from the clock at start-up needs that seed pinned as well. **Instant reads.** `kr_files_instant(1)`, called before the game starts the library, finishes a read when it is asked for, whatever else is outstanding. Requests to the drive itself (play, pause, a poll of the music) keep the library's timing: Demolition's music code was tried with those instant too, and it then never pauses or restarts a track. With instant reads a game reaches its screens sooner and, if it draws random numbers every frame, draws different ones from then on.
 
 ## Checking it against the game's library
 
@@ -47,7 +47,7 @@ For Demolition this compared 436,461,846 calls over 21 scripted runs and found n
 
 ## Tests
 
-`tests/test_files.c` (in `tools/test_runtime.py`) runs the library against a small ISO 9660 image it writes itself, including the functions no game has been seen to call, and runs the checker against stand-in originals. It fails for 58 of 58 deliberate faults tried in the library and the checker. `test_runtime.py` also builds a program with a replaced subroutine through `headless.py --overrides --native`.
+`tests/test_files.c` (in `tools/test_runtime.py`) runs the library against a small ISO 9660 image it writes itself, including the functions no game has been seen to call, and runs the checker against stand-in originals. It fails for 61 of 61 deliberate faults tried in the library and the checker. `test_runtime.py` also builds a program with a replaced subroutine through `headless.py --overrides --native`.
 
 ## What is not done or not known
 
@@ -56,4 +56,4 @@ For Demolition this compared 436,461,846 calls over 21 scripted runs and found n
 - **The transfer-mode word** of a record (offset 78) and the library's request numbers (offset 60) are not kept; the second is only zero or not zero.
 - **An option structure** of the library that shifts track numbers is ignored.
 - **Other versions of the library**, and the CRI file layer some games use on top of it, which is left as the game's own code.
-- **Instant reads**, and loose files or mods in place of files on the disc, which is what the boundary at "open by name" is for.
+- **Loose files or mods** in place of files on the disc, which is what the boundary at "open by name" is for.

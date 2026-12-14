@@ -365,6 +365,31 @@ static void test_music(void) {
     assert(state(drive) == 5 && call(kr_files_wait, drive, 0, 0, 0) == (uint32_t)-1);
 }
 
+/* Requests that finish when they are made. */
+static void test_instant(void) {
+    kr_files_instant(1);
+    assert(call(kr_files_start, 2, WORK, 8, DIR) == 0);
+    uint32_t boot = call(kr_files_open, name("BOOT.BIN"), 0, 0, 0), drive = RECORD(0);
+    memset(ram + (BUFFER & 0xFFFFFFu), 0, 2048);
+    assert(boot == RECORD(1) && call(kr_files_read, boot, 2, BUFFER, 0) == 2);
+    assert(state(boot) == 1 && call(kr_files_busy, 0, 0, 0, 0) == 0 && call(kr_files_tell, boot, 0, 0, 0) == 2);
+    assert(call(kr_files_transferred, boot, 0, 0, 0) == 2 * 2048 && ram[BUFFER & 0xFFFFFFu] == pattern(BOOT, 0));
+    assert(call(kr_files_read_unaligned, boot, 5, BUFFER + 1, 0) == 1 && state(boot) == 1);
+    /* The drive's own requests still take until the library is served, and do not hold up a read. */
+    assert(call(kr_files_audio_poll, 0, 0, 0, 0) == 0 && state(drive) == 4);
+    assert(call(kr_files_audio_poll, 0, 0, 0, 0) == (uint32_t)-13 && call(kr_files_busy, 0, 0, 0, 0) == drive);
+    assert(call(kr_files_seek, boot, 0, 0, 0) == 0 && call(kr_files_read, boot, 1, BUFFER, 0) == 1);
+    assert(state(boot) == 1 && state(drive) == 4 && call(kr_files_busy, 0, 0, 0, 0) == drive);
+    assert(call(kr_files_frame, WORK, 0, 0, 0) == 1 && state(drive) == 1);
+    assert(call(kr_files_audio_play, 4, 4, 0, 0) == 0 && state(drive) == 4);
+    assert(call(kr_files_read_wait, boot, 1, BUFFER, 0) == 0 && state(drive) == 1);   /* a wait serves, as ever */
+    kr_write32(&ctx, boot + 36, 0x8C0A0000u);                                  /* the read's own callback still runs */
+    n_called = 0;
+    assert(call(kr_files_seek, boot, 0, 0, 0) == 0 && call(kr_files_read, boot, 1, BUFFER, 0) == 1 && n_called == 1);
+    call(kr_files_finish, 0, 0, 0, 0);
+    kr_files_instant(0);
+}
+
 /* kr_files_check: stand-ins for a game's own functions, working in the real memory. */
 static void their_start(kr_ctx *c) {
     kr_files_start(c);
@@ -440,6 +465,7 @@ int main(void) {
     call(kr_files_finish, 0, 0, 0, 0);
     assert(half(RECORD(0) + 76) == 0 && call(kr_files_start, 2, WORK, 8, DIR) == 0);
     call(kr_files_finish, 0, 0, 0, 0);
+    test_instant();
     test_check();
     puts("files: ok");
     return 0;
