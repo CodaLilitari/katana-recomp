@@ -41,7 +41,10 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     flags = ["-std=c11", "-O1", "-DKR_TRACE", "-ffp-contract=off", "-fno-strict-aliasing",
              "-I", ROOT / "runtime/include", "-I", gen]
     flags.append("-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE")
-    sources = sorted(gen.glob("*.c")) + sorted((ROOT / "runtime/src").glob("*.c"))
+    sources = (sorted(gen.glob("*.c")) + sorted((ROOT / "runtime/src").glob("*.c")) +
+               sorted((ROOT / "runtime/lib").glob("*.c")) + list(args.native))
+    if len({src.stem for src in sources}) != len(sources):
+        raise ValueError("two source files share a name; rename the --native one")
 
     def compile_one(src):
         warnings = ["-w"] if src.parent == gen else ["-Wall", "-Wextra", "-Werror"]
@@ -90,6 +93,8 @@ def main(argv=None):
     parser.add_argument("--base", type=lambda s: int(s, 0), default=0x8C010000, help="SH-4 load address")
     parser.add_argument("--per-file", type=positive, default=300, help="functions per generated C file")
     parser.add_argument("--overrides", type=input_file, help="native replacement CSV for recompile.py")
+    parser.add_argument("--native", type=input_file, action="append", default=[], metavar="FILE.c",
+                        help="a game's own C file of native replacements, compiled with the runtime (repeatable)")
     parser.add_argument("--build-only", action="store_true", help="leave the runner ready to use")
     parser.add_argument("--discard-intermediates", action="store_true",
                         help="only retain the runner after compiling in a fresh temporary subdirectory")

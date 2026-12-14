@@ -73,7 +73,10 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
              "-I", gen, *cflags]
     flags.append("-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE")
     runtime = [p for p in sorted((ROOT / "runtime/src").glob("*.c")) if p.name != "kr_headless.c"]
-    sources = sorted(gen.glob("*.c")) + runtime + sorted((ROOT / "runtime/play").glob("*.c"))
+    sources = (sorted(gen.glob("*.c")) + runtime + sorted((ROOT / "runtime/lib").glob("*.c")) +
+               sorted((ROOT / "runtime/play").glob("*.c")) + list(args.native))
+    if len({src.stem for src in sources}) != len(sources):
+        raise ValueError("two source files share a name; rename the --native one")
 
     def compile_one(src):
         warnings = ["-w"] if src.parent == gen else ["-Wall", "-Wextra", "-Werror"]
@@ -109,6 +112,8 @@ def main(argv=None):
     parser.add_argument("--base", type=lambda s: int(s, 0), default=0x8C010000, help="SH-4 load address")
     parser.add_argument("--per-file", type=positive, default=300, help="functions per generated C file")
     parser.add_argument("--overrides", type=input_file, help="native replacement CSV for recompile.py")
+    parser.add_argument("--native", type=input_file, action="append", default=[], metavar="FILE.c",
+                        help="a game's own C file of native replacements, compiled with the runtime (repeatable)")
     parser.add_argument("--sdl", type=Path,
                         help="an unpacked SDL3 development archive (VC or mingw) or an SDL3 install prefix")
     parser.add_argument("--pkg-config", default="pkg-config", help="pkg-config program (default: from PATH)")

@@ -10,6 +10,9 @@
  * file plays as silence, in the same time. What plays is handed to the mixer as its disc
  * input; the game never sees the samples, only the drive's state.
  *
+ * A native file library reaches the same disc through kr/kr_disc.h: sectors by LBA, and
+ * play, pause and resume for the music. It sends no commands.
+ *
  * GD-ROM calls arrive through the vector at 0x8C0000BC with r6 selecting the group
  * (0: drive functions, -1: miscellaneous) and r7 the function. Drive commands are
  * carried out when they are sent and report "completed" when checked; reads copy
@@ -18,6 +21,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr.h"
+#include "kr/kr_disc.h"
 #include "kr/kr_mixer.h"
 
 #include <stdio.h>
@@ -75,7 +79,8 @@ static uint32_t sector_mode[4] = {0, 0x2000, 0x400, 2048};
 /* CDDA transport only. The TOC supplies durations even when no audio samples
  * were exported. Keep the elapsed interval in cycles across pause/resume so
  * fractional sectors never depend on the polling frequency. */
-enum { AUDIO_PLAYING = 0x11, AUDIO_PAUSED = 0x12, AUDIO_ENDED = 0x13 };
+enum { AUDIO_PLAYING = KR_DISC_AUDIO_PLAYING, AUDIO_PAUSED = KR_DISC_AUDIO_PAUSED,
+       AUDIO_ENDED = KR_DISC_AUDIO_ENDED };
 static struct {
     uint32_t first, sectors, repeat, state;
     uint64_t origin, elapsed;
@@ -289,12 +294,60 @@ static int32_t play_tracks(uint32_t first, uint32_t last, uint32_t repeat) {
     return COMPLETED;
 }
 
+static void pause_audio(void) {
+    if (audio.state != AUDIO_PLAYING) return;
+    audio.state = AUDIO_PAUSED;
+    if (log_gdrom) fprintf(stderr, "gdrom: cdda pause track %u\n", audio.first);
+}
+
+static void resume_audio(void) {
+    if (audio.state != AUDIO_PAUSED) return;
+    audio.origin = kr_cycles - audio.elapsed;
+    audio.state = AUDIO_PLAYING;
+    if (log_gdrom) fprintf(stderr, "gdrom: cdda resume track %u\n", audio.first);
+}
+
+/* ---- the same disc for a native library (kr/kr_disc.h) --------------------------------------- */
+
+int kr_disc_audio_play(uint32_t first, uint32_t last, uint32_t repeat) {
+    audio_sync();
+    audio_update();
+    return play_tracks(first, last, repeat) == COMPLETED;
+}
+
+void kr_disc_audio_pause(void) {
+    audio_sync();
+    audio_update();
+    pause_audio();
+}
+
+void kr_disc_audio_resume(void) {
+    audio_sync();
+    audio_update();
+    resume_audio();
+}
+
+uint32_t kr_disc_audio_state(void) {
+    audio_sync();
+    audio_update();
+    return audio.state;
+}
+
+int kr_disc_data_start(uint32_t *lba) {
+    const struct track *found = NULL;
+    for (int i = 0; i < n_tracks; i++) {
+        if (!tracks[i].data) continue;
+        if (!found || (found->lba < 45000u && tracks[i].lba >= 45000u)) found = &tracks[i];
+    }
+    if (!found) return 0;
+    *lba = found->lba;
+    return 1;
+}
+
 static uint32_t rd(kr_ctx *c, uint32_t a) { return kr_read32(c, a); }
 
 /* Copy sectors into guest memory: straight into main RAM when the buffer is there. */
-static int read_into(kr_ctx *c, uint32_t fad, uint32_t count, uint32_t buf) {
-    if (fad < FAD_OFFSET) return 0;
-    uint32_t lba = fad - FAD_OFFSET;
+int kr_disc_read_guest(kr_ctx *c, uint32_t lba, uint32_t count, uint32_t buf) {
     size_t bytes = (size_t)count * SECTOR;
     if (kr_is_ram(buf) && (buf & 0x00FFFFFFu) + bytes <= (16u << 20)) {
         return kr_disc_read(lba, count, kr_ram + (buf & 0x00FFFFFFu)) == count;
@@ -305,6 +358,10 @@ static int read_into(kr_ctx *c, uint32_t fad, uint32_t count, uint32_t buf) {
     for (size_t i = 0; ok && i < bytes; i++) kr_write8(c, buf + (uint32_t)i, tmp[i]);
     free(tmp);
     return ok;
+}
+
+static int read_into(kr_ctx *c, uint32_t fad, uint32_t count, uint32_t buf) {
+    return fad >= FAD_OFFSET && kr_disc_read_guest(c, fad - FAD_OFFSET, count, buf);
 }
 
 /* Table of contents for one density area: 99 entries, first track, last track, lead-out.
@@ -366,17 +423,10 @@ static int32_t run_command(kr_ctx *c, uint32_t cmd, uint32_t params, uint32_t st
         return play_tracks(first, last, repeat);
     }
     case CMD_PAUSE:
-        if (audio.state == AUDIO_PLAYING) {
-            audio.state = AUDIO_PAUSED;
-            if (log_gdrom) fprintf(stderr, "gdrom: cdda pause track %u\n", audio.first);
-        }
+        pause_audio();
         return COMPLETED;
     case CMD_RELEASE:
-        if (audio.state == AUDIO_PAUSED) {
-            audio.origin = kr_cycles - audio.elapsed;
-            audio.state = AUDIO_PLAYING;
-            if (log_gdrom) fprintf(stderr, "gdrom: cdda resume track %u\n", audio.first);
-        }
+        resume_audio();
         return COMPLETED;
     case CMD_INIT:
     case CMD_STOP:

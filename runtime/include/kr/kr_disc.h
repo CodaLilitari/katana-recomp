@@ -1,0 +1,42 @@
+/* katana-recomp runtime: the disc as a native library sees it.
+ *
+ * A native replacement for a game's file library reads sectors and starts music through
+ * these, without the drive commands that the boot ROM's GD-ROM calls carry. Both ways
+ * in share one disc and one state of what is playing.
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#ifndef KR_DISC_H
+#define KR_DISC_H
+
+#include "kr/kr.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int kr_disc_open(const char *dir);
+void kr_disc_cdda(const char *dir);
+
+/* Read 2048-byte sectors by LBA into host memory. Returns the number read. */
+uint32_t kr_disc_read(uint32_t lba, uint32_t count, uint8_t *dst);
+/* The same into guest memory. Returns 1 if every sector was read. */
+int kr_disc_read_guest(kr_ctx *c, uint32_t lba, uint32_t count, uint32_t buf);
+/* The first sector of the area a game's files are in: the first data track of the
+ * high-density area, or of the disc if it has none. Returns 0 if there is no data track. */
+int kr_disc_data_start(uint32_t *lba);
+
+/* Disc audio. Tracks are numbered as on the disc; `repeat` is how many more times the
+ * range plays, 15 meaning for ever. Play returns 0 if the range is not audio tracks. */
+enum { KR_DISC_AUDIO_NONE = 0, KR_DISC_AUDIO_PLAYING = 0x11, KR_DISC_AUDIO_PAUSED = 0x12,
+       KR_DISC_AUDIO_ENDED = 0x13 };
+int kr_disc_audio_play(uint32_t first, uint32_t last, uint32_t repeat);
+void kr_disc_audio_pause(void);
+void kr_disc_audio_resume(void);
+uint32_t kr_disc_audio_state(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -33,7 +33,9 @@ SUITES = {
     "material": ("material",),
     "raster": (*CORE, "texture", "sample", "geometry", "material", "raster"),
     "trace": (*CORE, *PREVIEW, "boundary", "calls", "headless"),
+    "files": ("disc", "mixer"),
 }
+LIBRARIES = {"files": ("files",)}           # from runtime/lib
 
 
 def check_trace(exe, tmp, env):
@@ -316,6 +318,26 @@ def check_toolchain(cc, tmp, env):
         raise RuntimeError("expected just the linked runner in the fresh build")
     print("SH-4 translation, link and execution test passed")
 
+    # The same program with its subroutine replaced by a native function of the "game's".
+    table = Path(tmp) / "replacements.csv"
+    table.write_text("address,function\n8c012020,test_native_sub\n", encoding="ascii")
+    native = Path(tmp) / "test_native.c"
+    native.write_text('#include "kr/kr_lib.h"\n'
+                      'void test_native_sub(kr_ctx *c) {\n'
+                      '    fprintf(stderr, "native sub r4=%08x pr=%08x\\n", c->r[4], c->pr);\n'
+                      '    c->r[4] += 10;\n}\n', encoding="ascii")
+    result = subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/headless.py", boot,
+                             "--cc", cc, "--base", "0x8c012000", "--per-file", "1", "--jobs", "2",
+                             "--overrides", table, "--native", native,
+                             "--scratch", tmp, "--discard-intermediates", "--run-timeout", "20"],
+                            cwd=tmp, capture_output=True, text=True, env={**env, **opts}, timeout=180)
+    log = result.stdout + result.stderr
+    calls = re.findall(r"native sub r4=([0-9a-f]+) pr=([0-9a-f]+)", log)[:4]
+    if result.returncode or "cycle target at virtual cycle" not in log or \
+            calls != [(f"{3 + 10 * i:08x}", pr) for i, pr in enumerate(returns)] or "args 8c012020" in log:
+        raise RuntimeError(f"native replacement was not called as the function it replaces ({result.returncode})\n{log[:2000]}")
+    print("Native replacement through the build helper passed")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -331,6 +353,7 @@ def main():
             exe = Path(tmp) / (name + (".exe" if os.name == "nt" else ""))
             sources = [ROOT / "tests" / f"test_{name}.c"]
             sources += [ROOT / "runtime/src" / f"kr_{m}.c" for m in modules]
+            sources += [ROOT / "runtime/lib" / f"kr_{m}.c" for m in LIBRARIES.get(name, ())]
             libs = [] if os.name == "nt" else ["-lm"]
             extra = ["-DKR_TRACE"] if name == "trace" else []
             if name == "integer":
@@ -376,6 +399,9 @@ def main():
                         (target / "track01.iso").write_bytes(b"\x5a" * 2048)
             if name == "trace":
                 check_trace(exe, tmp, env)
+            elif name == "files":                 # writes its own disc: keep it out of the others' way
+                (Path(tmp) / "files-disc").mkdir()
+                subprocess.run([exe], check=True, cwd=Path(tmp) / "files-disc", env=env, timeout=15)
             else:
                 subprocess.run([exe], check=True, cwd=tmp, env=env, timeout=15)
         check_toolchain(args.cc, tmp, env)
