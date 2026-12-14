@@ -49,6 +49,15 @@ static void test_normal(kr_ctx *c) {
     kr_store_pair(c, 4, BASE + 0x2FF8);
     kr_load_pair(c, 6, BASE + 0x3FF8);
     assert(c->fr[6] == c->fr[4] && c->fr[7] == c->fr[5]);
+    /* The lower-numbered register goes with the lower address (SH7750 hardware manual,
+     * 6.6.2: a pair of singles, not a little-endian double). A round trip alone cannot
+     * tell the two orders apart; loading a matrix for FTRV can. */
+    assert(kr_read32(c, BASE + 0x2FF8) == 0x01020304u);
+    assert(kr_read32(c, BASE + 0x2FFC) == 0x40400000u);
+    kr_write32(c, BASE + 0x2FF0, 0x11111111u);
+    kr_write32(c, BASE + 0x2FF4, 0x22222222u);
+    kr_load_pair(c, 9, BASE + 0x2FF0);            /* XD8: the other bank */
+    assert(c->xf[8] == 0x11111111u && c->xf[9] == 0x22222222u);
 
     /* A physical low-bit match in another virtual area is not RAM mode. */
     kr_write32(c, 0x1C000000u, 1);

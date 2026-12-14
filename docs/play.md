@@ -76,7 +76,7 @@ The program prints these counters when it exits.
 
 `python -B tools/test_play.py` builds the disc-free [Afterglow scene](preview.md#try-it-without-a-disc) as a play program, draws it on the GPU and compares the frame with the CPU preview's image in `docs/images/afterglow.png`. It takes the same `--sdl` option as the build. It passes when at least 99.5% of pixels are within 8/255 per channel. On 14 December 2026, with SDL 3.4.22 and Mesa's software renderer (llvmpipe 25.2) under Xvfb, 99.976% were. It exits with status 77 when SDL3 or a display is missing. On Linux without a display it uses `xvfb-run` when installed.
 
-For a game, `--shot REQUEST=FILE.ppm` saves the frame drawn for a given render request, and `--unthrottled` removes the pacing; with the same `KR_MAPLE_SCRIPT` the request numbers match the headless runner's, so a GPU frame can be compared with the CPU preview of the same request. OpenDemolition's [play guide](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md) has the measured comparisons.
+For a game, `--shot REQUEST=FILE.ppm` saves the frame drawn for a given render request, and `--unthrottled` removes the pacing; with the same `KR_MAPLE_SCRIPT` the request numbers match the headless runner's, so a GPU frame can be compared with the CPU preview of the same request. `--probe X,Y` with `--shot` lists the polygons that cover one pixel of that frame, in drawing order, with their state words, depth and texture coordinates. OpenDemolition's [play guide](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md) has the measured comparisons.
 
 ## Not done yet
 

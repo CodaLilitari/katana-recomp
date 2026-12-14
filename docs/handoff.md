@@ -14,6 +14,7 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 - **Play front end** (`runtime/play`, [play.md](play.md)):
   - `kr_host.h` in `runtime/src` is the seam: hooks for vertical blank, tile-accelerator parameters, the two PowerVR2 registers with meaningful reset values, and render requests. With no host attached they are skipped, and the 21 reference summaries are unchanged.
+  - **Look at the picture.** The first thing the window showed was that the three logo movies were green blocks; see the `FMOV` gotcha below. Counters and digests agreeing across builds says the builds agree, not that the result is right.
   - `kr_gl.c` is the tile-accelerator translator the roadmap called for. It reuses `kr_scene.c`, `kr_geometry.c` and `kr_texture.c`, so the CPU preview stays the reference for it. `--shot REQUEST=FILE.ppm` saves a GPU frame and `--probe X,Y` lists the polygons under a pixel with their state words, which is how to chase a difference.
   - `kr_play.c` owns the window, input and pacing. `kr_maple_set_analog` carries the stick and triggers.
   - `tools/test_play.py` is the disc-free check (Afterglow on the GPU against the committed CPU image). `tools/play.py` also cross-compiles for Windows with MinGW (`--cc x86_64-w64-mingw32-gcc --sdl DIR`). Ubuntu 24.04 has no SDL3 package, so on 14 December SDL 3.4.22 was built from source into a prefix and passed with `--sdl`.
@@ -69,6 +70,7 @@ On 12 December 2026 the disc-free checks passed with `python -B -m unittest disc
 - **Counting `rts` (`0x000B`) says little about code,** because it is also the 16-bit number 11. `sts.l pr,@-r15` (`0x4F22`) is a better marker.
 - **Katana programs do not set VBR.** They keep the boot ROM's (`0x8C00F400`) and copy their own stubs to VBR+0, +0x100, +0x400 and +0x600 (Shinobi's installer patches the stubs' literal pools first). `ldc rN,vbr` hits found by raw scanning were literal-pool data.
 - **Kamui2 checks the PowerVR2 chip:** ID `0x17FD11DB` and revision `0x11`, or it spins forever on purpose.
+- **A 64-bit `FMOV` (`FPSCR.SZ = 1`) moves a pair of singles, `FRn` at the lower address,** not a little-endian double. The runtime had the two words the other way round until 14 December. Copies through a register pair hid it, because the load and the store were wrong the same way. Sofdec's inverse DCT at `0x8C046CD0` loads its matrix for `FTRV` with `fschg` and pair moves, so every coded block of the logo movies decoded to zeros (flat green) while the 21 summaries still matched. Looking at frames found it; digests could not. `tests/test_ocram.c` now pins the memory layout.
 
 ## Housekeeping
 

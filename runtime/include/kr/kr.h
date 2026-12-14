@@ -264,16 +264,21 @@ static inline void kr_frchg(kr_ctx *c) {
 }
 
 /* 64-bit FP moves (FPSCR.SZ = 1). Register index: even = DRn (current bank), odd = XDn-1
- * (other bank). In little-endian mode the pair's upper word, FR(n), sits at address + 4. */
+ * (other bank). These are pair single-precision transfers: FR(n) goes with the lower
+ * address and FR(n+1) with address + 4, whatever the CPU's byte order. That is why the
+ * SH7750 hardware manual (section 6.6.2, programming note) says a 64-bit FMOV loads or
+ * stores a double only in big-endian mode: on a little-endian SH-4 the two words of a
+ * double in memory are the other way round, and compilers use two 32-bit moves instead.
+ * Code that loads a matrix for FTRV with fschg and "fmov @Rm+,XDn" depends on this. */
 static inline uint32_t *kr_pair(kr_ctx *c, int n) { return (n & 1) ? &c->xf[n & ~1] : &c->fr[n]; }
 static inline void kr_fmov_pair(kr_ctx *c, int m, int n) {
-    uint32_t *s = kr_pair(c, m), *d = kr_pair(c, n); uint32_t hi = s[0], lo = s[1]; d[0] = hi; d[1] = lo;
+    uint32_t *s = kr_pair(c, m), *d = kr_pair(c, n); uint32_t first = s[0], second = s[1]; d[0] = first; d[1] = second;
 }
 static inline void kr_load_pair(kr_ctx *c, int n, uint32_t a) {
-    uint32_t *d = kr_pair(c, n); d[1] = kr_read32(c, a); d[0] = kr_read32(c, a + 4);
+    uint32_t *d = kr_pair(c, n); d[0] = kr_read32(c, a); d[1] = kr_read32(c, a + 4);
 }
 static inline void kr_store_pair(kr_ctx *c, int m, uint32_t a) {
-    uint32_t *s = kr_pair(c, m); kr_write32(c, a, s[1]); kr_write32(c, a + 4, s[0]);
+    uint32_t *s = kr_pair(c, m); kr_write32(c, a, s[0]); kr_write32(c, a + 4, s[1]);
 }
 
 void kr_fsca(kr_ctx *c, int n);   /* sin/cos of FPUL (a 16-bit fraction of a turn) into FR(n), FR(n+1) */
