@@ -47,8 +47,10 @@ Phases 3 and 5 produced a baseline in which the libraries run recompiled over de
 
 - [x] List a game's library boundary with the hardware behind each function (`tools/boundary.py`)
 - [x] Run-time boundary profile: calls, arguments, stub targets and devices reached per boundary function (`KR_BOUNDARY`, `tools/boundary_profile.py`)
-- [ ] `runtime/lib/`, calling-convention helpers, per-game overrides, and a with-and-without comparison of game-visible behaviour
-- [ ] GD-ROM file system and ADXF: native reads from the disc image (retires the drive-command model)
+- [x] `runtime/lib/`, [helpers for replacements](../runtime/include/kr/kr_lib.h), a game's own native C files (`--native`), and a check of a replacement against the function it replaces, call by call in one run
+- [x] The file system library: [native directories, files, reads and music](files.md), checked against Demolition's own over 436 million calls
+- [ ] Controller scripts that follow the game and not the clock (a press so many frames after a function is first reached): a replacement takes no virtual time, and scripts on fixed frames stop lining up
+- [ ] Instant reads; loose files in place of files on the disc; CRI's ADXF
 - [ ] Peripherals: native controller state (retires the Maple model)
 - [x] Sound on the baseline, part one: [a native mixer](aica.md#the-mixer) fed by the sound driver's request ring (effects, movie soundtracks, streams), a WAV and a digest per run, SDL3 output in the play build
 - [x] Sound on the baseline, part two: the disc's audio tracks as a second input to the mixer, at the level and pan the game sets; a [queue to the sound device](play.md#sound) that follows the device's clock
