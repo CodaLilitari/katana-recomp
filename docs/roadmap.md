@@ -49,7 +49,7 @@ Phases 3 and 5 produced a baseline in which the libraries run recompiled over de
 - [x] Run-time boundary profile: calls, arguments, stub targets and devices reached per boundary function (`KR_BOUNDARY`, `tools/boundary_profile.py`)
 - [x] `runtime/lib/`, [helpers for replacements](../runtime/include/kr/kr_lib.h), a game's own native C files (`--native`), and a check of a replacement against the function it replaces, call by call in one run
 - [x] The file system library: [native directories, files, reads and music](files.md), checked against Demolition's own over 436 million calls
-- [ ] Controller scripts that follow the game and not the clock (a press so many frames after a function is first reached): a replacement takes no virtual time, and scripts on fixed frames stop lining up
+- [x] Controller scripts that [wait for the game](maple.md#waiting-for-the-game): a press so many frames after a function is entered, so that a script outlives a change of timing
 - [ ] Instant reads; loose files in place of files on the disc; CRI's ADXF
 - [ ] Peripherals: native controller state (retires the Maple model)
 - [x] Sound on the baseline, part one: [a native mixer](aica.md#the-mixer) fed by the sound driver's request ring (effects, movie soundtracks, streams), a WAV and a digest per run, SDL3 output in the play build

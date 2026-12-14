@@ -170,6 +170,78 @@ static void test_script_transitions(kr_ctx *c) {
     assert(pressed_at(c, FRAME_CYCLES) == START);
 }
 
+#ifdef KR_TRACE
+static void reach(uint64_t frame) {
+    kr_cycles = frame * FRAME_CYCLES + 7;
+    kr_maple_reached();
+}
+
+/* A part of a script that waits for the game to enter a function. */
+static void test_script_waits(kr_ctx *c) {
+    reset_input("5:0008,7:0000,@8c001000,3:0004,6:0000,@8C002000,@8c001000,0:0040", 0);
+    assert(kr_maple_wait == 0x8C001000u);
+    assert(pressed_at(c, 6 * FRAME_CYCLES) == START);
+    assert(pressed_at(c, 100 * FRAME_CYCLES) == 0);              /* the second part has not begun */
+    reach(50);
+    assert(kr_maple_wait == 0x8C002000u);
+    assert(pressed_at(c, 52 * FRAME_CYCLES) == 0);
+    assert(pressed_at(c, 53 * FRAME_CYCLES) == 0x0004u);
+    assert(pressed_at(c, 56 * FRAME_CYCLES - 1) == 0x0004u);
+    assert(pressed_at(c, 56 * FRAME_CYCLES) == 0);
+    assert(pressed_at(c, 5 * FRAME_CYCLES) == START);            /* the first part still holds at its own times */
+    reach(60);                                                   /* a part with no changes only counts an entry */
+    assert(kr_maple_wait == 0x8C001000u && pressed_at(c, 61 * FRAME_CYCLES) == 0);
+    reach(70);                                                   /* the same function again, a later entry */
+    assert(kr_maple_wait == 0);
+    assert(pressed_at(c, 70 * FRAME_CYCLES - 1) == 0 && pressed_at(c, 70 * FRAME_CYCLES) == 0x0040u);
+    reach(80);                                                   /* nothing more to wait for */
+    assert(pressed_at(c, 90 * FRAME_CYCLES) == 0x0040u);
+
+    /* Parts may overlap. Each change happens at its own time and sets the whole mask. */
+    reset_input("@1,10:0008,20:0000,@2,5:0004,30:0000", 0);
+    assert(kr_maple_wait == 1 && pressed_at(c, 15 * FRAME_CYCLES) == 0);
+    reach(0);
+    reach(12);
+    assert(pressed_at(c, 16 * FRAME_CYCLES) == START);
+    assert(pressed_at(c, 17 * FRAME_CYCLES) == 0x0004u && pressed_at(c, 19 * FRAME_CYCLES) == 0x0004u);
+    assert(pressed_at(c, 20 * FRAME_CYCLES) == 0);
+    /* Of two changes on one frame the later in the script holds. */
+    reset_input("3:0001,@1,0:0002", 0);
+    assert(pressed_at(c, 3 * FRAME_CYCLES) == 0x0001u);
+    reach(3);
+    assert(pressed_at(c, 3 * FRAME_CYCLES) == 0x0002u);
+    /* A reset starts the waiting again. */
+    reset_input("@8c001000,1:8", 0);
+    reach(4);
+    assert(kr_maple_wait == 0 && pressed_at(c, 5 * FRAME_CYCLES) == START);
+    reset_input("@8c001000,1:8", 0);
+    assert(kr_maple_wait == 0x8C001000u && pressed_at(c, 5 * FRAME_CYCLES) == 0);
+    /* A script with a fault anywhere is ignored whole. */
+    reset_input("1:8,@0", 0);
+    assert(pressed_at(c, FRAME_CYCLES) == 0);
+    reset_input("1:8,@", 0);
+    assert(pressed_at(c, FRAME_CYCLES) == 0);
+
+    static const char *const bad[] = {"@", "@,1:8", "@g1,1:8", "@123456789,1:8", "@0,1:8", "@1,", "@1,,2:0", "1:8,@1,"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        reset_input(bad[i], 0);
+        assert(kr_maple_wait == 0 && pressed_at(c, UINT64_MAX) == 0);
+    }
+    char many[1024];
+    size_t used = 0;
+    for (unsigned i = 0; i < 65; i++) {
+        used += (size_t)snprintf(many + used, sizeof many - used, "%s@%x", i ? "," : "", i + 1);
+        if (i == 63) {
+            reset_input(many, 0);
+            assert(kr_maple_wait == 1);
+        }
+    }
+    reset_input(many, 0);
+    assert(kr_maple_wait == 0);
+    reset_input(NULL, 0);
+}
+#endif
+
 static void test_script_and_host_reset(kr_ctx *c) {
     reset_input("0:0004,1:0", 1);
     kr_maple_set_buttons(0x0010u);
@@ -282,6 +354,14 @@ int main(void) {
     test_response_recipient(&c);
     test_scripted_start_is_one_poll(&c);
     test_script_transitions(&c);
+#ifdef KR_TRACE
+    test_script_waits(&c);
+#else
+    reset_input("@8c001000,1:8", 0);             /* waiting for a function needs the trace build's hooks */
+    assert(kr_maple_wait == 0);
+    kr_maple_reached();
+    assert(pressed_at(&c, UINT64_MAX) == 0);
+#endif
     test_script_and_host_reset(&c);
     test_invalid_scripts(&c);
     test_host_buttons(&c);

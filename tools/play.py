@@ -63,8 +63,8 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
 
     cmd = [sys.executable, "-I", "-B", ROOT / "tools/recompile.py", args.binary,
            "--out", gen, "--base", hex(args.base), "--per-file", str(args.per_file)]
-    if args.overrides:
-        cmd.extend(["--overrides", args.overrides])
+    for table in args.overrides:
+        cmd.extend(["--overrides", table])
     run(cmd, 90)
 
     # The same floating-point and aliasing rules as the headless build, without tracing.
@@ -111,7 +111,8 @@ def main(argv=None):
     parser.add_argument("--opt", default="-O2", choices=("-O1", "-O2", "-O3"), help="optimisation level")
     parser.add_argument("--base", type=lambda s: int(s, 0), default=0x8C010000, help="SH-4 load address")
     parser.add_argument("--per-file", type=positive, default=300, help="functions per generated C file")
-    parser.add_argument("--overrides", type=input_file, help="native replacement CSV for recompile.py")
+    parser.add_argument("--overrides", type=input_file, action="append", default=[],
+                        help="native replacement CSV for recompile.py (repeatable)")
     parser.add_argument("--native", type=input_file, action="append", default=[], metavar="FILE.c",
                         help="a game's own C file of native replacements, compiled with the runtime (repeatable)")
     parser.add_argument("--sdl", type=Path,

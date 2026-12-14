@@ -71,6 +71,10 @@ void kr_event_at(struct kr_ctx *c, uint32_t pc);
 #define KR_POLL(n) do { kr_cycles += (n); if (kr_cycles >= kr_next_event) { \
     kr_event(c); if (c->resume) return; } } while (0)
 
+/* The function a controller script is waiting for the game to enter, or 0 (kr_maple.c). */
+extern uint32_t kr_maple_wait;
+void kr_maple_reached(void);
+
 /* Function-entry trace for diagnosing hangs: build with -DKR_TRACE. */
 #ifdef KR_TRACE
 void kr_trace_check_timeout(void);
@@ -108,7 +112,8 @@ void kr_calls_report(void);
 #define KR_TRACE_ENTRY(a) do { kr_trace_ring[(kr_trace_pos++) & 255u] = (a); \
     if (kr_watch_heads[KR_WATCH_BUCKET(a)]) kr_trace_hit((a), c); \
     if (kr_boundary_on) kr_boundary_enter((a), c); \
-    if (kr_calls_on) kr_calls_enter((a), c); } while (0)
+    if (kr_calls_on) kr_calls_enter((a), c); \
+    if ((a) == kr_maple_wait) kr_maple_reached(); } while (0)
 /* Emitted where a call returns: execution is back in the function that begins at a. */
 #define KR_BACK(a) do { if (kr_boundary_on) kr_boundary_back((a), c); \
     if (kr_calls_on) kr_calls_back((a), c); } while (0)

@@ -17,15 +17,25 @@
 #define MAPLE_START        0x0008u
 #define MAPLE_NO_RESPONSE  0xFFFFFFFFu
 #define MAPLE_MAX_CHANGES  1024u
+#define MAPLE_MAX_WAITS    64u
+#define NOT_YET            UINT64_MAX
 
 static uint16_t buttons;
 static uint8_t stick_x = 0x80u, stick_y = 0x80u, trigger_l, trigger_r;
 static int start_once = -1;
+/* The script is parts. The first counts frames from the start of the run. Each later
+ * part begins with a function to wait for, and counts from the frame the game enters
+ * it: the first time it does so once the part before has begun. */
 static struct {
-    uint64_t frame;
+    uint64_t frame;                 /* counted from where its part begins */
     uint16_t pressed;
+    uint8_t part;
 } script[MAPLE_MAX_CHANGES];
 static unsigned script_count;
+static uint32_t wait_for[MAPLE_MAX_WAITS];
+static uint64_t part_begins[MAPLE_MAX_WAITS + 1];
+static unsigned wait_count, waits_met;
+uint32_t kr_maple_wait;
 #ifdef KR_TRACE
 static unsigned last_change;
 #endif
@@ -33,15 +43,40 @@ static unsigned last_change;
 static unsigned script_error(unsigned entry, const char *reason) {
     fprintf(stderr, "katana-recomp: ignoring KR_MAPLE_SCRIPT at entry %u (%s)\n",
             entry, reason);
+    wait_count = 0;
     return 0;
 }
 
 /* Publish a nonzero count only after validating the entire schedule. */
 static unsigned parse_script(const char *p) {
     unsigned count = 0;
+    wait_count = 0;
     if (!p) return 0;
     for (;;) {
-        unsigned entry = count + 1;
+        unsigned entry = count + wait_count + 1;
+        if (*p == '@') {                    /* a function to wait for: one to eight hex digits */
+#ifndef KR_TRACE
+            return script_error(entry, "waiting for a function needs a trace build");
+#else
+            uint32_t address = 0;
+            unsigned digits = 0;
+            for (p++; *p && *p != ','; p++) {
+                unsigned digit;
+                if (*p >= '0' && *p <= '9') digit = (unsigned)(*p - '0');
+                else if (*p >= 'a' && *p <= 'f') digit = (unsigned)(*p - 'a') + 10u;
+                else if (*p >= 'A' && *p <= 'F') digit = (unsigned)(*p - 'A') + 10u;
+                else return script_error(entry, "expected a hexadecimal function address");
+                if (++digits > 8) return script_error(entry, "address exceeds eight hex digits");
+                address = address << 4 | digit;
+            }
+            if (!address) return script_error(entry, "missing function address");
+            if (wait_count == MAPLE_MAX_WAITS) return script_error(entry, "too many functions to wait for");
+            wait_for[wait_count++] = address;
+            if (!*p) return count;
+            p++;
+            continue;
+#endif
+        }
         if (count == MAPLE_MAX_CHANGES)
             return script_error(entry, "too many changes");
         if (*p < '0' || *p > '9')
@@ -53,7 +88,7 @@ static unsigned parse_script(const char *p) {
                 return script_error(entry, "frame exceeds virtual clock range");
             frame = frame * 10u + digit;
         } while (*p >= '0' && *p <= '9');
-        if (count && frame <= script[count - 1].frame)
+        if (count && script[count - 1].part == wait_count && frame <= script[count - 1].frame)
             return script_error(entry, "frames must be strictly increasing");
         if (*p != ':') return script_error(entry, "expected ':' after frame");
         p++;
@@ -72,6 +107,7 @@ static unsigned parse_script(const char *p) {
         if (!digits) return script_error(entry, "missing button mask");
         script[count].frame = frame;
         script[count].pressed = (uint16_t)mask;
+        script[count].part = (uint8_t)wait_count;
         count++;
         if (!*p) return count;
         p++;
@@ -81,9 +117,27 @@ static unsigned parse_script(const char *p) {
 static void load_inputs(void) {
     start_once = getenv("KR_MAPLE_START") != NULL;
     script_count = parse_script(getenv("KR_MAPLE_SCRIPT"));
+    part_begins[0] = 0;
+    for (unsigned i = 1; i <= MAPLE_MAX_WAITS; i++) part_begins[i] = NOT_YET;
+    waits_met = 0;
+    kr_maple_wait = wait_count ? wait_for[0] : 0;
 #ifdef KR_TRACE
     last_change = 0;
 #endif
+}
+
+/* The game has entered the function the script was waiting for: its next part begins. */
+void kr_maple_reached(void) {
+    if (waits_met >= wait_count) {
+        kr_maple_wait = 0;
+        return;
+    }
+    uint64_t frame = kr_cycles / KR_FRAME_CYCLES;
+    part_begins[waits_met + 1] = frame;
+    fprintf(stderr, "katana-recomp: Maple frame %llu reached script wait %u (%08x)\n",
+            (unsigned long long)frame, waits_met + 1, wait_for[waits_met]);
+    waits_met++;
+    kr_maple_wait = waits_met < wait_count ? wait_for[waits_met] : 0;
 }
 
 void kr_maple_reset(void) {
@@ -93,14 +147,19 @@ void kr_maple_reset(void) {
     load_inputs();
 }
 
-/* Find the last change at or before this frame, independent of poll order. */
+/* Find the last change at or before this frame, independent of poll order. Parts can
+ * overlap in time; of two changes on one frame the later in the script holds. */
 static uint16_t scripted_buttons(void) {
-    uint64_t frame = kr_cycles / KR_FRAME_CYCLES;
-    unsigned lo = 0, hi = script_count;
-    while (lo < hi) {
-        unsigned mid = lo + (hi - lo) / 2;
-        if (script[mid].frame <= frame) lo = mid + 1;
-        else hi = mid;
+    uint64_t frame = kr_cycles / KR_FRAME_CYCLES, latest = 0;
+    unsigned lo = 0;                        /* the change found: its place in the script, from 1 */
+    for (unsigned i = 0; i < script_count; i++) {
+        uint64_t begins = part_begins[script[i].part];
+        if (begins == NOT_YET) break;       /* parts begin in order */
+        uint64_t at = begins + script[i].frame;      /* both are frame counts: no overflow */
+        if (at <= frame && (!lo || at >= latest)) {
+            latest = at;
+            lo = i + 1;
+        }
     }
 #ifdef KR_TRACE
     if (lo && lo != last_change)

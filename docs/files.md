@@ -27,7 +27,7 @@ Sectors come from the track files through [`kr/kr_disc.h`](../runtime/include/kr
 
 A replacement takes no virtual time. **A request is carried out when it is made and reported finished when the library is next served**: by `kr_files_frame` once a frame, by `kr_files_serve`, or by a wait for it. Until then nothing else can be asked of the drive: a read returns 0 and a play, pause or poll of the music returns −13. That is how the library behaved over a drive that answers at once, so a game steps through its loads on the same frames.
 
-It is not the same as running the library, though. The library's own code took time, and a game can be sensitive to that: Demolition's movie player reads more when its decoder has had more time. Expect a build with the replacement to differ from the baseline by a frame here and there, and scripted input on fixed frames to stop lining up. Instant reads (finished when asked) are not in yet.
+It is not the same as running the library, though. The library's own code took time, and a game can be sensitive to that: Demolition's movie player reads more when its decoder has had more time. Expect a build with the replacement to differ from the baseline by a frame here and there. Scripts that [wait for the game](maple.md#waiting-for-the-game) keep input lined up; a game that seeds its random numbers from the clock at start-up needs that seed pinned as well. Instant reads (finished when asked) are not in yet.
 
 ## Checking it against the game's library
 

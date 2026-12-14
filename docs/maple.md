@@ -26,6 +26,25 @@ Each comma-separated entry pairs a decimal frame number with one to four hexadec
 
 Each valid poll uses the latest mask at or before that frame. The script starts neutral, holds the final mask indefinitely and skips presses that ended between polls. A zero mask releases all scripted buttons. The controller combines this mask, `kr_maple_set_buttons()` and the one-shot Start with bitwise OR before converting to active-low. A `KR_TRACE` build logs the frame, entry number and mask when a poll first observes a new entry.
 
-Schedules support up to 1,024 entries. Frames must increase strictly and fit the virtual cycle counter. The runtime reports the first invalid entry on standard error and ignores the entire script. Host buttons and the one-shot Start remain available. See `test_script_transitions`, `test_script_and_host_reset` and `test_invalid_scripts` in `tests/test_maple.c`.
+### Waiting for the game
+
+Frames counted from the start of a run only suit a build with that run's timing. Replace a library, or make loading faster, and a press on frame 2,875 no longer meets the screen it was meant for. So a script can wait:
+
+```text
+KR_MAPLE_SCRIPT=90:0008,96:0000,@8c061640,195:0008,201:0000,@8c05fec0,15:0040,21:0000
+```
+
+`@` and a function's address (one to eight hexadecimal digits) begins a new part of the script. The frames after it are counted from the frame on which the game enters that function: the first time it does so after the part before has begun. Here Start is held on frames 90 to 95 of the run, again from 195 frames after the game first enters `0x8C061640`, and Left from 15 frames after it then enters `0x8C05FEC0`.
+
+- Parts are waited for in order, one at a time. A part with no changes only counts an entry, so `@a,@a,10:0004` waits for the second entry of `a`.
+- Each change still happens at its own time and sets the whole mask. A release left over from an earlier part is not dropped when the next part begins; of two changes on the same frame the later in the script holds.
+- Frames must increase within a part. Up to 64 functions can be waited for.
+- The log gains `Maple frame N reached script wait K (address)` when a part begins, and a change is logged with the frame it was sampled on, as before.
+- **Trace builds only.** The wait is met at the function-entry hook, which the play build does not have; there a script with `@` is refused.
+- The address must be a function entry of the recompiled code. A function that a native replacement stands in for is never entered.
+
+A run with waits is the same run as one with the frames written out, as long as nothing else differs. Demolition's 21 cases were rewritten this way and still match their references on the baseline. What waits cannot fix is a game that seeds its random numbers from the clock; Demolition does, and [its notes](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md) have how that is handled.
+
+Schedules support up to 1,024 entries. Frames must increase strictly and fit the virtual cycle counter. The runtime reports the first invalid entry on standard error and ignores the entire script. Host buttons and the one-shot Start remain available. See `test_script_transitions`, `test_script_waits`, `test_script_and_host_reset` and `test_invalid_scripts` in `tests/test_maple.c`; `tools/test_runtime.py` builds that file both ways.
 
 The protocol tests in `tests/test_maple.c` use the documented frame layout and a captured DMA header. The implementation contains no peripheral SDK code.

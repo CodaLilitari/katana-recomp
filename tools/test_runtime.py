@@ -18,6 +18,7 @@ SUITES = {
     "aica": ("aica", "mixer"),
     "mixer": ("mixer",),
     "maple": ("maple",),
+    "maple_trace": ("maple",),          # the same test built as a trace build: scripts that wait for a function
     "dev_rtc": ("dev", "aica", "mixer", "maple"),
     "gdrom_getscd": ("disc", "mixer"),
     "dev_dma": (*CORE, "texture"),
@@ -351,11 +352,11 @@ def main():
         env = {key: value for key, value in os.environ.items() if not key.startswith("KR_")}
         for name, modules in SUITES.items():
             exe = Path(tmp) / (name + (".exe" if os.name == "nt" else ""))
-            sources = [ROOT / "tests" / f"test_{name}.c"]
+            sources = [ROOT / "tests" / f"test_{name.removesuffix('_trace')}.c"]
             sources += [ROOT / "runtime/src" / f"kr_{m}.c" for m in modules]
             sources += [ROOT / "runtime/lib" / f"kr_{m}.c" for m in LIBRARIES.get(name, ())]
             libs = [] if os.name == "nt" else ["-lm"]
-            extra = ["-DKR_TRACE"] if name == "trace" else []
+            extra = ["-DKR_TRACE"] if name in ("trace", "maple_trace") else []
             if name == "integer":
                 subprocess.run([sys.executable, "-I", "-B", ROOT / "tests/sh4_vectors.py"],
                                check=True, cwd=tmp, env=env, timeout=30)

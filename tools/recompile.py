@@ -28,7 +28,8 @@ def main() -> int:
     p.add_argument("binary")
     p.add_argument("--base", type=lambda s: int(s, 0), default=0x8C010000)
     p.add_argument("--out", required=True)
-    p.add_argument("--overrides")
+    p.add_argument("--overrides", action="append", default=[],
+                   help="CSV of address,function naming native replacements (repeatable)")
     p.add_argument("--per-file", type=int, default=300)
     args = p.parse_args()
     t0 = time.time()
@@ -40,13 +41,15 @@ def main() -> int:
         p.error(str(exc))
     an = discover(binary, [args.base])
     overrides = {}
-    if args.overrides:
-        with open(args.overrides, newline="", encoding="utf-8") as f:
+    for table in args.overrides:
+        with open(table, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
-                overrides[int(row["address"], 16)] = row["function"]
+                address = int(row["address"], 16)
+                if overrides.setdefault(address, row["function"]) != row["function"]:
+                    p.error(f"{address:08x} is given two replacements")
     try:
         paths = emit_all(an, args.out, overrides, per_file=args.per_file,
-                         protected_inputs=(args.binary, args.overrides))
+                         protected_inputs=(args.binary, *args.overrides))
     except (OSError, ValueError) as exc:
         p.error(str(exc))
     size = sum(os.path.getsize(p) for p in paths)
