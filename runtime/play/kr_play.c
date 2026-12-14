@@ -10,6 +10,7 @@
  *
  * Options for tests and measurements:
  *     --no-vsync             do not wait for the display when showing a frame
+ *     --mute                 no sound
  *     --unthrottled          run as fast as the host allows
  *     --frames N             stop after N vertical blanks
  *     --shot N=FILE.ppm      save the frame drawn for render request N (repeatable)
@@ -25,6 +26,7 @@
 
 #include "kr/kr.h"
 #include "kr/kr_maple.h"
+#include "kr/kr_mixer.h"
 #include "kr_gl.h"
 #include "kr_host.h"
 
@@ -49,7 +51,8 @@ enum {
 static kr_ctx ctx;
 static SDL_Window *window;
 static SDL_Gamepad *pad;
-static int unthrottled, fullscreen, vsync = 1;
+static int unthrottled, fullscreen, vsync = 1, mute;
+static SDL_AudioStream *audio;
 static uint64_t frame, frame_limit, requests, presented_requests;
 static uint64_t deadline, second_start, second_frames, second_requests;   /* host nanoseconds */
 #define FRAME_NS (UINT64_C(1000000000) / 60u)
@@ -183,6 +186,39 @@ static void read_input(void) {
     if (fast) deadline = 0;                           /* Tab held: skip the wait this frame */
 }
 
+/* ---- sound ------------------------------------------------------------------------------------------ */
+
+#define AUDIO_CUSHION (KR_MIXER_RATE / 20u)      /* 50 ms of silence ahead of the game's sound */
+#define AUDIO_LIMIT   (KR_MIXER_RATE)            /* bytes: a quarter of a second in the queue */
+
+/* The mixer produces a frame's worth of samples at a time, on the game's clock. A short
+ * cushion keeps the device fed between frames. After fast-forward or a stall, what has
+ * piled up is dropped instead of being played late. */
+static void on_audio(const int16_t *frames, unsigned count, void *user) {
+    static const int16_t silence[2u * AUDIO_CUSHION];
+    (void)user;
+    int queued = SDL_GetAudioStreamQueued(audio);
+    if (queued > (int)AUDIO_LIMIT) {
+        SDL_ClearAudioStream(audio);
+        queued = 0;
+    }
+    if (queued <= 0) SDL_PutAudioStreamData(audio, silence, (int)sizeof silence);
+    SDL_PutAudioStreamData(audio, frames, (int)(count * 4u));
+}
+
+static void open_audio(void) {
+    const SDL_AudioSpec spec = {SDL_AUDIO_S16LE, 2, (int)KR_MIXER_RATE};
+    if (mute || unthrottled) return;             /* faster than real time has nothing to listen to */
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO))
+        audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (!audio || !SDL_ResumeAudioStreamDevice(audio)) {
+        fprintf(stderr, "katana-recomp: no sound: %s\n", SDL_GetError());
+        audio = NULL;
+        return;
+    }
+    kr_mixer_set_sink(on_audio, NULL);
+}
+
 /* ---- host hooks ------------------------------------------------------------------------------------- */
 
 static void on_vblank(kr_ctx *c) {
@@ -248,7 +284,7 @@ static void *load_gl(const char *name) {
 
 static int usage(const char *program) {
     fprintf(stderr,
-            "usage: %s 1ST_READ.BIN --disc TRACKS [--scale N] [--fullscreen] [--no-vsync]\n"
+            "usage: %s 1ST_READ.BIN --disc TRACKS [--scale N] [--fullscreen] [--no-vsync] [--mute]\n"
             "       [--unthrottled] [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y]\n"
             "       [--load-address ADDR]\n"
             "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
@@ -267,6 +303,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--fullscreen")) fullscreen = 1;
         else if (!strcmp(a, "--unthrottled")) unthrottled = 1;
         else if (!strcmp(a, "--no-vsync")) vsync = 0;
+        else if (!strcmp(a, "--mute")) mute = 1;
         else if (!strcmp(a, "--disc") && value) { disc = value; i++; }
         else if (!strcmp(a, "--scale") && value) { scale = (unsigned)strtoul(value, NULL, 10); i++; }
         else if (!strcmp(a, "--frames") && value) { frame_limit = strtoull(value, NULL, 10); i++; }
@@ -343,6 +380,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     kr_host_attach(&host);
+    open_audio();
     second_start = SDL_GetTicksNS();
     kr_call(c, base);
     fprintf(stderr, "katana-recomp: entry point returned\n");

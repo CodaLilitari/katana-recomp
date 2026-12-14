@@ -1,0 +1,310 @@
+/* Native sound mixer. See kr/kr_mixer.h for what it is and is not.
+ *
+ * The scales are the ones a Katana sound driver hands through unchanged, as the sound
+ * chip's user manual tabulates them: level in 0.375 dB steps, pan and send in 3 dB steps,
+ * pitch as an octave and a 10-bit fraction, and the 4-bit Yamaha ADPCM whose decoder the
+ * same manual gives as
+ *     X(n) = X(n-1) + sign * (L3 + L2/2 + L1/4 + 1/8) * D(n)
+ *     D(n+1) = f(L3 L2 L1) * D(n), 127 <= D <= 24576, D(0) = 127
+ * with f = 0.8984375 for 0-3, then 1.19921875, 1.59765625, 2.0 and 2.3984375.
+ * Written from that description and from what Demolition's driver is seen to do with its
+ * requests. No emulator source was consulted.
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#include "kr/kr_mixer.h"
+
+#include <string.h>
+
+#define PHASE_BITS   18u
+#define PHASE_ONE    (1u << PHASE_BITS)
+#define RELEASE      159u            /* 3.6 ms at 44.1 kHz: the fastest release rate */
+#define CHUNK        512u
+
+typedef struct {
+    uint32_t base, length;           /* in sound memory; in samples */
+    uint32_t start, end;             /* loop, [start, end) */
+    uint32_t step;
+    uint8_t format, loop;
+} source;
+
+typedef struct {
+    source pending, live;
+    uint32_t position, phase;        /* the sample being played and the fraction past it */
+    uint32_t next_index;             /* which sample s1 holds */
+    int32_t s0, s1;
+    int32_t x, delta;                /* ADPCM decoder, after the sample in s1 */
+    int32_t loop_x, loop_delta;      /* the decoder as it stood before the loop's first sample */
+    uint8_t loop_saved, playing, ending;
+    uint8_t level, pan, send;        /* as they sound now */
+    uint8_t next_level, next_pan, next_send;     /* as the next key-on will set them */
+    uint32_t release;                /* output samples left of a release, 0 when held */
+    int32_t gain_l, gain_r;          /* Q15 */
+} voice;
+
+static voice voices[KR_MIXER_VOICES];
+static const uint8_t *ram;
+static uint32_t ram_size;
+static kr_mixer_sink sink;
+static void *sink_user;
+static uint64_t rendered;
+static int32_t level_gain[256];      /* Q15 */
+
+/* 10^(-0.375 * 2^k / 20) in Q30, k = 0..7: one constant per bit of the level. */
+static const uint32_t level_bits[8] = {
+    1028371116u, 984917536u, 903441154u, 760150998u, 538145694u, 269711752u, 67748529u, 4274643u
+};
+/* 10^(-3 * (15 - n) / 20) in Q15; 0 is off. */
+static const int32_t step_gain[16] = {
+    0, 260, 368, 519, 734, 1036, 1464, 2068, 2920, 4125, 5827, 8231, 11627, 16423, 23198, 32768
+};
+static const int32_t adpcm_scale[8] = { 230, 230, 230, 230, 307, 409, 512, 614 };   /* f * 256 */
+
+static void tables(void) {
+    if (level_gain[0]) return;
+    for (unsigned level = 0; level < 256; level++) {
+        uint64_t gain = 1u << 30;
+        for (unsigned bit = 0; bit < 8; bit++)
+            if (level & (1u << bit)) gain = (gain * level_bits[bit] + (1u << 29)) >> 30;
+        level_gain[level] = (int32_t)((gain + (1u << 14)) >> 15);
+    }
+}
+
+static void set_gain(voice *v) {
+    int32_t left = 32768, right = 32768;
+    if (v->pan & 0x10u) right = step_gain[15u - (v->pan & 15u)];
+    else left = step_gain[15u - (v->pan & 15u)];
+    int64_t gain = ((int64_t)level_gain[v->level] * step_gain[v->send & 15u]) >> 15;
+    v->gain_l = (int32_t)((gain * left) >> 15);
+    v->gain_r = (int32_t)((gain * right) >> 15);
+}
+
+/* A driver keeps a copy of each voice's settings and hands the whole copy over at key-on.
+ * Opening or closing a voice resets the copy only, so a voice that still sounds is not
+ * touched. Level, pan, send and pitch requests change the copy and the sound together. */
+static void defaults(voice *v) {
+    memset(&v->pending, 0, sizeof v->pending);
+    v->next_level = 0;
+    v->next_pan = 0x10;
+    v->next_send = 15;
+}
+
+void kr_mixer_reset(const uint8_t *memory, uint32_t size) {
+    tables();
+    memset(voices, 0, sizeof voices);
+    for (unsigned i = 0; i < KR_MIXER_VOICES; i++) {
+        defaults(&voices[i]);
+        voices[i].pan = 0x10;
+        voices[i].send = 15;
+        set_gain(&voices[i]);
+    }
+    ram = memory;
+    ram_size = size;
+    rendered = 0;
+}
+
+void kr_mixer_set_sink(kr_mixer_sink out, void *user) {
+    sink = out;
+    sink_user = user;
+}
+
+int kr_mixer_active(void) { return sink != NULL && ram != NULL; }
+
+/* ---- sample data ----------------------------------------------------------------------- */
+
+static int32_t clamp16(int32_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
+
+static int32_t pcm(const source *s, uint32_t index) {
+    if (s->format == KR_MIXER_PCM16) {
+        uint32_t at = s->base + 2u * index;
+        if (at + 2u > ram_size) return 0;
+        return (int16_t)((uint16_t)ram[at] | (uint16_t)ram[at + 1u] << 8);
+    }
+    uint32_t at = s->base + index;
+    return at < ram_size ? (int32_t)(int8_t)ram[at] * 256 : 0;
+}
+
+static void adpcm_decode(voice *v, uint32_t index) {
+    uint32_t at = v->live.base + index / 2u;
+    unsigned nibble = at < ram_size ? (ram[at] >> ((index & 1u) * 4u)) & 15u : 0;   /* low half first */
+    int32_t change = (int32_t)((2u * (nibble & 7u) + 1u) * (uint32_t)v->delta) >> 3;
+    v->x = clamp16(nibble & 8u ? v->x - change : v->x + change);
+    v->delta = (v->delta * adpcm_scale[nibble & 7u]) >> 8;
+    if (v->delta < 127) v->delta = 127;
+    if (v->delta > 24576) v->delta = 24576;
+}
+
+/* Move s1 on to the sample that follows it in playing order. */
+static void fetch(voice *v) {
+    const source *s = &v->live;
+    uint32_t index = v->next_index + 1u;
+    if (index >= s->end) {
+        if (!s->loop || s->start >= s->end) {
+            v->ending = 1;                         /* nothing follows the last sample */
+            v->next_index = s->end;
+            v->s1 = 0;
+            return;
+        }
+        index = s->start;
+        if (s->format == KR_MIXER_ADPCM && v->loop_saved) {
+            v->x = v->loop_x;
+            v->delta = v->loop_delta;
+        }
+    }
+    v->next_index = index;
+    if (s->format < KR_MIXER_ADPCM) {
+        v->s1 = pcm(s, index);
+        return;
+    }
+    if (index == s->start && !v->loop_saved) {
+        v->loop_x = v->x;
+        v->loop_delta = v->delta;
+        v->loop_saved = 1;
+    }
+    adpcm_decode(v, index);
+    v->s1 = v->x;
+}
+
+/* ---- requests ----------------------------------------------------------------------------- */
+
+static voice *get(unsigned index) { return index < KR_MIXER_VOICES ? &voices[index] : NULL; }
+
+static uint32_t pitch_step(unsigned octave, unsigned fraction) {
+    return (1024u + (fraction & 1023u)) << ((octave & 15u) ^ 8u);
+}
+
+void kr_mixer_open(unsigned index, uint32_t offset, uint32_t bytes, unsigned format, unsigned pitch) {
+    voice *v = get(index);
+    if (!v || !kr_mixer_active()) return;
+    defaults(v);
+    if (format > KR_MIXER_ADPCM_STREAM || !bytes || offset >= ram_size || bytes > ram_size - offset) return;
+    source *s = &v->pending;
+    s->base = offset;
+    s->format = (uint8_t)format;
+    s->length = format == KR_MIXER_PCM16 ? bytes / 2u : format == KR_MIXER_PCM8 ? bytes : bytes * 2u;
+    s->start = 0;
+    s->end = s->length;
+    s->step = pitch_step(pitch >> 11, pitch);
+}
+
+void kr_mixer_loop_points(unsigned index, uint32_t start, uint32_t end) {
+    voice *v = get(index);
+    if (!v || !kr_mixer_active() || start >= end || end > v->pending.length) return;
+    v->pending.start = start;
+    v->pending.end = end;
+    v->pending.loop = 1;
+}
+
+void kr_mixer_close(unsigned index) {
+    voice *v = get(index);
+    if (v && kr_mixer_active()) defaults(v);
+}
+
+void kr_mixer_level(unsigned index, unsigned level) {
+    voice *v = get(index);
+    if (!v || !kr_mixer_active()) return;
+    v->level = v->next_level = (uint8_t)level;
+    set_gain(v);
+}
+
+void kr_mixer_pan(unsigned index, unsigned pan) {
+    voice *v = get(index);
+    if (!v || !kr_mixer_active()) return;
+    v->pan = v->next_pan = (uint8_t)(pan & 31u);
+    set_gain(v);
+}
+
+void kr_mixer_send(unsigned index, unsigned send) {
+    voice *v = get(index);
+    if (!v || !kr_mixer_active()) return;
+    v->send = v->next_send = (uint8_t)(send & 15u);
+    set_gain(v);
+}
+
+void kr_mixer_pitch(unsigned index, unsigned octave, unsigned fraction) {
+    voice *v = get(index);
+    if (!v || !kr_mixer_active()) return;
+    v->pending.step = v->live.step = pitch_step(octave, fraction);
+}
+
+void kr_mixer_key_on(unsigned index, int loop) {
+    voice *v = get(index);
+    if (!v || !kr_mixer_active()) return;
+    v->pending.loop = loop != 0;
+    v->live = v->pending;
+    v->level = v->next_level;
+    v->pan = v->next_pan;
+    v->send = v->next_send;
+    set_gain(v);
+    v->playing = v->ending = 0;
+    v->release = 0;
+    if (!v->live.length || v->live.start >= v->live.end) return;
+    v->position = v->phase = 0;
+    v->x = 0;
+    v->delta = 127;
+    v->loop_saved = 0;
+    v->next_index = UINT32_MAX;                     /* so that the first fetch reads sample 0 */
+    fetch(v);
+    v->s0 = v->s1;
+    fetch(v);
+    v->playing = 1;
+}
+
+void kr_mixer_key_off(unsigned index) {
+    voice *v = get(index);
+    if (v && kr_mixer_active() && v->playing && !v->release) v->release = RELEASE;
+}
+
+int kr_mixer_playing(unsigned index) {
+    const voice *v = get(index);
+    return v && v->playing;
+}
+
+uint32_t kr_mixer_position(unsigned index) {
+    const voice *v = get(index);
+    return v ? v->position : 0;
+}
+
+/* ---- mixing ------------------------------------------------------------------------------- */
+
+static void mix(voice *v, int32_t *out, unsigned count) {
+    for (unsigned i = 0; i < count && v->playing; i++) {
+        int32_t sample = v->s0 + (int32_t)(((int64_t)(v->s1 - v->s0) * (int32_t)v->phase) >> PHASE_BITS);
+        int32_t left = v->gain_l, right = v->gain_r;
+        if (v->release) {
+            left = (int32_t)((int64_t)left * v->release / RELEASE);
+            right = (int32_t)((int64_t)right * v->release / RELEASE);
+            if (!--v->release) v->playing = 0;
+        }
+        out[2u * i] += (sample * left) >> 15;
+        out[2u * i + 1u] += (sample * right) >> 15;
+
+        v->phase += v->live.step;
+        for (uint32_t steps = v->phase >> PHASE_BITS; steps && v->playing; steps--) {
+            if (v->ending) {                       /* s0 was the last sample */
+                v->position = v->live.end;
+                v->playing = 0;
+                break;
+            }
+            v->position = v->next_index;
+            v->s0 = v->s1;
+            fetch(v);
+        }
+        v->phase &= PHASE_ONE - 1u;
+    }
+}
+
+void kr_mixer_render(uint64_t tick) {
+    if (!kr_mixer_active()) return;
+    while (rendered < tick) {
+        unsigned count = tick - rendered > CHUNK ? CHUNK : (unsigned)(tick - rendered);
+        int32_t sum[2u * CHUNK];
+        int16_t out[2u * CHUNK];
+        memset(sum, 0, sizeof(int32_t) * 2u * count);
+        for (unsigned i = 0; i < KR_MIXER_VOICES; i++)
+            if (voices[i].playing) mix(&voices[i], sum, count);
+        for (unsigned i = 0; i < 2u * count; i++) out[i] = (int16_t)clamp16(sum[i]);
+        sink(out, count, sink_user);
+        rendered += count;
+    }
+}

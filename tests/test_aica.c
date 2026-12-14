@@ -4,6 +4,7 @@
  */
 #include "kr/kr_aica.h"
 #include "kr/kr.h"
+#include "kr/kr_mixer.h"
 
 uint64_t kr_cycles;
 
@@ -492,7 +493,81 @@ static void test_invalid_interfaces_fail_safely(void) {
     assert_cd(0, 0, 0, 0);
 }
 
+/* ---- what the requests make audible ------------------------------------------------------ */
+
+static int16_t heard[2 * 2048];
+static unsigned heard_frames;
+
+static void hear(const int16_t *frames, unsigned count, void *user) {
+    (void)user;
+    assert(heard_frames + count <= 2048);
+    memcpy(heard + 2u * heard_frames, frames, 4u * count);
+    heard_frames += count;
+}
+
+/* Advance the virtual clock by whole output samples (200 MHz / 44.1 kHz is not whole). */
+static void listen(unsigned samples) {
+    static uint64_t tick;
+    if (kr_cycles == 0) tick = 0;
+    tick += samples;
+    kr_cycles = (tick * KR_CPU_HZ + 44099u) / 44100u;
+    heard_frames = 0;
+    kr_aica_poll();
+}
+
+static void test_requests_reach_the_mixer(void) {
+    boot_audio64();
+    kr_mixer_set_sink(hear, NULL);
+    for (unsigned i = 0; i < 64; i++) {
+        ram[0x40000u + 2u * i] = 0x00;                 /* 16-bit samples of 0x2000 */
+        ram[0x40001u + 2u * i] = 0x20;
+    }
+    listen(10);
+    assert(heard_frames == 10 && heard[0] == 0);
+
+    /* An effect: open, then 0xAD with a level, a pan, a send level and the key. */
+    send_packet(0x00050090u, 0x00040000u, 128, 0x00000000u);
+    listen(4);
+    assert(heard[0] == 0 && !kr_mixer_playing(5));     /* opening alone starts nothing */
+    send_packet(0x100500ADu, 0x0000001Fu, 0x000F0000u, 0);     /* level 16, pan 31: left */
+    listen(4);
+    assert(heard_frames == 4 && heard[0] > 4090 && heard[0] < 4120 && heard[1] == 0);
+    send_packet(0x00050096u, 0, 0, 0);                 /* level 0 */
+    send_packet(0x00050097u, 0, 0, 0);                 /* pan 0: right */
+    listen(1);
+    assert(heard[0] == 0 && heard[1] == 0x2000);
+    send_packet(0x0F050097u, 0, 0, 0);                 /* pan 15: the left one step down */
+    listen(1);
+    assert(heard[1] == 0x2000 && heard[0] > 5780 && heard[0] < 5820);
+    send_packet(0x10050097u, 0, 0, 0);                 /* pan 16: the centre */
+    listen(1);
+    assert(heard[0] == 0x2000 && heard[1] == 0x2000);
+    listen(70);                                        /* 64 samples, no loop: it ends by itself */
+    assert(!kr_mixer_playing(5) && heard[2 * 69] == 0);
+
+    /* A stream: loop points, then both channels started together with the loop flag. */
+    send_packet(0x000E0090u, 0xA0840000u, 128, 0);     /* an SH-4 address for the same memory */
+    send_packet(0x000E0030u, 0, 32, 0);
+    send_packet(0x00FF009Cu, 0, 1u << 14, 0);
+    listen(200);
+    assert(kr_mixer_playing(14) && heard[2 * 199] == 0x2000);
+    ram[0x40000u + 2u * 20u + 1u] = 0x10;              /* refill one sample behind the cursor */
+    assert(kr_aica_write(0x40000u + 2u * 20u + 1u, 1, 0x10) == 0);
+    listen(64);
+    unsigned changed = 0;
+    for (unsigned i = 0; i < 64; i++) changed += heard[2 * i] != 0x2000;
+    assert(changed >= 2 && changed <= 4);              /* heard once per lap of 32, with its slopes */
+    send_packet(0x0000009Du, 0, 1u << 14, 0);          /* stop: a short release, then silence */
+    listen(200);
+    assert(!kr_mixer_playing(14) && heard[0] > 0 && heard[2 * 199] == 0);
+
+    kr_mixer_set_sink(NULL, NULL);
+    listen(10);
+    assert(heard_frames == 0);
+}
+
 int main(void) {
+    test_requests_reach_the_mixer();
     test_captured_packets_and_first_doorbell();
     test_spurious_writes_and_empty_notification();
     test_transport_complete_noops();

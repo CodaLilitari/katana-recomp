@@ -50,7 +50,9 @@ Phases 3 and 5 produced a baseline in which the libraries run recompiled over de
 - [ ] `runtime/lib/`, calling-convention helpers, per-game overrides, and a with-and-without comparison of game-visible behaviour
 - [ ] GD-ROM file system and ADXF: native reads from the disc image (retires the drive-command model)
 - [ ] Peripherals: native controller state (retires the Maple model)
-- [ ] Sound, first on the baseline: a native mixer fed by the sound driver's request ring, and CD audio from the disc's audio tracks. The mixer, sample decoding and output then move unchanged under the sound library's API (which retires the request-ring model)
+- [x] Sound on the baseline, part one: [a native mixer](aica.md#the-mixer) fed by the sound driver's request ring (effects, movie soundtracks, streams), a WAV and a digest per run, SDL3 output in the play build
+- [ ] Sound on the baseline, part two: CD audio from the disc's audio tracks; `0xAD` in the cursor model, with new references
+- [ ] The mixer, sample decoding and output move unchanged under the sound library's API (which retires the request-ring model)
 - [ ] Sofdec: native MPEG-1 video with ADX audio (retires the YUV converter model)
 - [ ] Kamui2: textures and render control (retires most PowerVR2 register handling; the tile-accelerator translator stays for game-built lists)
 - [ ] System and timing: runtime-owned frames (retires the timer unit and interrupt delivery)

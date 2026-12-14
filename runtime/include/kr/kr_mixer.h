@@ -1,0 +1,68 @@
+/* Native sound mixer: voices in, 44.1 kHz stereo out.
+ *
+ * It is fed in the units a Katana sound driver passes on from a game's sound library
+ * (a sample in sound memory, a format, a pitch word, a level, a pan, loop points, key
+ * on and off) and mixes on the caller's clock: the caller says "render up to tick N".
+ * All arithmetic is integer, so a scripted run produces the same samples on every
+ * host. With no sink set it does nothing and costs nothing.
+ *
+ * It mixes; it does not model a sound chip. There are no registers, no envelope
+ * generator beyond a short release, no LFO, no filter and no DSP. See docs/sound.md.
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#ifndef KR_MIXER_H
+#define KR_MIXER_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KR_MIXER_RATE     44100u
+#define KR_MIXER_VOICES   64u
+
+enum { KR_MIXER_PCM16, KR_MIXER_PCM8, KR_MIXER_ADPCM, KR_MIXER_ADPCM_STREAM };
+
+/* Interleaved signed 16-bit stereo, left first. */
+typedef void (*kr_mixer_sink)(const int16_t *frames, unsigned count, void *user);
+
+/* Forget every voice and use this caller-owned sound memory for sample data. */
+void kr_mixer_reset(const uint8_t *memory, uint32_t size);
+
+/* Where the output goes. NULL (the default) switches the mixer off. Set it before the
+ * first request: voices opened while it was off are not recovered. */
+void kr_mixer_set_sink(kr_mixer_sink sink, void *user);
+int kr_mixer_active(void);
+
+/* Settings that take effect at the next key-on. `offset` is into sound memory, `bytes`
+ * the sample's size; the loop is [start, end) in samples and starts as the whole sample.
+ * `pitch` is octave (signed, bits 14-11) and fraction (bits 9-0): 0 is 44.1 kHz. */
+void kr_mixer_open(unsigned voice, uint32_t offset, uint32_t bytes, unsigned format, unsigned pitch);
+void kr_mixer_loop_points(unsigned voice, uint32_t start, uint32_t end);
+void kr_mixer_close(unsigned voice);          /* back to defaults; a playing voice plays on */
+
+/* Settings that take effect at once. Level is attenuation in 0.375 dB steps (0 loudest).
+ * Pan is 0x00 or 0x10 for the centre; 0x01-0x0F turn the left down and 0x11-0x1F the
+ * right, 3 dB a step, 0x0F and 0x1F to silence. Send is 15 for full, 3 dB a step, 0 off. */
+void kr_mixer_level(unsigned voice, unsigned level);
+void kr_mixer_pan(unsigned voice, unsigned pan);
+void kr_mixer_send(unsigned voice, unsigned send);
+void kr_mixer_pitch(unsigned voice, unsigned octave, unsigned fraction);
+
+/* Start from the first sample with the pending settings, or let go (a 3.6 ms release). */
+void kr_mixer_key_on(unsigned voice, int loop);
+void kr_mixer_key_off(unsigned voice);
+
+/* Mix every output sample before this tick of the 44.1 kHz clock and hand it to the sink. */
+void kr_mixer_render(uint64_t tick);
+
+/* For tests and checks: where a voice is, and whether it sounds. */
+int kr_mixer_playing(unsigned voice);
+uint32_t kr_mixer_position(unsigned voice);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* KR_MIXER_H */

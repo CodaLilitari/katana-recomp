@@ -135,6 +135,9 @@ Trace builds provide the following controls. They use virtual time for input and
 | `KR_PREVIEW_RGB` | Set to 1 on a runner with a preview request to add binary P6 on stdout. Use [the capture helper](preview.md#use-your-own-trace-build) for a verified local PNG. |
 | `KR_LOG_SQ` | When set, summarize [store-queue destinations](graphics-trace.md) by guest instruction and address window. Check the untracked count. |
 | `KR_LOG_GDROM` | When set with a disc, trace the drive calls and sector transfers to standard error. |
+| `KR_LOG_AICA` | When set, print [every request the sound driver is sent](aica.md#observed-interface) as four words with its cycle. |
+| `KR_AUDIO` | A new file to write the [mixed sound](aica.md#the-mixer) to: WAV, 16-bit stereo, 44.1 kHz. An existing file is refused. The stop report adds `audio frames=N peak=P fnv64=H`, a digest of the samples. Unset, nothing is mixed. |
+| `KR_BOUNDARY` | A game's code range as `LOW:HIGH` in hexadecimal, to [profile the library boundary](#profiling-the-library-boundary). |
 | `KR_ABORT_ON_MENU` | When set, stop on a request to return to the console system menu or reset. This is separate from entering a game's menu. |
 
 A watch counts `KR_ENTER` before the entry's cycle increment. A continuation that bypasses the prologue does not count again. Equal bucket indices never combine two addresses. A count of zero means no entry was observed. The trace also counts completed YUV textures, 32-byte TA FIFO writes and render-start requests. See [the graphics counter reference](graphics-trace.md) for polygon, vertex, strip, list and error counts. None of these counters indicates that an image was displayed.

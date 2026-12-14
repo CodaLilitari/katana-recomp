@@ -12,12 +12,13 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE = ("core", "dev", "bios", "disc", "aica", "maple")
+CORE = ("core", "dev", "bios", "disc", "aica", "mixer", "maple")
 PREVIEW = ("texture", "sample", "geometry", "material", "scene", "raster", "capture")
 SUITES = {
-    "aica": ("aica",),
+    "aica": ("aica", "mixer"),
+    "mixer": ("mixer",),
     "maple": ("maple",),
-    "dev_rtc": ("dev", "aica", "maple"),
+    "dev_rtc": ("dev", "aica", "mixer", "maple"),
     "gdrom_getscd": ("disc",),
     "dev_dma": (*CORE, "texture"),
     "ocram": CORE,
@@ -116,11 +117,35 @@ def check_trace(exe, tmp, env):
                     ",".join(f"{i * 2:08x}" for i in range(33))):
         check(2, "invalid KR_WATCH", KR_WATCH=invalid)
     check_boundary(check)
+    check_audio(check, Path(tmp))
     check_preview(exe, image, tmp, env)
     check(1, "could not open the disc", KR_DISC=str(Path(tmp) / "missing"))
     image.write_bytes(b"")
     check(1, "empty, unreadable or oversized")
     print("Headless trace tests passed")
+
+
+def check_audio(check, tmp):
+    """KR_AUDIO writes a WAV of the mixed sound and a digest of its samples; here, of silence."""
+    wav = tmp / "sound.wav"
+    report = check(0, "katana-recomp: audio frames=", KR_CYCLES="100000", KR_AUDIO=str(wav))
+    cycle = int(re.search(r"cycle target at virtual cycle (\d+)", report).group(1))
+    frames = cycle * 44100 // 200_000_000
+    digest = 14695981039346656037
+    for _ in range(4 * frames):
+        digest = (digest * 1099511628211) & 0xFFFFFFFFFFFFFFFF      # XOR with a zero byte changes nothing
+    if frames < 20 or f"audio frames={frames} peak=0 fnv64={digest:016x}\n" not in report:
+        raise RuntimeError(f"unexpected audio report for {frames} frames: {report}")
+    data = wav.read_bytes()
+    header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + 4 * frames, b"WAVE", b"fmt ", 16, 1, 2, 44100,
+                         176400, 4, 16, b"data", 4 * frames)
+    if data != header + bytes(4 * frames):
+        raise RuntimeError("the WAV file is not 16-bit stereo silence of the reported length")
+    check(2, "invalid KR_AUDIO", KR_AUDIO=str(wav))                 # never overwrite
+    check(2, "invalid KR_AUDIO", KR_AUDIO="")
+    check(2, "invalid KR_AUDIO", KR_AUDIO=str(tmp / "missing" / "sound.wav"))
+    if "audio frames" in check(0, KR_CYCLES="10000"):
+        raise RuntimeError("audio should be opt-in")
 
 
 def check_boundary(check):

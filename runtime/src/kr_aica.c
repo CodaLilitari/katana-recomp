@@ -5,6 +5,7 @@
  */
 #include "kr/kr_aica.h"
 #include "kr/kr.h"
+#include "kr/kr_mixer.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,6 +137,7 @@ void kr_aica_before_read(uint32_t off, uint32_t size) {
 }
 
 void kr_aica_poll(void) {
+    kr_mixer_render(audio_tick());
     if (!aica.responses || !(aica.armed | aica.ready)) return;
     for (unsigned i = 0; i < CHANNELS; i++) {
         uint64_t bit = UINT64_C(1) << i;
@@ -248,9 +250,65 @@ static void key_mask(const uint8_t *packet, int play) {
     }
 }
 
+/* Where a sample is in sound memory. Banks give an offset, movie streams an SH-4 address. */
+static uint32_t sound_offset(uint32_t addr) {
+    if (addr < AICA_RAM_SIZE) return addr;
+    if (addr >= 0xE0000000u) return UINT32_MAX;
+    addr &= 0x1FFFFFFFu;
+    return addr >= 0x00800000u && addr < 0x00800000u + AICA_RAM_SIZE ? addr - 0x00800000u : UINT32_MAX;
+}
+
+/* AUDIO64's pan runs from 0 (right) through 16 (centre) to 31 (left). Below 16 the driver
+ * turns it round before it reaches the chip's scale, and sends 0 and 1 to the same end. */
+static unsigned driver_pan(unsigned value) {
+    value &= 31u;
+    if (value >= 16u) return value;
+    return value ? (16u - value) & 15u : 15u;
+}
+
+/* What the driver would make audible, handed to the mixer in the driver's own order.
+ * The cursor model below is separate and unchanged: it decides what the game sees. */
+static void mix_request(uint16_t command, const uint8_t packet[RING_ENTRY_SIZE]) {
+    unsigned channel = packet[2];
+    switch (command) {
+    case 0x90:
+        kr_mixer_open(channel, sound_offset(load32(packet + 4)), load32(packet + 8), packet[12],
+                      (unsigned)packet[13] << 8 | packet[14]);
+        break;
+    case 0x91: kr_mixer_close(channel); break;
+    case 0x30: kr_mixer_loop_points(channel, load32(packet + 4) & 0xFFFFu, load32(packet + 8) & 0xFFFFu); break;
+    case 0x94: kr_mixer_key_off(channel); break;
+    case 0x96: kr_mixer_level(channel, packet[3]); break;
+    case 0x97: kr_mixer_pan(channel, driver_pan(packet[3])); break;
+    case 0xAC: kr_mixer_pitch(channel, load32(packet + 8), load32(packet + 4)); break;
+    case 0xAD: {                       /* level, pan, send, loop points and key-on in one request */
+        uint32_t loop = load32(packet + 12);
+        kr_mixer_level(channel, packet[3]);
+        kr_mixer_pan(channel, driver_pan(packet[4]));
+        kr_mixer_send(channel, packet[10]);
+        if (loop) kr_mixer_loop_points(channel, loop & 0xFFFFu, loop >> 16);
+        kr_mixer_key_on(channel, loop != 0);
+        break;
+    }
+    case 0x9C: case 0x9D: {
+        uint64_t mask = (uint64_t)load32(packet + 4) << 32 | load32(packet + 8);
+        for (unsigned i = 0; i < CHANNELS; i++, mask >>= 1) {
+            if (!(mask & 1u)) continue;
+            if (command == 0x9C) kr_mixer_key_on(i, packet[2] & 1u);
+            else kr_mixer_key_off(i);
+        }
+        break;
+    }
+    }
+}
+
 static void complete_request(const uint8_t packet[RING_ENTRY_SIZE]) {
     uint16_t command = (uint16_t)packet[0] | (uint16_t)packet[1] << 8;
     voice *v = packet[2] < CHANNELS ? &aica.voices[packet[2]] : NULL;
+    if (kr_mixer_active()) {
+        kr_mixer_render(audio_tick());         /* everything up to this request sounds first */
+        mix_request(command, packet);
+    }
     switch (command) {
     case 0x35:
         aica.cd_volume[0] = packet[2];
@@ -350,6 +408,7 @@ static void consume_requests(void) {
 void kr_aica_reset(uint8_t *ram) {
     log_requests = getenv("KR_LOG_AICA") != NULL;    /* every request the driver is sent, as four words */
     memset(&aica, 0, sizeof aica);
+    kr_mixer_reset(ram, AICA_RAM_SIZE);
     aica.ram = ram;
     aica.clear_on_doorbell = 1;
 }
@@ -357,6 +416,10 @@ void kr_aica_reset(uint8_t *ram) {
 int kr_aica_write(uint32_t off, uint32_t size, uint32_t v) {
     if (!aica.ram || (size != 1 && size != 2 && size != 4) || off > AICA_RAM_SIZE - size)
         return 0;
+
+    /* A game refills a stream's buffer close behind the playing position, so what was
+     * there has to be mixed before this store replaces it. */
+    kr_mixer_render(audio_tick());
 
     /* While reset is asserted the host is free to replace the whole image.
      * Its data must not be mistaken for requests, even at the old doorbell. */
@@ -398,4 +461,8 @@ void kr_aica_get_cd_state(uint8_t volume[2], uint8_t pan[2]) {
         pan[0] = aica.cd_pan[0];
         pan[1] = aica.cd_pan[1];
     }
+}
+
+void kr_aica_finish_audio(void) {
+    kr_mixer_render(audio_tick());
 }

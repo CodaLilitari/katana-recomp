@@ -11,10 +11,13 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "kr/kr.h"
+#include "kr/kr_aica.h"
+#include "kr/kr_mixer.h"
 #include "kr_capture.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <signal.h>
 #ifdef _WIN32
@@ -204,6 +207,71 @@ static uint64_t monotonic_ms(void) {
 #endif
 }
 
+/* ---- KR_AUDIO: the mixed sound as a WAV file, with a digest of its samples ------------------ */
+
+static FILE *audio_file;
+static uint64_t audio_frames, audio_hash = 14695981039346656037ull;
+static int audio_peak, audio_failed;
+
+static void audio_sink(const int16_t *frames, unsigned count, void *user) {
+    uint8_t bytes[4u * 512u];
+    (void)user;
+    while (count) {
+        unsigned n = count > 512u ? 512u : count;
+        for (unsigned i = 0; i < 2u * n; i++) {
+            int v = frames[i];
+            if (v > audio_peak) audio_peak = v;
+            if (-v > audio_peak) audio_peak = -v;
+            bytes[2u * i] = (uint8_t)(v & 0xFF);
+            bytes[2u * i + 1u] = (uint8_t)((v >> 8) & 0xFF);
+        }
+        for (unsigned i = 0; i < 4u * n; i++) audio_hash = (audio_hash ^ bytes[i]) * 1099511628211ull;
+        if (fwrite(bytes, 4, n, audio_file) != n) audio_failed = 1;
+        audio_frames += n;
+        frames += 2u * n;
+        count -= n;
+    }
+}
+
+static void put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static int audio_header(void) {
+    uint8_t h[44] = "RIFF\0\0\0\0WAVEfmt ";
+    uint64_t bytes = audio_frames * 4u;
+    if (bytes > 0xFFFFFFFFu - 36u) return 0;            /* more than a WAV file can describe */
+    put32(h + 4, (uint32_t)bytes + 36u);
+    put32(h + 16, 16);                                  /* PCM format chunk */
+    h[20] = 1; h[22] = 2;                               /* integer samples, two channels */
+    put32(h + 24, KR_MIXER_RATE);
+    put32(h + 28, KR_MIXER_RATE * 4u);
+    h[32] = 4; h[34] = 16;
+    memcpy(h + 36, "data", 4);
+    put32(h + 40, (uint32_t)bytes);
+    return fseek(audio_file, 0, SEEK_SET) == 0 && fwrite(h, 1, sizeof h, audio_file) == sizeof h;
+}
+
+static int audio_open(const char *path) {
+    if (!path) return 1;
+    audio_file = *path ? fopen(path, "wbx") : NULL;     /* a new file: never overwrite */
+    if (!audio_file || !audio_header()) return 0;
+    kr_mixer_set_sink(audio_sink, NULL);
+    return 1;
+}
+
+static int audio_close(void) {
+    if (!audio_file) return 1;
+    kr_aica_finish_audio();
+    int ok = !audio_failed && audio_header();
+    if (fclose(audio_file) != 0) ok = 0;
+    audio_file = NULL;
+    kr_mixer_set_sink(NULL, NULL);
+    fprintf(stderr, "katana-recomp: audio frames=%llu peak=%d fnv64=%016llx%s\n", (unsigned long long)audio_frames,
+            audio_peak, (unsigned long long)audio_hash, ok ? "" : " error=write");
+    return ok;
+}
+
 static void snapshot(const char *reason, int status) {
     fprintf(stderr, "katana-recomp: %s at virtual cycle %llu (frame %llu), pr %08x sr %08x\n",
             reason, (unsigned long long)kr_cycles,
@@ -211,6 +279,7 @@ static void snapshot(const char *reason, int status) {
     kr_trace_devices();
     kr_trace_sq_summary();
     kr_boundary_report();
+    if (!audio_close() && !status) status = 4;
     if (!status && !kr_capture_report()) status = 4;
     for (unsigned i = 1; i <= watch_count; i++) {
         fprintf(stderr, "katana-recomp: watch %08x hits=%llu first=%llu last=%llu first_pr=%08x last_pr=%08x\n",
@@ -269,6 +338,10 @@ int main(int argc, char **argv) {
     }
     if (!parse_watches(getenv("KR_WATCH"))) {
         fprintf(stderr, "katana-recomp: invalid KR_WATCH (up to 32 unique even addresses, 8 hex digits each)\n");
+        return 2;
+    }
+    if (!audio_open(getenv("KR_AUDIO"))) {
+        fprintf(stderr, "katana-recomp: invalid KR_AUDIO (a new WAV file to write)\n");
         return 2;
     }
     if (!kr_boundary_configure(getenv("KR_BOUNDARY"))) {

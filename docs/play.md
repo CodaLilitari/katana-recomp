@@ -80,7 +80,7 @@ For a game, `--shot REQUEST=FILE.ppm` saves the frame drawn for a given render r
 
 ## Not done yet
 
-- **Sound.** It arrives with the native sound library and ADX replacements ([roadmap](roadmap.md), phase 4), not as a mixer on the baseline's sound model.
+- **CD music, and sound checked on real hardware.** Effects, movie soundtracks and streams are [mixed natively](aica.md#the-mixer) and sent to SDL3 (`--mute` switches that off; `--unthrottled` runs without it). A 50 ms cushion keeps the device fed between frames, and sound that piles up past a quarter of a second, as after fast-forward, is dropped. That path has only run against SDL's dummy audio driver so far: nobody has heard it from this build. CD audio is not mixed yet.
 - **Everything under the library boundary.** This front end runs on the baseline: recompiled libraries over device models. [The design](architecture.md#where-the-implementation-stands-and-the-decision-of-14-december-2026) replaces those family by family; the window, input, pacing and the tile-accelerator translator carry over.
 - **Presentation detail:** frames are shown when rendered rather than when the game flips the display address.
 - **Input:** rebinding, more than one controller, memory-unit saves.

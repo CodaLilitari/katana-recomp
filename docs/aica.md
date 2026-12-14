@@ -60,8 +60,42 @@ Request `0x92` sets a one-shot sample marker for the channel in byte 2. The word
 
 Enabled pending events assert Holly external bit 1. See [KallistiOS AICA events](https://kos-docs.dreamcast.wiki/group__asic__events__spu.html) for the distinction between sound IRQ and DMA. Clearing Holly status alone does not acknowledge this source. The runtime polls outside the active interrupt handler so the host can drain its ring. The model reserves one byte of the 64-byte ring to distinguish full from empty, defers excess notifications until acknowledgement and tracks one ready event per channel. These are implementation choices for the observed single-consumer path. Hardware overflow behavior and exact service latency remain unverified.
 
+## What the driver does with each request
+
+Read from `AUDIO64.DRV` version 1.90h.2 (the 19,180-byte file named above) on 14 December 2026, by disassembling its request loop at `0x30E8` and the handlers its two jump tables lead to. The driver keeps a copy of each channel's settings (0x48 bytes at `0x127C`, reset from a template at `0x1234`) and hands the whole copy to the sound chip at key-on. It adds almost nothing of its own: the values in a request are the chip's values.
+
+| Request | Handler | What it does |
+| --- | --- | --- |
+| `0x90` open | `0x3C18` | Resets the copy to the template, then stores the sample address, the format (byte 12) and the pitch word (bytes 13 and 14). Length becomes a count of samples: bytes halved for format 0, doubled for formats 2 and 3 |
+| `0x91` close | `0x3CB4` | Resets the copy. The chip is not touched, so a sounding voice plays on |
+| `0x30` | `0x34E4` | Loop start (word 1) and loop end (word 2) in the copy, 16 bits each |
+| `0x96` level | `0x4078` | Byte 3 goes to the chip as it is: attenuation, 0 loudest |
+| `0x97` pan | `0x40BC` | Byte 3, 0 to 31. 16 to 31 go to the chip unchanged; 1 to 15 become 16 minus the value; 0 becomes 15. So 0 and 1 are fully right, 16 is the centre and 31 is fully left |
+| `0x95` | `0x4010` | Effect send and direct send level, four bits each |
+| `0xAC` pitch | `0x412C` | Octave (word 2) and fraction (word 1), to the copy and to the chip |
+| `0x92` | `0x3CE4` | Stores a position for a one-shot event and arms the channel |
+| `0x93` play | `0x3D24` | Optional loop points (word 3: start in the low half, end in the high half), the loop flag, then the whole copy to the chip and key-on |
+| `0xAD` | `0x41BC` | **Level (byte 3), pan (byte 4), sends (bytes 5 and 10), an optional event position (bytes 8 and 9), then the play of `0x93`, looping when word 3 is not zero.** One request that starts an effect |
+| `0x9C`, `0x9D` | `0x3E6C`, `0x3F38` | Key-on or key-off for every channel in a 64-bit mask, together. Byte 2 bit 0 of `0x9C` is the loop flag |
+| `0x94` | `0x3FBC` | Key-off for one channel |
+| `0x35`, `0x36` | `0x33DC`, `0x340C` | CD input level (top four bits of a 7-bit value) and pan, left and right |
+
+The template gives every voice an instant attack, no decay, the fastest release, no LFO, the filter switched off, full direct level, centre pan and no effect send. In the two Demolition cases surveyed, no request changes any of that. So a voice there is a sample, a rate, a level, a pan and a loop.
+
+## The mixer
+
+[`kr_mixer.c`](../runtime/src/kr_mixer.c) turns those requests into sound. `kr_aica.c` hands it each request in the driver's own order and asks it to render up to the present tick of the 44.1 kHz clock: before every request, at every event check, and **before every store into sound memory**, because a game refills a stream's buffer close behind the playing position (without that, the logo movies clicked once per video frame). It is switched on by giving it a sink. The headless runner does that for `KR_AUDIO=FILE.wav` and prints `audio frames=N peak=P fnv64=H` at the stop; the play front end sends the samples to SDL3.
+
+The requests carry the sound chip's units, so the mixer uses the chip's scales, as its user manual tabulates them: level in 0.375 dB steps, pan and send in 3 dB steps, pitch as 44.1 kHz times two to the octave times (1024 + fraction) / 1024, 16-bit and 8-bit samples, and the 4-bit Yamaha ADPCM whose decoding formula the manual gives. Format 3 is the same ADPCM without the restart at the loop, for streams. A key-off is a 3.6 ms fade. Samples are interpolated linearly. All arithmetic is integer, so a scripted run gives the same samples on every host. **That is all of the chip there is**: no registers, no envelope generator, no LFO, no filter, no DSP, no ARM code.
+
+Rendering changes nothing the game can see: with and without `KR_AUDIO`, the runner's whole trace for Demolition's `steer` case is identical apart from the audio line.
+
+**Not in yet.** CD audio. And the cursor model above still ignores `0xAD`, so an effect started that way sounds but its position never moves for the game; fixing that changes what the game sees and needs new references.
+
 ## Coverage and limits
 
 `tests/test_aica.c` checks reset isolation, invalid offsets and spans, partial header rewrites, command order, wraparound, stereo synchronization, high channel masks, pitch changes, loop offsets, long time jumps, marker crossings, cancellation, wraparound and simultaneous responses. `tests/test_dev_dma.c` checks masking, pending state and source acknowledgement. `tools/test_runtime.py` runs it without game files.
 
-Request `0xAD`, additional driver layouts, DSP registers, mixing and audible output remain open.
+`tests/test_mixer.c` checks the mixer by itself (each format, level, pan and send values, pitch and interpolation, loops, the ADPCM formula on hand-computed values, release, the clock, refusal of out-of-range requests and saturation), and `test_requests_reach_the_mixer` drives it through the ring.
+
+Additional driver layouts, CD audio, and `0xAD` in the cursor model remain open. DSP effects are not used by Demolition and are not modelled.

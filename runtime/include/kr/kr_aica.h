@@ -37,6 +37,9 @@ void kr_aica_before_read(uint32_t off, uint32_t size);
  * store the value as ordinary sound RAM. */
 int kr_aica_write(uint32_t off, uint32_t size, uint32_t v);
 
+/* Mix the sound up to the present virtual time (kr_mixer.h), before a run ends. */
+void kr_aica_finish_audio(void);
+
 /* Read the latest CD mixer values supplied by request commands 35 and 36. */
 void kr_aica_get_cd_state(uint8_t volume[2], uint8_t pan[2]);
 
