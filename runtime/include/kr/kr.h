@@ -80,11 +80,34 @@ void kr_trace_hit(uint32_t address, const kr_ctx *c);
 void kr_trace_devices(void);
 void kr_trace_probe_textures(int enable);
 void kr_trace_sq_summary(void);
+/* Library-boundary profile (kr_boundary.c), on when KR_BOUNDARY names a game's code range. */
+enum {
+    KR_DEV_SYSINFO, KR_DEV_ROMFONT, KR_DEV_FLASH_CALL, KR_DEV_GDROM_CALL, KR_DEV_GDROM_SECTORS, KR_DEV_SYSTEM,
+    KR_DEV_MAPLE, KR_DEV_GDROM_REG, KR_DEV_SOUND_REG, KR_DEV_SOUND_RAM, KR_DEV_PVR, KR_DEV_TA_POLY,
+    KR_DEV_TA_YUV, KR_DEV_TA_TEX, KR_DEV_VRAM, KR_DEV_HOLLY, KR_DEV_TIMER, KR_DEV_CLOCK, KR_DEV_SQ_CONTROL,
+    KR_DEV_CACHE_CONTROL, KR_DEV_SH4, KR_DEV_FLASH, KR_DEV_OTHER, KR_DEV_COUNT
+};
+extern int kr_boundary_on;
+int kr_boundary_configure(const char *range);
+void kr_boundary_enter(uint32_t address, const kr_ctx *c);
+void kr_boundary_back(uint32_t function, const kr_ctx *c);
+void kr_boundary_interrupt(uint32_t pc, uint32_t sp);
+void kr_boundary_resume(uint32_t target, const kr_ctx *c);
+void kr_boundary_add(unsigned device, uint64_t n);
+void kr_boundary_flush(uint32_t pc, unsigned device);
+void kr_boundary_report(void);
 #define KR_TRACE_ENTRY(a) do { kr_trace_ring[(kr_trace_pos++) & 255u] = (a); \
-    if (kr_watch_heads[KR_WATCH_BUCKET(a)]) kr_trace_hit((a), c); } while (0)
+    if (kr_watch_heads[KR_WATCH_BUCKET(a)]) kr_trace_hit((a), c); \
+    if (kr_boundary_on) kr_boundary_enter((a), c); } while (0)
+/* Emitted where a call returns: execution is back in the function that begins at a. */
+#define KR_BACK(a) do { if (kr_boundary_on) kr_boundary_back((a), c); } while (0)
+#define KR_TOUCH_N(device, n) do { if (kr_boundary_on) kr_boundary_add((device), (n)); } while (0)
 #else
 #define KR_TRACE_ENTRY(a) ((void)0)
+#define KR_BACK(a) ((void)0)
+#define KR_TOUCH_N(device, n) ((void)0)
 #endif
+#define KR_TOUCH(device) KR_TOUCH_N(device, 1)
 #define KR_ENTER(a) do { KR_TRACE_ENTRY(a); kr_cycles += KR_CYCLES_PER_CALL; \
     if (kr_cycles >= kr_next_event) { kr_event_at(c, a); if (c->resume) return; } } while (0)
 

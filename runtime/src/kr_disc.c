@@ -241,6 +241,7 @@ static int32_t run_command(kr_ctx *c, uint32_t cmd, uint32_t params, uint32_t st
         uint32_t fad = rd(c, params), count = rd(c, params + 4), buf = rd(c, params + 8);
         if (log_gdrom)
             fprintf(stderr, "gdrom: %s fad %u count %u -> %08x\n", cmd == CMD_PIOREAD ? "pio" : "dma", fad, count, buf);
+        KR_TOUCH_N(KR_DEV_GDROM_SECTORS, count);
         if (!read_into(c, fad, count, buf)) {
             fprintf(stderr, "katana-recomp: gdrom read failed: fad %u count %u\n", fad, count);
             return FAILED;

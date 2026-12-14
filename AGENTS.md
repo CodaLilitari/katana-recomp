@@ -9,6 +9,7 @@ Andrei decided this on 14 December 2026, and it binds every contributor: the des
 - New work replaces SDK library functions at the boundary a game's code calls. `tools/boundary.py` lists that boundary; the functions with hardware behind them come first.
 - Do not add a device model or deepen an existing one, unless a game's own code touches that hardware directly or a fault in the baseline stops it serving as a reference. Say which in the commit message.
 - A replacement is finished when the game behaves the same with it as with the recompiled original, and the device model under that family can be switched off.
+- **Where the line runs for sound.** A game's sound driver program (for example `AUDIO64.DRV`, which a real Dreamcast runs on the sound chip's own processor) is a library. Mixing natively from the requests the game's sound library sends that driver is library replacement, and it is the first step for sound. Interpreting the driver's ARM code, or modelling the sound chip's registers, envelopes or DSP, is emulation and is not done here.
 
 ## Generic only
 

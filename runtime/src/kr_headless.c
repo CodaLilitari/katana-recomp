@@ -210,6 +210,7 @@ static void snapshot(const char *reason, int status) {
             (unsigned long long)(kr_cycles / KR_FRAME_CYCLES), ctx.pr, kr_get_sr(&ctx));
     kr_trace_devices();
     kr_trace_sq_summary();
+    kr_boundary_report();
     if (!status && !kr_capture_report()) status = 4;
     for (unsigned i = 1; i <= watch_count; i++) {
         fprintf(stderr, "katana-recomp: watch %08x hits=%llu first=%llu last=%llu first_pr=%08x last_pr=%08x\n",
@@ -268,6 +269,10 @@ int main(int argc, char **argv) {
     }
     if (!parse_watches(getenv("KR_WATCH"))) {
         fprintf(stderr, "katana-recomp: invalid KR_WATCH (up to 32 unique even addresses, 8 hex digits each)\n");
+        return 2;
+    }
+    if (!kr_boundary_configure(getenv("KR_BOUNDARY"))) {
+        fprintf(stderr, "katana-recomp: invalid KR_BOUNDARY (expected LOW:HIGH, even hexadecimal addresses)\n");
         return 2;
     }
     if (!parse_vectors(getenv("KR_WATCH_VEC"))) {

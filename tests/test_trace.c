@@ -310,7 +310,56 @@ static void preview_fixture(kr_ctx *c) {
     for (unsigned i = 0; i < 6; i++) assert(kr_read32(c, 0xA5001000u + i * 4) == region[i]);
 }
 
+/* A game at 8C020000-8C030000 between library code, for the boundary profile. */
+static void boundary_fixture(kr_ctx *c) {
+    static const char name[] = "FILE.BIN";
+    for (unsigned i = 0; i < sizeof name; i++) kr_write8(c, 0x8C001000u + i, (uint8_t)name[i]);
+    KR_ENTER(0x8C010000u);                      /* start-up code, in a library */
+    c->r[15] = 0x8CFFF000u;
+    c->pr = 0x8C010010u;
+    KR_ENTER(0x8C020000u);                      /* the game's entry: a callback */
+
+    c->r[15] = 0x8CFFEFF0u;                     /* the game calls a stub with a name */
+    c->pr = 0x8C020010u;
+    c->r[4] = 0x8C001000u;
+    KR_ENTER(0x8C012000u);
+    KR_ENTER(0x8C012800u);                      /* which jumps on: same stack, same PR */
+    kr_boundary_add(KR_DEV_GDROM_CALL, 1);
+    kr_boundary_add(KR_DEV_GDROM_SECTORS, 5);
+    c->r[15] = 0x8CFFEFE0u;                     /* the target calls further into the library */
+    c->pr = 0x8C012810u;
+    KR_ENTER(0x8C013000u);
+    (void)kr_read32(c, 0xFFD80008u);            /* timer counter */
+    c->r[15] = 0x8CFFEFF0u;
+    KR_BACK(0x8C012800u);
+    KR_BACK(0x8C020000u);                       /* and returns to the game */
+
+    (void)kr_read32(c, 0xA05F8000u);            /* the game reads a graphics register itself */
+    kr_boundary_flush(0x8C020020u, KR_DEV_TA_POLY);
+
+    kr_boundary_interrupt(0x8C020030u, c->r[15]);
+    c->pr = 0x8C011000u;
+    KR_ENTER(0x8C021000u);                      /* a handler calls into the game */
+    kr_boundary_add(KR_DEV_MAPLE, 1);
+    kr_boundary_resume(0x8C011800u, c);         /* the library finishes after its RTE */
+    c->pr = 0x8C011810u;
+    KR_ENTER(0x8C012000u);
+    KR_BACK(0x8C011800u);
+    kr_boundary_resume(0x8C020030u, c);         /* the interrupted code goes on */
+
+    c->pr = 0x8C020040u;
+    KR_ENTER(0x8C014000u);                      /* interrupted at its first instruction, */
+    kr_boundary_interrupt(0x8C014000u, c->r[15]);
+    kr_boundary_resume(0x8C014000u, c);
+    KR_ENTER(0x8C014000u);                      /* so entered twice: one call */
+    KR_BACK(0x8C020000u);
+
+    c->r[15] = 0x8CFFF000u;
+    KR_BACK(0x8C010000u);                       /* the game returns to the start-up code */
+}
+
 static void start(kr_ctx *c) {
+    if (getenv("KR_FIXTURE_BOUNDARY")) boundary_fixture(c);
     if (getenv("KR_FIXTURE_PREVIEW")) preview_fixture(c);
     if (getenv("KR_FIXTURE_SQ")) sq_fixture(c);
     if (getenv("KR_FIXTURE_TA")) ta_fixture(c);

@@ -46,11 +46,11 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 Phases 3 and 5 produced a baseline in which the libraries run recompiled over device models. [The design stands](architecture.md#where-the-implementation-stands-and-the-decision-of-14-december-2026): each family below gets native replacements at the boundary game code calls, checked against the baseline, and retires the device model under it. Each gets its `docs/libraries/` page and tests.
 
 - [x] List a game's library boundary with the hardware behind each function (`tools/boundary.py`)
-- [ ] Run-time boundary profile: calls, arguments and devices reached per boundary function
+- [x] Run-time boundary profile: calls, arguments, stub targets and devices reached per boundary function (`KR_BOUNDARY`, `tools/boundary_profile.py`)
 - [ ] `runtime/lib/`, calling-convention helpers, per-game overrides, and a with-and-without comparison of game-visible behaviour
 - [ ] GD-ROM file system and ADXF: native reads from the disc image (retires the drive-command model)
 - [ ] Peripherals: native controller state (retires the Maple model)
-- [ ] Sound library and ADX: native mixer, CD audio from the disc's audio tracks (retires the sound request-ring model)
+- [ ] Sound, first on the baseline: a native mixer fed by the sound driver's request ring, and CD audio from the disc's audio tracks. The mixer, sample decoding and output then move unchanged under the sound library's API (which retires the request-ring model)
 - [ ] Sofdec: native MPEG-1 video with ADX audio (retires the YUV converter model)
 - [ ] Kamui2: textures and render control (retires most PowerVR2 register handling; the tile-accelerator translator stays for game-built lists)
 - [ ] System and timing: runtime-owned frames (retires the timer unit and interrupt delivery)

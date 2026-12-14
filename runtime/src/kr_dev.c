@@ -184,6 +184,9 @@ static void take_interrupt(kr_ctx *c, uint32_t intevt, uint32_t pc) {
     c->sgr = c->r[15];
     p4_set32(INTEVT, intevt);
     kr_set_sr(c, sr | KR_SR_MD | KR_SR_BL | KR_SR_RB);
+#ifdef KR_TRACE
+    if (kr_boundary_on) kr_boundary_interrupt(pc, c->r[15]);
+#endif
     in_irq++;
     kr_call(c, c->vbr + 0x600u);
     in_irq--;
@@ -624,6 +627,37 @@ static void yuv_write(const uint32_t data[8]) {
 }
 
 /* Every 32-byte block sent to area 4 (by store queue or channel-2 DMA) arrives here. */
+#ifdef KR_TRACE
+/* Which device an address belongs to, for the boundary profile. KR_DEV_COUNT: none. */
+static unsigned ta_class(uint32_t phys) {
+    uint32_t sub = phys & 0x01FFFFFFu;
+    return sub < 0x00800000u ? KR_DEV_TA_POLY : sub < 0x01000000u ? KR_DEV_TA_YUV : KR_DEV_TA_TEX;
+}
+
+static int in_tmu(uint32_t a);
+
+static unsigned device_class(uint32_t a) {
+    if (a == 0xFF000038u || a == 0xFF00003Cu) return KR_DEV_SQ_CONTROL;   /* QACR0, QACR1 */
+    if (a == 0xFF00001Cu) return KR_DEV_CACHE_CONTROL;                    /* CCR */
+    if (a >= 0xFF000000u) return in_tmu(a) ? KR_DEV_TIMER : KR_DEV_SH4;
+    if (a >= 0xE0000000u) return KR_DEV_COUNT;                       /* store queues */
+    if (a >= 0x7C000000u && a < 0x80000000u) return KR_DEV_COUNT;    /* operand-cache RAM */
+    uint32_t p = a & 0x1FFFFFFFu;
+    if (p < 0x00200000u) return KR_DEV_OTHER;                        /* boot ROM */
+    if (p < 0x00220000u) return KR_DEV_FLASH;
+    if (p >= 0x005F6C00u && p < 0x005F7000u) return KR_DEV_MAPLE;
+    if (p >= 0x005F7000u && p < 0x005F7800u) return KR_DEV_GDROM_REG;
+    if (p >= 0x005F6800u && p < 0x005F8000u) return KR_DEV_HOLLY;    /* system bus, G2, PVR DMA control */
+    if (p >= 0x005F8000u && p < 0x005FA000u) return KR_DEV_PVR;
+    if (p >= 0x00700000u && p < 0x00710000u) return KR_DEV_SOUND_REG;
+    if (p >= 0x00710000u && p < 0x00710010u) return KR_DEV_CLOCK;
+    if (p >= 0x00800000u && p < 0x00A00000u) return KR_DEV_SOUND_RAM;
+    if (p >= 0x04000000u && p < 0x06000000u) return KR_DEV_VRAM;
+    if (p >= 0x10000000u && p < 0x14000000u) return ta_class(p);
+    return KR_DEV_OTHER;
+}
+#endif
+
 void kr_ta_write(kr_ctx *c, uint32_t phys, const uint32_t data[8]) {
     /* 0x10000000 and its mirror 0x12000000: polygon FIFO (8 MB), YUV converter (8 MB), then
      * the direct texture path (16 MB), whose bus width SB_LMMODE0 / SB_LMMODE1 select */
@@ -655,6 +689,9 @@ static void ch2_dma(kr_ctx *c) {
         uint32_t chunk[8];
         for (int i = 0; i < 8; i++) chunk[i] = kr_read32(c, src + off + 4u * (uint32_t)i);
         uint32_t d = (dst & 0x1FFFFFFFu);
+#ifdef KR_TRACE
+        if (kr_boundary_on && d >= 0x10000000u && d < 0x14000000u) kr_boundary_add(ta_class(d), 1);
+#endif
         if (d >= 0x10000000u && d < 0x14000000u) kr_ta_write(c, (d & 0x01000000u) ? d + off : d, chunk);
         else for (int i = 0; i < 8; i++) kr_write32(c, dst + off + 4u * (uint32_t)i, chunk[i]);
     }
@@ -689,6 +726,9 @@ static int in_tmu(uint32_t a) { return a >= 0xFFD80000u && a < 0xFFD80030u; }
 /* Returns 1 and sets *v if the read is handled here; 0 falls through to plain storage. */
 int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
     (void)c;
+#ifdef KR_TRACE
+    if (kr_boundary_on) kr_boundary_add(device_class(a), 1);
+#endif
     if (in_tmu(a)) {                                  /* bring the counters up to date */
         kr_cycles += 16;
         tmu_update();
@@ -744,6 +784,9 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
 
 /* Returns 1 if the write is fully handled here, 0 to fall through to plain storage. */
 int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
+#ifdef KR_TRACE
+    if (kr_boundary_on) kr_boundary_add(device_class(a), 1);
+#endif
     if (in_tmu(a)) { tmu_update(); return 0; }
     if (a >= 0xE0000000u) return 0;
     uint32_t p = a & 0x1FFFFFFFu;

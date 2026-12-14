@@ -31,7 +31,7 @@ SUITES = {
     "geometry": ("geometry",),
     "material": ("material",),
     "raster": (*CORE, "texture", "sample", "geometry", "material", "raster"),
-    "trace": (*CORE, *PREVIEW, "headless"),
+    "trace": (*CORE, *PREVIEW, "boundary", "headless"),
 }
 
 
@@ -115,11 +115,38 @@ def check_trace(exe, tmp, env):
     for invalid in ("8C010001", "8C010000,", "8C010000,8c010000", "X", "8C01",
                     ",".join(f"{i * 2:08x}" for i in range(33))):
         check(2, "invalid KR_WATCH", KR_WATCH=invalid)
+    check_boundary(check)
     check_preview(exe, image, tmp, env)
     check(1, "could not open the disc", KR_DISC=str(Path(tmp) / "missing"))
     image.write_bytes(b"")
     check(1, "empty, unreadable or oversized")
     print("Headless trace tests passed")
+
+
+def check_boundary(check):
+    """The library-boundary profile: calls, a stub's target, callbacks, direct accesses, interrupts."""
+    game = "8c020000:8c030000"
+    none = "tail=00000000 via=00000000"
+    report = check(
+        0, f"boundary range={game} entries=6 dropped=0 overflow=0 interrupts=2 unfinished=0",
+        "boundary call 8c012000 calls=1 irq=0 callers=1 tail=8c012800 via=00000000 devices=-",
+        'boundary   sample 8c012000 pr=8c020010 r4=8c001000"FILE.BIN" r5=',
+        "boundary call 8c012800 calls=1 irq=0 callers=1 tail=00000000 via=8c012000 "
+        "devices=gdrom-call:1,gdrom-sectors:5,timer:1",
+        f"boundary call 8c014000 calls=1 irq=0 callers=1 {none} devices=-",
+        f"boundary callback 8c020000 calls=1 irq=0 callers=1 {none} devices=-",
+        f"boundary callback 8c021000 calls=1 irq=1 callers=1 {none} devices=-",
+        f"boundary direct 8c020000 calls=2 irq=0 callers=0 {none} devices=pvr:1,ta-poly:1",
+        "boundary interrupt devices=maple:1", "boundary unowned devices=-",
+        KR_CYCLES="10000", KR_FIXTURE_BOUNDARY="1", KR_BOUNDARY=game)
+    if "boundary call 8c013000" in report or "boundary call 8c010000" in report:
+        raise RuntimeError("calls inside a library are not boundary calls")
+    plain = check(0, KR_CYCLES="10000", KR_FIXTURE_BOUNDARY="1")
+    if "boundary" in plain:
+        raise RuntimeError("the boundary profile should be opt-in")
+    for invalid in ("", "8c020000", "8c020000:", ":8c030000", "8c030000:8c020000", "8c020001:8c030000",
+                    "8c020000:8c030000:1", "8c020000:100000000", "x:y"):
+        check(2, "invalid KR_BOUNDARY", KR_BOUNDARY=invalid)
 
 
 def check_preview(exe, image, tmp, env):

@@ -210,6 +210,12 @@ void kr_pref_at(kr_ctx *c, uint32_t a, uint32_t pc) {
     (void)pc;
 #endif
     const uint32_t *src = &c->sq[q * 8u];
+#ifdef KR_TRACE
+    if (kr_boundary_on && ext >= 0x10000000u && ext < 0x14000000u) {
+        uint32_t sub = ext & 0x01FFFFFFu;
+        kr_boundary_flush(pc, sub < 0x00800000u ? KR_DEV_TA_POLY : sub < 0x01000000u ? KR_DEV_TA_YUV : KR_DEV_TA_TEX);
+    }
+#endif
     if (ext >= 0x10000000u && ext < 0x14000000u) { kr_ta_write(c, ext, src); return; }
     for (int i = 0; i < 8; i++) kr_write32(c, ext + 4u * (uint32_t)i, src[i]);
 }
@@ -305,6 +311,9 @@ void kr_call(kr_ctx *c, uint32_t target) {
         while (c->resume != 0) {
             target = c->resume;
             if (kr_is_ram(target)) target = 0x8C000000u | (target & 0x00FFFFFFu);
+#ifdef KR_TRACE
+            if (kr_boundary_on) kr_boundary_resume(target, c);
+#endif
             /* A loop can resume at its own entry address. Prefer the continuation
              * so the generated switch bypasses KR_ENTER and its event poll. */
             kr_fn fn = lookup_continuation(target);

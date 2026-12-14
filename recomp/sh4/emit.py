@@ -57,6 +57,7 @@ class FunctionEmitter:
         self.instrs = sorted(fn.instrs)
         self.labels: set[int] = {fn.entry}
         self.slots: set[int] = set()
+        self.returns: set[int] = set()   # where calls come back: a trace build marks them
         self.static_jumps: dict[int, int] = {}
         self._scan()
 
@@ -80,6 +81,8 @@ class FunctionEmitter:
                 ret = a + (4 if ins.has("call") else 2)
                 if ret in self.fn.instrs:
                     continuations.add(ret)
+                    if ins.has("call"):
+                        self.returns.add(ret)
             elif ins.target is not None:
                 edge(a, ins.target)
             elif ins.mnem == "braf":
@@ -139,6 +142,8 @@ class FunctionEmitter:
                 continue          # emitted with its branch
             if a in self.labels:
                 out.append(f"L_{a:08x}:;")
+            if a in self.returns:
+                out.append(f"    KR_BACK({_u32(self.fn.entry)});")
             if ins is None:
                 out.append(f"    kr_fell_off(c, {_u32(a)}); return;")
                 i += 1

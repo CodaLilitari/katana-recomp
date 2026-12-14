@@ -27,6 +27,16 @@ class EntryBlocks(unittest.TestCase):
                 self.assertLess(link, write)
                 self.assertLess(write, call)
 
+    def test_call_return_is_marked_for_trace_builds(self):
+        # jsr @r1, nop, rts, nop: the place the call comes back to names the function it is in.
+        binary = Binary(struct.pack("<4H", 0x410B, 0x0009, 0x000B, 0x0009), 0x1000)
+        analysis = discover(binary, [binary.base], scan_pointers=False, scan_gaps=False)
+        source = FunctionEmitter(analysis, analysis.functions[binary.base], {binary.base}, {}).emit()
+        self.assertEqual(source.count("KR_BACK("), 1)
+        label = source.index("L_00001004:;")
+        self.assertEqual(source.index("KR_BACK(0x00001000u);"), label + len("L_00001004:;\n    "))
+        self.assertLess(source.index("kr_call(c, tgt);"), label)
+
     def test_pref_records_instruction_pc_in_a_delay_slot(self):
         binary = Binary(struct.pack("<HH", 0x000B, 0x0483), 0x1000)  # rts, pref @r4
         analysis = discover(binary, [binary.base], scan_pointers=False, scan_gaps=False)

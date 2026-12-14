@@ -158,6 +158,24 @@ KR_WATCH_VEC=8c014000:r4+00000004,8c014000:8c001004
 
 Source numbers start at zero in list order. The trace reports the first 1,024 hits per source, independently of `KR_WATCH_ARGS`. Each line identifies the entry, hit number, cycle, PR, effective address and three hexadecimal words. Interpret the words as floats only when the caller and field layout justify that. The sampler reads main RAM directly. It never follows a second pointer or touches a device register. Invalid absolute sources fail at startup. A relative source with an invalid base, bad alignment or a span crossing the RAM boundary reports `unavailable`. Keep raw traces local.
 
+### Profiling the library boundary
+
+`KR_BOUNDARY=LOW:HIGH` names a game's own code range in hexadecimal (a game repository records it). At the stop the runner then prints what crossed the edge of that range during the run. [`kr_boundary.c`](../runtime/src/kr_boundary.c) holds the rules; in short:
+
+| Line | Meaning |
+| --- | --- |
+| `boundary call ADDRESS` | A function outside the range that code inside it called or jumped to. `tail` is where a stub jumped on with its stack and return address untouched, and `via` the stub a target was reached through. `devices` counts accesses made while this was the innermost such call |
+| `boundary callback ADDRESS` | A function inside the range entered from outside it. `irq` counts entries from interrupt handling |
+| `boundary direct ADDRESS` | A function inside the range that touched a device itself, with no library in between |
+| `boundary   sample` | `R4`–`R7` of the first three calls, with any string of four or more printable characters they point at |
+| `boundary interrupt`, `boundary unowned` | Device accesses during interrupt handling, and by library code that no call from the range started |
+
+Device names: `sysinfo`, `romfont`, `flash-call`, `gdrom-call` and `system` are boot-ROM calls; `gdrom-sectors` counts sectors read; `ta-poly`, `ta-yuv` and `ta-tex` are the three tile-accelerator paths, counted per 32-byte block; `sq-control` and `cache-control` are the SH-4's store-queue address and cache registers; `holly` is the system bus block (interrupt status, DMA control, the G2 bus); `sh4` is every other on-chip register.
+
+Two things make the attribution exact. Generated code reports each function entry (`KR_ENTER`) and each place a call comes back to (`KR_BACK`, a no-op outside trace builds), so the function being run is always known. And an interrupt counts as lasting from its delivery until execution is back at the interrupted address with the interrupted stack pointer: Katana's system library finishes part of its interrupt work after the return-from-exception, on the interrupted stack, and that work is not the interrupted function's.
+
+[`tools/boundary_profile.py`](../tools/boundary_profile.py) merges the logs of several runs into one table, and with `--static` compares it with the list from `boundary.py`: which listed functions no run called, and which functions runs reached that the static pass could not see through stubs and function pointers. The profile only observes. With `KR_BOUNDARY` unset, a run prints nothing extra.
+
 ### Exit status
 
 A cycle target returns 0 unless a requested [preview](preview.md#runner-interface) fails, which returns 4. Check the reported cycle, counts and input observations before interpreting it as progress. Bad watch lists or diagnostic limits return 2. Missing requested disc data at startup or a bad boot image returns 1. The headless fixture in `tests/test_trace.c` exercises two colliding entries, an unvisited entry, reproducibility and error handling through `tools/test_runtime.py`.

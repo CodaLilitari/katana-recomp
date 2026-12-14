@@ -100,17 +100,19 @@ static void system_call(kr_ctx *c) {
 
 int kr_hle_call(kr_ctx *c, uint32_t target) {
     switch (target) {
-    case HLE_SYSINFO: sysinfo(c); return 1;
-    case HLE_ROMFONT: romfont(c); return 1;
-    case HLE_FLASHROM: flashrom(c); return 1;
+    case HLE_SYSINFO: KR_TOUCH(KR_DEV_SYSINFO); sysinfo(c); return 1;
+    case HLE_ROMFONT: KR_TOUCH(KR_DEV_ROMFONT); romfont(c); return 1;
+    case HLE_FLASHROM: KR_TOUCH(KR_DEV_FLASH_CALL); flashrom(c); return 1;
     case HLE_GDROM:
+        KR_TOUCH(KR_DEV_GDROM_CALL);
         if (!kr_gdrom_call(c)) log_call("gdrom", c);
         return 1;
     case HLE_GDROM2:
+        KR_TOUCH(KR_DEV_GDROM_CALL);
         log_call("gdrom2", c);
         c->r[0] = 0;
         return 1;
-    case HLE_SYSTEM: system_call(c); return 1;
+    case HLE_SYSTEM: KR_TOUCH(KR_DEV_SYSTEM); system_call(c); return 1;
     }
     return 0;
 }
