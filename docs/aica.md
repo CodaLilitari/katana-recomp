@@ -18,6 +18,8 @@ The runtime accepts aligned, non-overlapping ring and doorbell offsets within RA
 
 Initially observed commands are CD pan `0x36` (`0x7F000036`) and CD volume `0x35` (`0x60600035`). Sofdec digital-audio setup subsequently uses `0x90` (open), `0x30` (loop points), and other requests including `0x91`, `0x96`, `0x97`, `0x9D`, and `0xAC`. Transport completion is implemented for every command; unknown command effects produce bounded diagnostics rather than fabricated responses.
 
+`KR_LOG_AICA=1` makes a runner print every request as it is consumed: `sound request cycle=N` and the entry's four 32-bit words. A game repository can tabulate that to see which commands, channels, formats and values its game sends; OpenDemolition's [sound page](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/sound.md) is one. In Demolition every effect is an open (`0x90`) followed by `0xAD` on the same channel, a request this file does not handle yet.
+
 ## Reset and the sound heap
 
 The host sets bit 0 of physical `0x00702C00`, copies the driver and clears the bit. Writes during reset are ordinary RAM stores. The native implementation recognizes the measured AUDIO64 interface by its doorbell, ring, response and cursor offsets and requires an unset heap word. On release it publishes `0x30040` and clears the 64 cursors. Other layouts do not get this reservation. A new reset or a write to the request, doorbell or position header invalidates the active cursor state.

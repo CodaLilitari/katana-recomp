@@ -7,6 +7,7 @@
 #include "kr/kr.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define AICA_RAM_SIZE       (2u << 20)
@@ -49,6 +50,8 @@ static struct {
     uint8_t cd_volume[2];
     uint8_t cd_pan[2];
 } aica;
+
+static int log_requests;
 
 static uint32_t load32(const uint8_t *p) {
     uint32_t v;
@@ -332,6 +335,11 @@ static void consume_requests(void) {
 
         uint8_t packet[RING_ENTRY_SIZE];
         memcpy(packet, entry, RING_ENTRY_SIZE);
+        if (log_requests) {
+            fprintf(stderr, "katana-recomp: sound request cycle=%llu", (unsigned long long)kr_cycles);
+            for (unsigned i = 0; i < RING_ENTRY_SIZE; i += 4) fprintf(stderr, " %08x", load32(packet + i));
+            fputc('\n', stderr);
+        }
         complete_request(packet);
         entry[0] = 0;
         entry[1] = 0;
@@ -340,6 +348,7 @@ static void consume_requests(void) {
 }
 
 void kr_aica_reset(uint8_t *ram) {
+    log_requests = getenv("KR_LOG_AICA") != NULL;    /* every request the driver is sent, as four words */
     memset(&aica, 0, sizeof aica);
     aica.ram = ram;
     aica.clear_on_doorbell = 1;
