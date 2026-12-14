@@ -104,6 +104,12 @@ def main() -> int:
 
     an = discover(b, [args.base])
     rows, unresolved = survey(an, args.game)
+    if args.tsv:                                   # before the listing, which a closed pipe can cut short
+        with open(args.tsv, "w", encoding="utf-8", newline="\n") as f:
+            f.write("address\tname\tcallers\tfunctions\tcode\tindirect\thardware\n")
+            for r in rows:
+                f.write(f"{r['address']:#010x}\t{names.get(r['address'], '')}\t{r['callers']}\t{r['functions']}\t"
+                        f"{r['code']}\t{r['indirect']}\t{','.join(r['hardware'])}\n")
     with_hw = [r for r in rows if r["hardware"]]
     print(f"{len(rows)} boundary functions called from {args.game[0]:#010x}-{args.game[1]:#010x}; "
           f"{len(with_hw)} reach hardware, {len(rows) - len(with_hw)} do not")
@@ -116,12 +122,6 @@ def main() -> int:
     for r in rows:
         print(f"{r['address']:#010x}  {r['callers']:7d}  {r['functions']:9d}  {r['code']:6d}  {r['indirect']:8d}  "
               f"{','.join(r['hardware']) or '-'}  {names.get(r['address'], '')}")
-    if args.tsv:
-        with open(args.tsv, "w", encoding="utf-8", newline="\n") as f:
-            f.write("address\tname\tcallers\tfunctions\tcode\tindirect\thardware\n")
-            for r in rows:
-                f.write(f"{r['address']:#010x}\t{names.get(r['address'], '')}\t{r['callers']}\t{r['functions']}\t"
-                        f"{r['code']}\t{r['indirect']}\t{','.join(r['hardware'])}\n")
     return 0
 
 

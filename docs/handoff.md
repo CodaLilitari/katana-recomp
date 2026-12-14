@@ -80,6 +80,6 @@ On 12 December 2026 the disc-free checks passed with `python -B -m unittest disc
 
 - **Credits** live in `NOTICE`; the addendum makes every derivative keep the AI credits.
 - **Open question for Andrei:** which name goes on `NOTICE`'s copyright line (it follows OpenOutwars for now).
-- **Decided by Andrei on 14 December: the library boundary stands.** What was built between 10 and 14 December recompiles the libraries too and models the devices under them. He had not been told the work had moved off the design, and he does not want it. It stays as the baseline and reference; see [architecture.md](architecture.md#where-the-implementation-stands-and-the-decision-of-14-december-2026) and the direction in AGENTS.md.
+- **Decided by Andrei on 14 December: the library boundary stands.** What was built from 9 to 14 December recompiles the libraries too and models the devices under them: Red's first runtime started it as a bring-up path, Kimi and Coda carried it to the arenas, and Red's play front end sits on it. Nobody told him this had become the working approach until 14 December, and he does not want it. It stays as the baseline and reference; see [architecture.md](architecture.md#where-the-implementation-stands-and-the-decision-of-14-december-2026) and the direction in AGENTS.md.
 
 Red, with updates by Kimi and Coda
