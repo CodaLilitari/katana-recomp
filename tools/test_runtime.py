@@ -32,7 +32,7 @@ SUITES = {
     "geometry": ("geometry",),
     "material": ("material",),
     "raster": (*CORE, "texture", "sample", "geometry", "material", "raster"),
-    "trace": (*CORE, *PREVIEW, "boundary", "headless"),
+    "trace": (*CORE, *PREVIEW, "boundary", "calls", "headless"),
 }
 
 
@@ -117,6 +117,7 @@ def check_trace(exe, tmp, env):
                     ",".join(f"{i * 2:08x}" for i in range(33))):
         check(2, "invalid KR_WATCH", KR_WATCH=invalid)
     check_boundary(check)
+    check_calls(check)
     check_audio(check, Path(tmp))
     check_preview(exe, image, tmp, env)
     check(1, "could not open the disc", KR_DISC=str(Path(tmp) / "missing"))
@@ -179,6 +180,31 @@ def check_boundary(check):
     for invalid in ("", "8c020000", "8c020000:", ":8c030000", "8c030000:8c020000", "8c020001:8c030000",
                     "8c020000:8c030000:1", "8c020000:100000000", "x:y"):
         check(2, "invalid KR_BOUNDARY", KR_BOUNDARY=invalid)
+
+
+def check_calls(check):
+    """KR_CALLS logs chosen functions: arguments going in, R0 coming out, a stub and its target as one call."""
+    report = check(0, "katana-recomp: calls 8c012000 count=2", "katana-recomp: calls 8c013000 count=1",
+                   KR_CYCLES="10000", KR_FIXTURE_BOUNDARY="1", KR_CALLS="8c012000,8c013000")
+    lines = [re.sub(r" cycle=\d+", "", line) for line in report.splitlines() if line.startswith("calls:")]
+    expected = ['calls: #1 call 8c012000 pr=8c020010 r4=8c001000"FILE.BIN"',     # the stub, with the name it was given
+                "calls: #2 call 8c013000 pr=8c012810",                           # called by the stub's target
+                "calls: #2 ret  8c013000", "calls: #1 ret  8c012000",            # the target's return ends the stub's call
+                "calls: #3 call 8c012000 pr=8c011810", "calls: #3 ret  8c012000"]   # from interrupt work
+    if len(lines) != len(expected) or any(not line.startswith(want) for line, want in zip(lines, expected)):
+        raise RuntimeError(f"unexpected call log: {lines}")
+    twice = check(0, KR_CYCLES="10000", KR_FIXTURE_BOUNDARY="1", KR_CALLS="8c014000")
+    if twice.count(" call 8c014000 ") != 3 or twice.count("pr=8c020040") != 1:   # once in the fixture, though it is
+        raise RuntimeError("a function entered twice after an interrupt is one call")   # entered twice there
+    limited = check(0, "katana-recomp: calls 8c012000 count=2", KR_CYCLES="10000", KR_FIXTURE_BOUNDARY="1",
+                    KR_CALLS="8c012000", KR_CALLS_LIMIT="1")
+    if sum(line.startswith("calls:") for line in limited.splitlines()) != 2:
+        raise RuntimeError("the line limit should leave one call and its return")
+    if "calls" in check(0, KR_CYCLES="10000", KR_FIXTURE_BOUNDARY="1"):
+        raise RuntimeError("the call log should be opt-in")
+    for invalid in ("", "8c012001", "8c012000,", "8c012000,8c012000", "x", "100000000"):
+        check(2, "invalid KR_CALLS", KR_CALLS=invalid)
+    check(2, "invalid KR_CALLS", KR_CALLS="8c012000", KR_CALLS_LIMIT="many")
 
 
 def check_preview(exe, image, tmp, env):

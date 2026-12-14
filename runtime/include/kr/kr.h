@@ -100,11 +100,18 @@ void kr_boundary_resume(uint32_t target, const kr_ctx *c);
 void kr_boundary_add(unsigned device, uint64_t n);
 void kr_boundary_flush(uint32_t pc, unsigned device);
 void kr_boundary_report(void);
+extern int kr_calls_on;
+int kr_calls_configure(const char *list, const char *limit);
+void kr_calls_enter(uint32_t address, const kr_ctx *c);
+void kr_calls_back(uint32_t function, const kr_ctx *c);
+void kr_calls_report(void);
 #define KR_TRACE_ENTRY(a) do { kr_trace_ring[(kr_trace_pos++) & 255u] = (a); \
     if (kr_watch_heads[KR_WATCH_BUCKET(a)]) kr_trace_hit((a), c); \
-    if (kr_boundary_on) kr_boundary_enter((a), c); } while (0)
+    if (kr_boundary_on) kr_boundary_enter((a), c); \
+    if (kr_calls_on) kr_calls_enter((a), c); } while (0)
 /* Emitted where a call returns: execution is back in the function that begins at a. */
-#define KR_BACK(a) do { if (kr_boundary_on) kr_boundary_back((a), c); } while (0)
+#define KR_BACK(a) do { if (kr_boundary_on) kr_boundary_back((a), c); \
+    if (kr_calls_on) kr_calls_back((a), c); } while (0)
 #define KR_TOUCH_N(device, n) do { if (kr_boundary_on) kr_boundary_add((device), (n)); } while (0)
 #else
 #define KR_TRACE_ENTRY(a) ((void)0)

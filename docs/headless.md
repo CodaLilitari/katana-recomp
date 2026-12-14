@@ -139,6 +139,7 @@ Trace builds provide the following controls. They use virtual time for input and
 | `KR_AUDIO` | A new file to write the [mixed sound](aica.md#the-mixer) to: WAV, 16-bit stereo, 44.1 kHz. An existing file is refused. The stop report adds `audio frames=N peak=P fnv64=H`, a digest of the samples. Unset, nothing is mixed. |
 | `KR_AUDIO_RAMP` | With `KR_AUDIO`: a number of samples, 0 to 4410, over which a level, pan or send change on a sounding voice [arrives](aica.md#the-mixer). Unset or 0 is at once, which is what reference digests use. The audio line ends `ramp=N` when it is set. |
 | `KR_CDDA` | A directory of `trackNN.raw` files from [`dcdisc.py audio`](chd.md#audio-tracks), for the disc's music in the mixed sound. Unset, they are looked for beside `disc.toc`; a track without its file is silent. |
+| `KR_CALLS` | Up to 32 function entry addresses, comma-separated. [Logs every call](#logging-calls-to-chosen-functions) of each with its arguments, and what it returned. `KR_CALLS_LIMIT` (default 2000) bounds the lines per address. |
 | `KR_BOUNDARY` | A game's code range as `LOW:HIGH` in hexadecimal, to [profile the library boundary](#profiling-the-library-boundary). |
 | `KR_ABORT_ON_MENU` | When set, stop on a request to return to the console system menu or reset. This is separate from entering a game's menu. |
 
@@ -180,6 +181,19 @@ Device names: `sysinfo`, `romfont`, `flash-call`, `gdrom-call` and `system` are 
 Two things make the attribution exact. Generated code reports each function entry (`KR_ENTER`) and each place a call comes back to (`KR_BACK`, a no-op outside trace builds), so the function being run is always known. And an interrupt counts as lasting from its delivery until execution is back at the interrupted address with the interrupted stack pointer: Katana's system library finishes part of its interrupt work after the return-from-exception, on the interrupted stack, and that work is not the interrupted function's.
 
 [`tools/boundary_profile.py`](../tools/boundary_profile.py) merges the logs of several runs into one table, and with `--static` compares it with the list from `boundary.py`: which listed functions no run called, and which functions runs reached that the static pass could not see through stubs and function pointers. The profile only observes. With `KR_BOUNDARY` unset, a run prints nothing extra.
+
+### Logging calls to chosen functions
+
+The boundary profile says which library functions a game calls. `KR_CALLS` shows what one of them is asked and what it answers, which is what a native replacement has to reproduce:
+
+```text
+calls: #20 call 8c029906 cycle=109745897 pr=8c0bc6f4 r4=8cfff9f4"RESOURCE.TBL" r5=8c0f61cc r6=00000000 r7=8c31a053
+calls: #20 ret  8c029906 cycle=109747281 r0=8c31af94
+```
+
+Each call gets a number, the cycle, the return address and R4 to R7; an argument that points at text is followed by the text. The second line has R0 at the return. Calls are logged whoever makes them, another library included. A function that the logged one jumps on to, with the stack and return address untouched, is part of the same call, so a stub and the function behind it are logged once, under the stub. Past `KR_CALLS_LIMIT` lines for an address its calls are only counted, and the stop report ends with `calls ADDRESS count=N` for each. Do not log a function that is polled in a loop without a small limit: Demolition calls one of its file library's 435 million times.
+
+Like every trace, the log describes a game's code. Keep it local.
 
 ### Exit status
 

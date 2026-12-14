@@ -290,6 +290,7 @@ static void snapshot(const char *reason, int status) {
     kr_trace_devices();
     kr_trace_sq_summary();
     kr_boundary_report();
+    kr_calls_report();
     if (!audio_close() && !status) status = 4;
     if (!status && !kr_capture_report()) status = 4;
     for (unsigned i = 1; i <= watch_count; i++) {
@@ -354,6 +355,11 @@ int main(int argc, char **argv) {
     if (!audio_open(getenv("KR_AUDIO"))) {
         fprintf(stderr, "katana-recomp: invalid KR_AUDIO (a new WAV file to write) or KR_AUDIO_RAMP "
                 "(0 to 4410 samples)\n");
+        return 2;
+    }
+    if (!kr_calls_configure(getenv("KR_CALLS"), getenv("KR_CALLS_LIMIT"))) {
+        fprintf(stderr, "katana-recomp: invalid KR_CALLS (up to 32 unique even addresses, 8 hex digits each) "
+                "or KR_CALLS_LIMIT\n");
         return 2;
     }
     if (!kr_boundary_configure(getenv("KR_BOUNDARY"))) {
