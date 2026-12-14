@@ -142,6 +142,13 @@ def check_audio(check, tmp):
     if data != header + bytes(4 * frames):
         raise RuntimeError("the WAV file is not 16-bit stereo silence of the reported length")
     check(2, "invalid KR_AUDIO", KR_AUDIO=str(wav))                 # never overwrite
+    ramped = check(0, " ramp=88\n", KR_CYCLES="100000", KR_AUDIO=str(tmp / "ramped.wav"), KR_AUDIO_RAMP="88")
+    if f"peak=0 fnv64={digest:016x} ramp=88\n" not in ramped:      # silence is silence at any ramp
+        raise RuntimeError(f"unexpected audio report with a ramp: {ramped}")
+    for bad in ("", "x", "88 ", "4411", "-1"):
+        check(2, "KR_AUDIO_RAMP", KR_AUDIO=str(tmp / "refused.wav"), KR_AUDIO_RAMP=bad)
+    if (tmp / "refused.wav").exists():
+        raise RuntimeError("a refused ramp setting still created the WAV file")
     check(2, "invalid KR_AUDIO", KR_AUDIO="")
     check(2, "invalid KR_AUDIO", KR_AUDIO=str(tmp / "missing" / "sound.wav"))
     if "audio frames" in check(0, KR_CYCLES="10000"):

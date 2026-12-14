@@ -40,6 +40,8 @@ typedef struct {
     uint8_t next_level, next_pan, next_send;     /* as the next key-on will set them */
     uint32_t release;                /* output samples left of a release, 0 when held */
     int32_t gain_l, gain_r;          /* Q15 */
+    int32_t from_l, from_r;          /* where a ramp to gain_l and gain_r started */
+    uint32_t ramp_left, ramp_total;  /* output samples of that ramp still to come, and its length */
 } voice;
 
 static voice voices[KR_MIXER_VOICES];
@@ -51,6 +53,7 @@ static uint64_t rendered;
 static int32_t level_gain[256];      /* Q15 */
 static kr_mixer_cd_source cd_source;
 static void *cd_user;
+static unsigned ramp;                /* 0: a level, pan or send change is heard at once */
 static uint8_t cd_send[2], cd_pans[2];
 static int32_t cd_gain[2][2];        /* Q15: [disc channel][output side] */
 
@@ -82,9 +85,23 @@ static void pan_gain(unsigned pan, int64_t gain, int32_t *left, int32_t *right) 
     *right = (int32_t)((gain * r) >> 15);
 }
 
+/* The gain a voice last sounded at: part of the way from where a ramp started to its target. */
+static int32_t ramped(int32_t from, int32_t to, const voice *v) {
+    return v->ramp_left ? to + (int32_t)((int64_t)(from - to) * v->ramp_left / v->ramp_total) : to;
+}
+
 static void set_gain(voice *v) {
+    int32_t was_l = v->gain_l, was_r = v->gain_r;
+    int32_t now_l = ramped(v->from_l, was_l, v), now_r = ramped(v->from_r, was_r, v);
     int64_t gain = ((int64_t)level_gain[v->level] * step_gain[v->send & 15u]) >> 15;
     pan_gain(v->pan, gain, &v->gain_l, &v->gain_r);
+    if (v->gain_l == was_l && v->gain_r == was_r) return;      /* the same setting again: let a ramp finish */
+    v->ramp_left = 0;
+    if (ramp && v->playing) {                                  /* from what is heard now, not from the old target */
+        v->from_l = now_l;
+        v->from_r = now_r;
+        v->ramp_left = v->ramp_total = ramp;
+    }
 }
 
 static void set_cd_gain(void) {
@@ -135,6 +152,10 @@ void kr_mixer_cd_pan(unsigned left, unsigned right) {
     cd_pans[0] = (uint8_t)(left & 31u);
     cd_pans[1] = (uint8_t)(right & 31u);
     set_cd_gain();
+}
+
+void kr_mixer_set_ramp(unsigned frames) {
+    ramp = frames > KR_MIXER_RATE / 10u ? KR_MIXER_RATE / 10u : frames;
 }
 
 void kr_mixer_set_sink(kr_mixer_sink out, void *user) {
@@ -270,6 +291,7 @@ void kr_mixer_key_on(unsigned index, int loop) {
     v->pan = v->next_pan;
     v->send = v->next_send;
     set_gain(v);
+    v->ramp_left = 0;                               /* a start is not a change: it begins at its own gain */
     v->playing = v->ending = 0;
     v->release = 0;
     if (!v->live.length || v->live.start >= v->live.end) return;
@@ -305,6 +327,11 @@ static void mix(voice *v, int32_t *out, unsigned count) {
     for (unsigned i = 0; i < count && v->playing; i++) {
         int32_t sample = v->s0 + (int32_t)(((int64_t)(v->s1 - v->s0) * (int32_t)v->phase) >> PHASE_BITS);
         int32_t left = v->gain_l, right = v->gain_r;
+        if (v->ramp_left) {
+            v->ramp_left--;
+            left = ramped(v->from_l, left, v);
+            right = ramped(v->from_r, right, v);
+        }
         if (v->release) {
             left = (int32_t)((int64_t)left * v->release / RELEASE);
             right = (int32_t)((int64_t)right * v->release / RELEASE);

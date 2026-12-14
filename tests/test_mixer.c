@@ -321,8 +321,65 @@ static void disc_input(void) {
     assert(disc_asked == 1);
 }
 
+/* The optional ramp: a level, pan or send change arrives in a straight line over N samples. */
+static void ramps(void) {
+    start();
+    for (int i = 0; i < 4; i++) put16(0x300 + 2 * i, 10000);
+    kr_mixer_open(2, 0x300, 8, KR_MIXER_PCM16, 0);
+    kr_mixer_set_ramp(4);
+    kr_mixer_send(2, 14);                           /* before the start: no ramp, a start begins at its gain */
+    kr_mixer_key_on(2, 1);
+    run(2);
+    assert(out[0] == 7079 && out[1] == 7079 && out[2] == 7079);     /* 23198 / 32768 of 10000 */
+    kr_mixer_send(2, 15);                           /* 23198 to 32768 in four samples */
+    run(5);
+    int up[5] = {7809, 8539, 9270, 10000, 10000};   /* gains 25591, 27983, 30376, 32768: steps round towards the target */
+    for (unsigned i = 0; i < 5; i++) assert(out[2 * i] == up[i] && out[2 * i + 1] == up[i]);
+    kr_mixer_send(2, 15);                           /* the same setting again changes nothing */
+    run(1);
+    assert(out[0] == 10000);
+
+    /* A change in the middle of a ramp starts from what is heard, not from the old target. */
+    kr_mixer_send(2, 14);                           /* 32768 towards 23198 */
+    run(2);
+    assert(out[0] == 9269 && out[2] == 8539);       /* gains 30375 and 27983 */
+    kr_mixer_send(2, 14);                           /* sent again mid-ramp, as a game does every frame */
+    kr_mixer_send(2, 15);                           /* back up: from 27983 to 32768 */
+    run(4);
+    int back[4] = {8905, 9270, 9635, 10000};        /* gains 29180, 30376, 31572, 32768 */
+    for (unsigned i = 0; i < 4; i++) assert(out[2 * i] == back[i]);
+
+    /* Pan moves each side by itself: hard left takes the right side to nothing in four samples. */
+    kr_mixer_pan(2, 0x1F);
+    run(5);
+    int right[5] = {7500, 5000, 2500, 0, 0};
+    for (unsigned i = 0; i < 5; i++) assert(out[2 * i] == 10000 && out[2 * i + 1] == right[i]);
+
+    /* A new start while a ramp is running begins at its own gain. */
+    kr_mixer_pan(2, 0x10);
+    run(1);
+    assert(out[1] == 2500);
+    kr_mixer_key_on(2, 1);
+    run(1);
+    assert(out[0] == 10000 && out[1] == 10000);
+
+    /* Off again: at once. And a reset keeps the setting but forgets every ramp. */
+    kr_mixer_set_ramp(0);
+    kr_mixer_send(2, 14);
+    run(1);
+    assert(out[0] == 7079);
+    kr_mixer_set_ramp(1000000);                     /* held to a tenth of a second: 4,410 samples */
+    kr_mixer_send(2, 15);
+    run(4000);
+    assert(out[0] == 7080 && out[2 * 3999] < 10000);
+    run(410);
+    assert(out[2 * 408] == 9999 && out[2 * 409] == 10000);
+    kr_mixer_set_ramp(0);
+}
+
 int main(void) {
     disc_input();
+    ramps();
     pcm16_plays_once_at_full_level();
     level_pan_and_send();
     settings_wait_for_the_key();

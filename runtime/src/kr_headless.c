@@ -212,6 +212,7 @@ static uint64_t monotonic_ms(void) {
 static FILE *audio_file;
 static uint64_t audio_frames, audio_hash = 14695981039346656037ull;
 static int audio_peak, audio_failed;
+static unsigned audio_ramp;
 
 static void audio_sink(const int16_t *frames, unsigned count, void *user) {
     uint8_t bytes[4u * 512u];
@@ -254,8 +255,16 @@ static int audio_header(void) {
 
 static int audio_open(const char *path) {
     if (!path) return 1;
+    const char *text = getenv("KR_AUDIO_RAMP");         /* samples; not for reference digests */
+    if (text) {                                         /* checked before any file is made */
+        char *end;
+        unsigned long frames = strtoul(text, &end, 10);
+        if (*text < '0' || *text > '9' || *end || frames > KR_MIXER_RATE / 10u) return 0;
+        audio_ramp = (unsigned)frames;
+    }
     audio_file = *path ? fopen(path, "wbx") : NULL;     /* a new file: never overwrite */
     if (!audio_file || !audio_header()) return 0;
+    kr_mixer_set_ramp(audio_ramp);
     kr_mixer_set_sink(audio_sink, NULL);
     return 1;
 }
@@ -267,8 +276,10 @@ static int audio_close(void) {
     if (fclose(audio_file) != 0) ok = 0;
     audio_file = NULL;
     kr_mixer_set_sink(NULL, NULL);
-    fprintf(stderr, "katana-recomp: audio frames=%llu peak=%d fnv64=%016llx%s\n", (unsigned long long)audio_frames,
-            audio_peak, (unsigned long long)audio_hash, ok ? "" : " error=write");
+    char ramped[32] = "";
+    if (audio_ramp) snprintf(ramped, sizeof ramped, " ramp=%u", audio_ramp);
+    fprintf(stderr, "katana-recomp: audio frames=%llu peak=%d fnv64=%016llx%s%s\n", (unsigned long long)audio_frames,
+            audio_peak, (unsigned long long)audio_hash, ramped, ok ? "" : " error=write");
     return ok;
 }
 
@@ -341,7 +352,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (!audio_open(getenv("KR_AUDIO"))) {
-        fprintf(stderr, "katana-recomp: invalid KR_AUDIO (a new WAV file to write)\n");
+        fprintf(stderr, "katana-recomp: invalid KR_AUDIO (a new WAV file to write) or KR_AUDIO_RAMP "
+                "(0 to 4410 samples)\n");
         return 2;
     }
     if (!kr_boundary_configure(getenv("KR_BOUNDARY"))) {

@@ -37,6 +37,13 @@ void kr_mixer_reset(const uint8_t *memory, uint32_t size);
 void kr_mixer_set_sink(kr_mixer_sink sink, void *user);
 int kr_mixer_active(void);
 
+/* How many output samples a level, pan or send change on a sounding voice takes to arrive,
+ * in a straight line from what is heard to the new setting. 0, the default, is at once,
+ * which is what the requests say and what reference digests are made with: a large step
+ * in the middle of a waveform then clicks. At most a tenth of a second. A start is never
+ * ramped, and the setting survives kr_mixer_reset. */
+void kr_mixer_set_ramp(unsigned frames);
+
 /* Settings that take effect at the next key-on. `offset` is into sound memory, `bytes`
  * the sample's size; the loop is [start, end) in samples and starts as the whole sample.
  * `pitch` is octave (signed, bits 14-11) and fraction (bits 9-0): 0 is 44.1 kHz. */

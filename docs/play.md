@@ -84,6 +84,7 @@ The mixer's samples go to SDL3's default playback device. `--mute` switches that
 
 The game and the device run on different clocks, so a cushion is kept between them: 40 ms plus one of the device's own pieces, and at least 60 ms.
 
+- **`--ramp MS`** softens level and pan changes on a sounding voice over that many milliseconds (0 to 20). The default is 0: [at once, as the game asks](aica.md#the-mixer), clicks included.
 - **Once a frame the stream's speed is nudged**, in proportion to how far the smoothed queue is from that target and never by more than 1%. That absorbs the difference between the two clocks, and a display a little off 60 Hz.
 - **A stream that has run dry** (the first sound, or the game stalled) starts again behind a cushion of silence. The test is "nothing to hand over", because a stream that converts the sample rate keeps a few samples back and never reports an empty queue.
 - **More than 300 ms queued is dropped.** Fast-forward (Tab) is silent.

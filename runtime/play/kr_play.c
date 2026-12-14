@@ -12,6 +12,8 @@
  *     --cdda DIR             the disc's audio tracks, as tools/dcdisc.py audio writes them
  *                            (default: KR_CDDA, then the --disc directory); without them
  *                            the music is silent
+ *     --ramp MS              level and pan changes on a sounding voice arrive over MS
+ *                            milliseconds (0 to 20, default 0: at once, as the game asks)
  *
  * Options for tests and measurements:
  *     --no-vsync             do not wait for the display when showing a frame
@@ -59,6 +61,7 @@ static kr_ctx ctx;
 static SDL_Window *window;
 static SDL_Gamepad *pad;
 static int unthrottled, fullscreen, vsync = 1, mute;
+static unsigned ramp_frames;
 static SDL_AudioStream *audio;
 static struct { unsigned starts, drops; int least, most; float slowest, fastest; } audio_stats =
     {0, 0, 1 << 30, 0, 1.0f, 1.0f};
@@ -287,6 +290,9 @@ static void open_audio(void) {
     audio_log = getenv("KR_LOG_SOUND") != NULL;
     fprintf(stderr, "katana-recomp: sound: %s, %d Hz in pieces of %d ms, %d ms kept queued\n",
             SDL_GetCurrentAudioDriver(), device.freq, piece_ms, target_ms);
+    if (ramp_frames)
+        fprintf(stderr, "katana-recomp: sound: level and pan changes ramp over %u samples\n", ramp_frames);
+    kr_mixer_set_ramp(ramp_frames);
     kr_mixer_set_sink(on_audio, NULL);
 }
 
@@ -357,12 +363,13 @@ static void *load_gl(const char *name) {
 
 static int usage(const char *program) {
     fprintf(stderr,
-            "usage: %s 1ST_READ.BIN --disc TRACKS [--cdda AUDIO] [--scale N] [--fullscreen]\n"
-            "       [--no-vsync] [--mute] [--unthrottled] [--frames N] [--shot REQUEST=FILE.ppm]\n"
-            "       [--probe X,Y] [--load-address ADDR]\n"
+            "usage: %s 1ST_READ.BIN --disc TRACKS [--cdda AUDIO] [--ramp MS] [--scale N]\n"
+            "       [--fullscreen] [--no-vsync] [--mute] [--unthrottled] [--frames N]\n"
+            "       [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
             "AUDIO holds the disc's music as written by tools/dcdisc.py audio (default: KR_CDDA,\n"
-            "then TRACKS). Without it the music is silent.\n"
+            "then TRACKS). Without it the music is silent. --ramp softens level and pan changes\n"
+            "on a sounding voice over MS milliseconds (0 to 20; default 0, as the game asks).\n"
             "Keys: arrows or WASD steer, J K U I = A B X Y, Q E = triggers, Enter = Start,\n"
             "      Tab = fast forward, F11 = full screen, F12 = save the frame, Esc = quit.\n",
             program);
@@ -381,6 +388,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--mute")) mute = 1;
         else if (!strcmp(a, "--disc") && value) { disc = value; i++; }
         else if (!strcmp(a, "--cdda") && value) { kr_disc_cdda(value); i++; }
+        else if (!strcmp(a, "--ramp") && value) {
+            char *end;
+            double ms = strtod(value, &end);
+            if (!*value || *end || !(ms >= 0.0 && ms <= 20.0)) return usage(argv[0]);
+            ramp_frames = (unsigned)(ms * KR_MIXER_RATE / 1000.0 + 0.5);
+            i++;
+        }
         else if (!strcmp(a, "--scale") && value) { scale = (unsigned)strtoul(value, NULL, 10); i++; }
         else if (!strcmp(a, "--frames") && value) { frame_limit = strtoull(value, NULL, 10); i++; }
         else if (!strcmp(a, "--load-address") && value) { base = (uint32_t)strtoul(value, NULL, 0); i++; }
