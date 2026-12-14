@@ -80,7 +80,8 @@ For a game, `--shot REQUEST=FILE.ppm` saves the frame drawn for a given render r
 
 ## Not done yet
 
-- **Sound:** a mixer for the sound driver's voices ([aica.md](aica.md) already tracks them) and CD audio from the disc's audio tracks.
+- **Sound.** It arrives with the native sound library and ADX replacements ([roadmap](roadmap.md), phase 4), not as a mixer on the baseline's sound model.
+- **Everything under the library boundary.** This front end runs on the baseline: recompiled libraries over device models. [The design](architecture.md#where-the-implementation-stands-and-the-decision-of-14-december-2026) replaces those family by family; the window, input, pacing and the tile-accelerator translator carry over.
 - **Presentation detail:** frames are shown when rendered rather than when the game flips the display address.
 - **Input:** rebinding, more than one controller, memory-unit saves.
 - **A live GPU check on Windows and on hardware drivers.** The measurements above are from Mesa's software renderer.

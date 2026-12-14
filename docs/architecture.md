@@ -49,19 +49,25 @@ Some game code skips the libraries: writing tile-accelerator lists through the s
 - A scanner lists every direct hardware access by function and separates library code from game code, so each game knows its fallback surface before work starts.
 - Each fallback is documented with the game code that needs it and kept as small as possible.
 
-### Where the implementation stands
+### Where the implementation stands, and the decision of 14 December 2026
 
-As of December 2026 no library is replaced yet. Every function in the boot executable is recompiled, SDK libraries included, and the runtime answers at the next boundary down, where the libraries meet the machine. That boundary is modelled by protocol, not by chip:
+As of December 2026 no library is replaced yet. Every function in the boot executable is recompiled, SDK libraries included, and the runtime answers at the next boundary down, where the libraries meet the machine:
 
 | Library family | What the runtime answers today |
 | --- | --- |
 | Kamui2 graphics, and the game's own tile-accelerator output | The parameter stream, region array and texture memory at each render request, drawn on the GPU by the [play front end](play.md) or on the CPU by the preview |
-| Shinobi sound | The sound driver's request ring and playback cursors ([aica.md](aica.md)). No ARM code runs. Nothing is mixed yet |
+| Shinobi sound | The sound driver's request ring and playback cursors ([aica.md](aica.md)). No ARM code runs. Nothing is mixed |
 | Shinobi GD-ROM file system, CRI ADX and Sofdec streaming | The boot ROM's GD-ROM commands, from track files ([gdrom.md](gdrom.md)) |
 | Shinobi peripherals | Maple frames for one controller ([maple.md](maple.md)) |
 | Shinobi system and timing | Interrupts, the timer unit and vertical blank on a virtual clock |
 
-This is how the recompiled ports of other consoles work, and it reached Demolition's arenas quickly. It gives up some of what section 2 promised: library code still runs through its hardware-shaped paths (Sofdec decodes MPEG in recompiled SH-4 code and hands frames to a YUV converter model), and features hook in at the protocol level (textures are replaced by hashing texture memory, not by intercepting a Kamui2 load call). Replacing a library natively remains possible one family at a time, using the running system as the reference, wherever it buys a feature or removes a hardware model.
+That carried Demolition to its arenas in days, and it is a model of the machine under recompiled code: the thing this project set out not to be. **Andrei decided on 14 December 2026 that the design above stands.** What exists is the baseline and the reference, not the destination:
+
+- **A boundary function is replaced when hardware stands behind it.** `tools/boundary.py` lists every library function a game's code calls and the hardware blocks reachable from each. Those with hardware behind them get native replacements, family by family, and each family that is finished retires the device model under it.
+- **Pure library code can stay recompiled.** The C library, maths and libgcc helpers touch no hardware. Running them recompiled is the same as running the game's own code recompiled.
+- **The tile-accelerator translator stays**, for the lists a game's own code sends through the store queues. That is the fallback of section 3, used for what it was meant for.
+- **The baseline is how replacements are checked.** A native replacement must leave the game doing the same thing: the same files read, the same frames drawn, the same positions frame by frame. The headless cases and the frame comparisons exist for that. They compare behaviour; cycle counts will change and are not the measure.
+- **No new device modelling**, and no deepening of the models that exist, except where a game's own code touches the hardware or where a fault in the baseline blocks its use as a reference.
 
 ### Offline graphics diagnostics
 

@@ -41,9 +41,20 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 - [ ] Headless mode with tracing, frame stepping and state queries, for tests and agents (cycle stops, entry counts, device counters and timed input now work, see [headless builds](headless.md))
 - [ ] Save states at frame boundaries; determinism checks
 
-## Phase 4: library replacements
+## Phase 4: library replacements (the active phase since 14 December 2026)
 
-In the order a game needs them to reach its menus, then gameplay: system and timing, GD-ROM file system, peripherals, Kamui2 graphics, sound and ADX, backup (VMU), Sofdec. Each gets its `docs/libraries/` page and tests.
+Phases 3 and 5 produced a baseline in which the libraries run recompiled over device models. [The design stands](architecture.md#where-the-implementation-stands-and-the-decision-of-14-december-2026): each family below gets native replacements at the boundary game code calls, checked against the baseline, and retires the device model under it. Each gets its `docs/libraries/` page and tests.
+
+- [x] List a game's library boundary with the hardware behind each function (`tools/boundary.py`)
+- [ ] Run-time boundary profile: calls, arguments and devices reached per boundary function
+- [ ] `runtime/lib/`, calling-convention helpers, per-game overrides, and a with-and-without comparison of game-visible behaviour
+- [ ] GD-ROM file system and ADXF: native reads from the disc image (retires the drive-command model)
+- [ ] Peripherals: native controller state (retires the Maple model)
+- [ ] Sound library and ADX: native mixer, CD audio from the disc's audio tracks (retires the sound request-ring model)
+- [ ] Sofdec: native MPEG-1 video with ADX audio (retires the YUV converter model)
+- [ ] Kamui2: textures and render control (retires most PowerVR2 register handling; the tile-accelerator translator stays for game-built lists)
+- [ ] System and timing: runtime-owned frames (retires the timer unit and interrupt delivery)
+- [ ] Backup: memory-unit saves as files
 
 ## Phase 5: hardware fallback
 
@@ -60,7 +71,7 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 
 ## Phase 6: platform features
 
-- **Sound:** a mixer for the sound driver's voices and CD audio from the disc's audio tracks
+- Sound arrives with the sound library replacement in phase 4, not as a mixer on the baseline's device model
 - Keyboard and mouse as first-class input, with rebinding (fixed keyboard and controller bindings exist in the [play front end](play.md))
 - Texture dump and replacement by hash (HD texture packs)
 - Resolution (an internal scale factor exists), widescreen and frame-pacing hooks

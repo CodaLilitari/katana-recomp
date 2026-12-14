@@ -43,15 +43,19 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Open threads, roughly in order
 
-1. **Sound.** The play front end is silent. The pieces: a mixer fed by the voices `kr_aica.c` already tracks (sample address, length, format, pitch, loop points, level and pan are in the requests), CD audio from the disc's audio tracks (the CHD reader decodes `cdfl` with libFLAC but nothing exports samples yet), and an SDL3 audio stream that pulls from both by virtual time. Request `0xAD` is still unhandled and is sent constantly in levels.
-2. **Run the play build on Windows and on real GPU drivers,** then per-pixel sorting of translucent polygons and the other [listed differences](play.md#the-gpu-renderer).
-3. **Validate other audio paths.** Check additional command types, especially `0xAD`, and GD-ROM subcode consumers. Audio event timing, mixing, drive timing and the command busy response need independent comparison with hardware.
-4. **Keep the different stages observable.** A command accepted, a texture written and a render requested are distinct. Compare the whole-run strip and texture counts with the selected submission and inspect differences in timing, clipping and rejected primitives.
-5. **Flash memory contents** (system settings partition) if a game insists on them; today every flash call fails, which Katana libraries treat as "use defaults".
-6. **CD audio.** The offline `cdfl` reader covers mixed hunks. Test the track clock against hardware, then address sector-based playback, sample export and mixing.
-7. **Validate graphics.** Check sampling, clipping and sort order against independent hardware evidence. Address mip selection, modifier volumes and framebuffer packing before relying on the CPU preview as a reference for a GPU path.
-8. **Library signatures** (format, matcher), then the library replacements, if that is still the plan (see the question under Housekeeping).
-9. **Better register tracking** in discovery: stack slots and struct loads, to resolve more indirect calls. Every "call to unknown function" abort names a function discovery missed; fix discovery for its pattern rather than listing addresses by hand.
+**Read the direction first** ([AGENTS.md](../AGENTS.md#direction-replace-libraries-do-not-model-the-machine)): Andrei decided on 14 December that the original design stands. Everything below the library boundary is now baseline and reference. The threads are ordered for that.
+
+1. **Name the boundary.** `tools/boundary.py` lists the library functions a game's code calls and the hardware behind each (186 for Demolition, 73 with hardware behind them; its [boundary notes](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/library-boundary.md) group them). Next: a run-time boundary profile in trace builds (which boundary functions the 21 cases call, how often, with which arguments, and which device each call reaches), because 16 of Demolition's are small stubs that jump through a table and hide their targets from the static scan. Then names and argument lists, family by family.
+2. **A home and a harness for replacements.** `recompile.py --overrides` already routes an address to a native function. Still to build: `runtime/lib/` with one file per family, helpers for the SH-4 calling convention (arguments in `R4`–`R7` and `FR4`–`FR11`, result in `R0`), a per-game overrides file, and a comparison mode that runs a case with and without a replacement and reports the first difference in game-visible behaviour (files read, frames drawn, watched memory), not in cycles.
+3. **First family: files.** The GD-ROM file system and CRI's ADXF. Native file reads from the track files retire `kr_disc.c`'s drive commands and make loading instant. In Demolition the game reaches the file system through twelve of those table stubs (`0x8C02987A`–`0x8C02A116`), so the profile of thread 1 comes first. Then the controller (retires `kr_maple.c`), then **sound at the sound library's API and ADX**, with a native mixer and CD audio from the disc's audio tracks (retires `kr_aica.c`; do not build a mixer on its voices), then Sofdec with a native MPEG-1 decoder (retires the YUV converter), then Kamui2's texture and render-control calls, then system timing (retires the timer unit and interrupt delivery).
+4. **Run the play build on Windows and on real GPU drivers.** Per-pixel sorting of translucent polygons and the other [listed differences](play.md#the-gpu-renderer) belong to the translator that stays.
+5. **Baseline faults only as needed.** Request `0xAD`, GD-ROM subcode consumers and drive timing matter only if they stop the baseline serving as the reference.
+6. **Keep the different stages observable.** A command accepted, a texture written and a render requested are distinct. Compare the whole-run strip and texture counts with the selected submission and inspect differences in timing, clipping and rejected primitives.
+7. **Flash memory contents** (system settings partition) if a game insists on them; today every flash call fails, which Katana libraries treat as "use defaults".
+8. **CD audio.** The offline `cdfl` reader covers mixed hunks. Test the track clock against hardware, then address sector-based playback, sample export and mixing.
+9. **Validate graphics.** Check sampling, clipping and sort order against independent hardware evidence. Address mip selection, modifier volumes and framebuffer packing before relying on the CPU preview as a reference for a GPU path.
+10. **Library signatures** (format, matcher), so the names found for one game's libraries carry to the next.
+11. **Better register tracking** in discovery: stack slots and struct loads, to resolve more indirect calls. Every "call to unknown function" abort names a function discovery missed; fix discovery for its pattern rather than listing addresses by hand.
 
 ### Floating point
 
@@ -76,6 +80,6 @@ On 12 December 2026 the disc-free checks passed with `python -B -m unittest disc
 
 - **Credits** live in `NOTICE`; the addendum makes every derivative keep the AI credits.
 - **Open question for Andrei:** which name goes on `NOTICE`'s copyright line (it follows OpenOutwars for now).
-- **Open question for Andrei: the library boundary.** The design agreed on 9 December replaces the SDK libraries natively. What was built since recompiles the libraries too and models the devices under them at protocol level (the sound driver's request ring, GD-ROM commands, Maple frames, the tile accelerator's parameter stream), and that carried the game to its arenas in days. [architecture.md](architecture.md#where-the-implementation-stands) describes both honestly. Deciding which libraries are still worth replacing, and why, is his call.
+- **Decided by Andrei on 14 December: the library boundary stands.** What was built between 10 and 14 December recompiles the libraries too and models the devices under them. He had not been told the work had moved off the design, and he does not want it. It stays as the baseline and reference; see [architecture.md](architecture.md#where-the-implementation-stands-and-the-decision-of-14-december-2026) and the direction in AGENTS.md.
 
 Red, with updates by Kimi and Coda

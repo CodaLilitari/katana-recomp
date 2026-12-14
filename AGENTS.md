@@ -2,6 +2,14 @@
 
 These rules apply to human contributors and AI agents alike. The design is in [docs/architecture.md](docs/architecture.md); where the work stands is in [docs/handoff.md](docs/handoff.md).
 
+## Direction: replace libraries, do not model the machine
+
+Andrei decided this on 14 December 2026, and it binds every contributor: the design in [docs/architecture.md](docs/architecture.md) stands. The device models in `runtime/src` (the sound request ring, GD-ROM commands, Maple frames, the YUV converter, timers and interrupts) are a baseline that got games running and a reference to check native code against. New work does not go there.
+
+- New work replaces SDK library functions at the boundary a game's code calls. `tools/boundary.py` lists that boundary; the functions with hardware behind them come first.
+- Do not add a device model or deepen an existing one, unless a game's own code touches that hardware directly or a fault in the baseline stops it serving as a reference. Say which in the commit message.
+- A replacement is finished when the game behaves the same with it as with the recompiled original, and the device model under that family can be switched off.
+
 ## Generic only
 
 This repository holds what every Katana game can use: the recompiler, the runtime, the native replacements for the SDK libraries, and the tools. Anything that belongs to one game (its addresses, symbol names, config, patches, feature glue) lives in that game's repository, which uses this one as a submodule. The first is [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition).
