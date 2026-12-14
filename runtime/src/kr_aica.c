@@ -231,6 +231,31 @@ static void disarm(voice *v) {
     v->marker = 0;
 }
 
+/* The driver's play: optional loop points in one word (start in the low half, end in the
+ * high half), the loop flag as given, and the voice from its first sample. */
+static void play_voice(voice *v, uint32_t points, int loop) {
+    if (!v->length) return;
+    disarm(v);
+    uint32_t start = points & 0xFFFFu, end = points >> 16;
+    if (points && start < end && end <= v->length) {
+        v->start = start;
+        v->end = end;
+    }
+    v->loop = loop != 0;
+    v->tick = audio_tick();
+    v->position = v->phase = 0;
+    v->playing = 1;
+}
+
+/* Ask for one event when a playing voice reaches a position. */
+static void arm_marker(voice *v, unsigned channel, uint32_t marker) {
+    if (!aica.responses || !v->playing || marker <= v->start || marker > v->end) return;
+    advance(v);
+    if (!v->playing) return;
+    v->marker = marker;
+    aica.armed |= UINT64_C(1) << channel;
+}
+
 static void key_mask(const uint8_t *packet, int play) {
     uint64_t mask = (uint64_t)load32(packet + 4) << 32 | load32(packet + 8);
     for (unsigned i = 0; i < CHANNELS; i++, mask >>= 1) {
@@ -297,6 +322,13 @@ static void mix_request(uint16_t command, const uint8_t packet[RING_ENTRY_SIZE])
     case 0x96: kr_mixer_level(channel, packet[3]); break;
     case 0x97: kr_mixer_pan(channel, driver_pan(packet[3])); break;
     case 0xAC: kr_mixer_pitch(channel, load32(packet + 8), load32(packet + 4)); break;
+    case 0x93: {                       /* play one channel */
+        uint32_t loop = load32(packet + 12);
+        if (loop) kr_mixer_loop_points(channel, loop & 0xFFFFu, loop >> 16);
+        kr_mixer_key_on(channel, load32(packet + 8) & 1u);
+        break;
+    }
+    case 0x95: kr_mixer_send(channel, packet[5]); break;    /* the direct send; bytes 3 and 4 feed an effect bus that is not modelled */
     case 0xAD: {                       /* level, pan, send, loop points and key-on in one request */
         uint32_t loop = load32(packet + 12);
         kr_mixer_level(channel, packet[3]);
@@ -340,17 +372,24 @@ static void complete_request(const uint8_t packet[RING_ENTRY_SIZE]) {
     case 0x91:                         /* close */
         if (v) { disarm(v); memset(v, 0, sizeof *v); }
         break;
-    case 0x92: {                       /* request one position event */
-        uint32_t marker = load32(packet + 4);
-        if (v && aica.responses && v->playing && marker > v->start && marker <= v->end) {
-            advance(v);
-            if (v->playing) {
-                v->marker = marker;
-                aica.armed |= UINT64_C(1) << packet[2];
-            }
+    case 0x92:                         /* request one position event */
+        if (v) arm_marker(v, packet[2], load32(packet + 4));
+        break;
+    case 0x93:                         /* play: word 2 bit 0 loops, word 3 may carry loop points */
+        if (v) play_voice(v, load32(packet + 12), load32(packet + 8) & 1u);
+        break;
+    case 0xAD:                         /* start an effect: level, pan and send, then that play */
+        if (v) {                       /* looping when word 3 is set, and an event if asked for */
+            uint32_t points = load32(packet + 12), marker = load32(packet + 8) & 0xFFFFu;
+            play_voice(v, points, points != 0);
+            if (marker) arm_marker(v, packet[2], marker);
+        }
+        if ((packet[6] | packet[7]) && aica.unknown_diagnostics < UNKNOWN_DIAG_LIMIT) {
+            aica.unknown_diagnostics++;    /* the driver would bend the pitch of this one play */
+            fprintf(stderr, "katana-recomp: AICA request 00ad with a pitch offset %02x%02x is not handled\n",
+                    packet[6], packet[7]);
         }
         break;
-    }
     case 0x94:                         /* stop one channel */
         if (v) {
             advance(v);
@@ -379,7 +418,7 @@ static void complete_request(const uint8_t packet[RING_ENTRY_SIZE]) {
         key_mask(packet, command == 0x9C);
         break;
     case 0x3E:                         /* setup */
-    case 0x96: case 0x97:              /* level and pan do not affect position */
+    case 0x95: case 0x96: case 0x97:   /* sends, level and pan do not affect position */
         break;
     default:
         /* Unknown requests still complete at the transport layer. Bound diagnostics

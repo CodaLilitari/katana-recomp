@@ -388,6 +388,83 @@ static void test_stream_markers(void) {
     assert(!kr_aica_irq());
 }
 
+/* An effect as Demolition starts one: open a compressed sample, then request 0xAD with a
+ * level, a pan, an event ten samples before the end and no loop. 10,888 bytes are 21,776
+ * samples, and pitch 0x7800 is 22,050 Hz. */
+static void test_effect_start(void) {
+    const uint32_t samples = 21776u, marker = samples - 10u;
+    boot_audio64();
+    kr_aica_enable(0x20);
+    send_packet(0x3C0600ADu, 16, 0x000F0000u | marker, 0);       /* not opened: nothing to play */
+    kr_cycles = KR_CPU_HZ;
+    kr_aica_poll();
+    assert(position(6) == 0 && !kr_aica_pending());
+
+    send_packet(0x00060090u, 0x36A28u, 0x2A88u, 0x00007802u);
+    kr_cycles += KR_CPU_HZ;
+    kr_aica_poll();
+    assert(position(6) == 0);                                    /* opened is not playing */
+    uint64_t start = kr_cycles;
+    send_packet(0x3C0600ADu, 16, 0x000F0000u | marker, 0);
+    assert(position(6) == 0);
+    kr_cycles = start + KR_CPU_HZ / 2u;
+    kr_aica_poll();
+    assert(position(6) == 11025 && !kr_aica_pending());
+    kr_cycles = start + (KR_CPU_HZ * (uint64_t)marker - 1u) / 22050u;
+    kr_aica_poll();
+    assert(position(6) == marker - 1u && !kr_aica_pending());
+    kr_cycles++;
+    kr_aica_poll();                                              /* the event the game asked for */
+    assert(position(6) == marker && kr_aica_irq());
+    assert(get32(IF_RESPONSE) == 0xBEDu && ram[0xBEC] == 6);
+    kr_aica_ack(0x20);
+    kr_cycles = start + 2u * KR_CPU_HZ;
+    kr_aica_poll();                                              /* it ends, once */
+    assert(position(6) == samples && !kr_aica_irq() && get32(IF_RESPONSE) == 0xBEDu);
+
+    /* Started again while it plays, it begins again; with no event asked for, none comes. */
+    start = kr_cycles;
+    send_packet(0x3C0600ADu, 16, 0x000F0000u, 0);
+    kr_cycles = start + KR_CPU_HZ / 10u;
+    kr_aica_poll();
+    assert(position(6) == 2205);
+    send_packet(0x3C0600ADu, 16, 0x000F0000u, 0);
+    assert(position(6) == 0);
+    kr_cycles += 2u * KR_CPU_HZ;
+    kr_aica_poll();
+    assert(position(6) == samples && !kr_aica_irq());
+
+    /* A last word that is not zero is loop points, end in the high half, and loops. */
+    start = kr_cycles;
+    send_packet(0x3C0600ADu, 16, 0x000F0000u | 500u, 1000u << 16 | 100u);
+    kr_cycles = start + (KR_CPU_HZ * 499u) / 22050u;
+    kr_aica_poll();
+    assert(position(6) == 498 && !kr_aica_irq());
+    kr_cycles = start + (KR_CPU_HZ * 1050u + 22049u) / 22050u;
+    kr_aica_poll();
+    assert(position(6) == 150 && kr_aica_irq() && ram[0xBED] == 6);
+    kr_aica_ack(0x20);
+    kr_cycles += 5u * KR_CPU_HZ;
+    kr_aica_poll();
+    assert(position(6) >= 100 && position(6) < 1000 && !kr_aica_irq());
+
+    /* Request 0x93 is the same play by itself: bit 0 of word 2 loops, word 3 may move the loop. */
+    start = kr_cycles;
+    send_packet(0x00060093u, 0, 0, 0);
+    kr_cycles = start + 2u * KR_CPU_HZ;
+    kr_aica_poll();
+    assert(position(6) == 1000);                                 /* once, to the end set above */
+    start = kr_cycles;
+    send_packet(0x00060093u, 0, 1, 2000u << 16 | 1000u);
+    kr_cycles = start + (KR_CPU_HZ * 2500u + 22049u) / 22050u;
+    kr_aica_poll();
+    assert(position(6) == 1500);
+    send_packet(0x00060094u, 0, 0, 0);
+    kr_cycles += KR_CPU_HZ;
+    kr_aica_poll();
+    assert(position(6) == 1500 && !kr_aica_irq());
+}
+
 static void test_simultaneous_channel_events(void) {
     boot_audio64();
     kr_aica_enable(0x20);
@@ -579,6 +656,7 @@ int main(void) {
     test_pitch_and_loop();
     test_invalid_channels_and_spans();
     test_stream_markers();
+    test_effect_start();
     test_simultaneous_channel_events();
     test_partial_header_writes_restart_transport();
     test_unpublished_or_overlapping_interfaces();
