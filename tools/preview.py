@@ -159,7 +159,7 @@ def demo(cc, tmp, env):
     if not compiler:
         raise ValueError(f"compiler not found: {cc}")
     runner = tmp / ("afterglow.exe" if os.name == "nt" else "afterglow")
-    sources = sorted((ROOT / "runtime/src").glob("*.c"))
+    sources = sorted((ROOT / "runtime/src").glob("*.c")) + sorted((ROOT / "runtime/lib").glob("*.c"))
     flags = ["-std=c11", "-O1", "-DKR_TRACE", "-ffp-contract=off", "-fno-strict-aliasing",
              "-Wall", "-Wextra", "-Werror", "-I", ROOT / "runtime/include",
              "-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE"]

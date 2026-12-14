@@ -118,6 +118,7 @@ def main(argv=None):
         exe = tmp / ("afterglow_play.exe" if os.name == "nt" else "afterglow_play")
         sources = [ROOT / "tests/preview_demo.c",
                    *[p for p in sorted((ROOT / "runtime/src").glob("*.c")) if p.name != "kr_headless.c"],
+                   *sorted((ROOT / "runtime/lib").glob("*.c")),
                    *sorted((ROOT / "runtime/play").glob("*.c"))]
         flags = ["-std=c11", "-O1", "-ffp-contract=off", "-fno-strict-aliasing", "-Wall", "-Wextra", "-Werror",
                  "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src", "-I", ROOT / "runtime/play", *cflags,

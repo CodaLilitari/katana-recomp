@@ -68,6 +68,7 @@ static struct {
     uint32_t error_fn, error_arg;
     int32_t last_error;
     int log;
+    int quiet;                       /* make no calls back into the game: see kr_files_check */
 } lib;
 
 static uint32_t r32(kr_ctx *c, uint32_t a) { return kr_read32(c, a); }
@@ -79,6 +80,37 @@ static uint32_t le32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (ui
 static uint32_t record(uint32_t index) { return lib.work + RECORDS + F_SIZE * index; }
 static uint32_t drive_record(void) { return record(0); }
 static int is_open(kr_ctx *c, uint32_t file) { return file && kr_read16(c, file + F_OPEN); }
+
+/* A record made ready. Opening a file also forgets its callbacks. */
+static void reset(kr_ctx *c, uint32_t file, uint32_t tag, uint32_t first, uint32_t bytes, int opening) {
+    static const uint8_t always[] = {F_POSITION, F_TRANSFERRED, F_ASKED, 32, F_REQUEST, 68};
+    static const uint8_t opened[] = {F_DONE_FN, 44, F_ERROR_FN, 64};
+    for (size_t i = 0; i < sizeof always; i++) w32(c, file + always[i], 0);
+    for (size_t i = 0; opening && i < sizeof opened; i++) w32(c, file + opened[i], 0);
+    w32(c, file + F_TAG, tag);
+    w32(c, file + F_FIRST, first);
+    w32(c, file + F_BYTES, bytes);
+    w32(c, file + F_SECTORS, (uint32_t)(((int32_t)bytes + 0x7FF) >> 11));
+    w16(c, file + F_KIND, 0);
+    w16(c, file + F_PHASE, 0);
+    w16(c, file + F_OPEN, 1);
+    w16(c, file + F_STATE, IDLE);
+    w16(c, file + F_ERROR, 0);
+}
+
+/* The library reads the volume and its directories through the drive's own record, a
+ * sector at a time, and the record is left showing the last of them. */
+static int own_sector(kr_ctx *c, uint32_t sector, uint8_t *data) {
+    uint32_t file = drive_record();
+    reset(c, file, 0, sector + FRAME, SECTOR, 0);
+    if (kr_disc_read(sector, 1, data) != 1) return 0;
+    w32(c, file + F_ASKED, 1);
+    w32(c, file + F_TRANSFERRED, SECTOR);
+    w32(c, file + F_POSITION, 1);
+    w16(c, file + F_PHASE, 2);
+    w16(c, file + F_STATE, FINISHED);
+    return 1;
+}
 
 /* ---- names and directories ------------------------------------------------------------------ */
 
@@ -135,7 +167,7 @@ static int32_t fill(kr_ctx *c, uint32_t dir, uint32_t sector, uint32_t bytes) {
     uint8_t data[SECTOR];
     unsigned at = 0;
     while (left > 0) {
-        if (kr_disc_read(sector, 1, data) != 1) {
+        if (!own_sector(c, sector, data)) {
             w32(c, dir + D_LOADED, 0);
             return READ_FAILED;
         }
@@ -177,10 +209,10 @@ static uint32_t find(kr_ctx *c, const char *name, uint32_t dir, int exact) {
 }
 
 /* Find a name in a directory on the disc. */
-static int lookup(uint32_t sector, uint32_t bytes, const char *name, struct entry *out) {
+static int lookup(kr_ctx *c, uint32_t sector, uint32_t bytes, const char *name, struct entry *out) {
     uint8_t data[SECTOR];
     for (uint32_t done = 0; done < bytes; done += SECTOR, sector++) {
-        if (kr_disc_read(sector, 1, data) != 1) return 0;
+        if (!own_sector(c, sector, data)) return 0;
         for (unsigned at = 0; at < SECTOR;) {
             unsigned length = parse(data + at, SECTOR - at, out);
             if (!length) break;
@@ -192,7 +224,7 @@ static int lookup(uint32_t sector, uint32_t bytes, const char *name, struct entr
 }
 
 /* Follow a path from the root to a directory. Either slash separates its parts. */
-static int walk(const char *path, uint32_t *sector, uint32_t *bytes) {
+static int walk(kr_ctx *c, const char *path, uint32_t *sector, uint32_t *bytes) {
     uint32_t at = lib.root, size = lib.root_bytes;
     for (;;) {
         while (*path == '/' || *path == '\\') path++;
@@ -203,7 +235,7 @@ static int walk(const char *path, uint32_t *sector, uint32_t *bytes) {
             if (n < NAME_LENGTH) part[n++] = *path;
         part[n] = 0;
         struct entry e;
-        if (!lookup(at, size, part, &e) || !(e.flags & IS_DIRECTORY)) return 0;
+        if (!lookup(c, at, size, part, &e) || !(e.flags & IS_DIRECTORY)) return 0;
         at = e.sector;
         size = e.bytes;
     }
@@ -225,7 +257,7 @@ void kr_files_dir_load(kr_ctx *c) {
     kr_lib_string(c, c->r[4], name, sizeof name);
     uint32_t dir = c->r[5] ? c->r[5] : lib.current, sector, bytes;
     if (name[0] == '/' || name[0] == '\\') {
-        if (!walk(name, &sector, &bytes)) { c->r[0] = (uint32_t)NOT_FOUND; return; }
+        if (!walk(c, name, &sector, &bytes)) { c->r[0] = (uint32_t)NOT_FOUND; return; }
     } else {
         uint32_t at = find(c, name, lib.current, 0);
         if (!at) { c->r[0] = (uint32_t)NOT_FOUND; return; }
@@ -267,23 +299,6 @@ void kr_files_info(kr_ctx *c) {
 
 /* ---- requests --------------------------------------------------------------------------------- */
 
-/* A record made ready. Opening a file also forgets its callbacks. */
-static void reset(kr_ctx *c, uint32_t file, uint32_t tag, uint32_t first, uint32_t bytes, int opening) {
-    static const uint8_t always[] = {F_POSITION, F_TRANSFERRED, F_ASKED, 32, F_REQUEST, 68};
-    static const uint8_t opened[] = {F_DONE_FN, 44, F_ERROR_FN, 64};
-    for (size_t i = 0; i < sizeof always; i++) w32(c, file + always[i], 0);
-    for (size_t i = 0; opening && i < sizeof opened; i++) w32(c, file + opened[i], 0);
-    w32(c, file + F_TAG, tag);
-    w32(c, file + F_FIRST, first);
-    w32(c, file + F_BYTES, bytes);
-    w32(c, file + F_SECTORS, (uint32_t)(((int32_t)bytes + 0x7FF) >> 11));
-    w16(c, file + F_KIND, 0);
-    w16(c, file + F_PHASE, 0);
-    w16(c, file + F_OPEN, 1);
-    w16(c, file + F_STATE, IDLE);
-    w16(c, file + F_ERROR, 0);
-}
-
 /* Report the outstanding request finished. */
 static void serve(kr_ctx *c) {
     uint32_t file = lib.active;
@@ -298,8 +313,8 @@ static void serve(kr_ctx *c) {
         w16(c, file + F_STATE, FAILED);
         w16(c, file + F_ERROR, READ_FAILED);
         uint32_t fn = r32(c, file + F_ERROR_FN), arg = r32(c, file + F_ERROR_ARG);
-        if (lib.error_fn) kr_lib_call(c, lib.error_fn, lib.error_arg, (uint32_t)READ_FAILED, 0, 0);
-        if (fn) kr_lib_call(c, fn, arg, (uint32_t)READ_FAILED, 0, 0);
+        if (lib.error_fn && !lib.quiet) kr_lib_call(c, lib.error_fn, lib.error_arg, (uint32_t)READ_FAILED, 0, 0);
+        if (fn && !lib.quiet) kr_lib_call(c, fn, arg, (uint32_t)READ_FAILED, 0, 0);
     } else {
         w16(c, file + F_STATE, FINISHED);
         if (kind == KIND_READ) {
@@ -307,7 +322,7 @@ static void serve(kr_ctx *c) {
             w32(c, file + F_TRANSFERRED, asked * SECTOR);
             w32(c, file + F_POSITION, r32(c, file + F_POSITION) + asked);
             w16(c, file + F_PHASE, 2);
-            if (fn) kr_lib_call(c, fn, r32(c, file + F_DONE_ARG), 0, 0, 0);
+            if (fn && !lib.quiet) kr_lib_call(c, fn, r32(c, file + F_DONE_ARG), 0, 0, 0);
         }
     }
     lib.serving = 0;
@@ -366,6 +381,17 @@ void kr_files_wait(kr_ctx *c) {
         break;
     default: c->r[0] = (uint32_t)BAD_STATE;
     }
+}
+
+/* Read and wait for it. The library tried again until the drive was free; here whatever
+ * is outstanding is finished first. */
+void kr_files_read_wait(kr_ctx *c) {
+    uint32_t file = c->r[4];
+    serve(c);
+    ask(c, !(c->r[6] & 31u));
+    if ((int32_t)c->r[0] < 0) return;
+    c->r[4] = file;
+    kr_files_wait(c);
 }
 
 static int32_t stop(kr_ctx *c, uint32_t file) {
@@ -565,14 +591,6 @@ void kr_files_start(kr_ctx *c) {
     memset(&lib, 0, sizeof lib);
     lib.log = getenv("KR_LOG_FILES") != NULL;
     uint8_t volume[SECTOR];
-    if (!kr_disc_data_start(&lib.data) || kr_disc_read(lib.data + 16, 1, volume) != 1 ||
-            volume[0] != 1 || memcmp(volume + 1, "CD001", 5)) {
-        fprintf(stderr, "katana-recomp: files: the disc has no ISO 9660 volume\n");
-        c->r[0] = (uint32_t)READ_FAILED;
-        return;
-    }
-    lib.root = le32(volume + 156 + 2);
-    lib.root_bytes = le32(volume + 156 + 10);
     lib.work = work;
     lib.files = files;
     lib.current = dir;
@@ -581,6 +599,15 @@ void kr_files_start(kr_ctx *c) {
         w32(c, record(i) + F_LIBRARY, work);
     }
     reset(c, drive_record(), 0, 0, 0, 1);
+    if (!kr_disc_data_start(&lib.data) || !own_sector(c, lib.data + 16, volume) ||
+            volume[0] != 1 || memcmp(volume + 1, "CD001", 5)) {
+        fprintf(stderr, "katana-recomp: files: the disc has no ISO 9660 volume\n");
+        lib.work = 0;
+        c->r[0] = (uint32_t)READ_FAILED;
+        return;
+    }
+    lib.root = le32(volume + 156 + 2);
+    lib.root_bytes = le32(volume + 156 + 10);
     w32(c, dir + D_COUNT, 0);
     w32(c, dir + D_ROOM, entries);
     w32(c, dir + D_LOADED, 0);
@@ -602,4 +629,133 @@ void kr_files_unsupported(kr_ctx *c) {
     fprintf(stderr, "katana-recomp: files: a function of the file library that has no native replacement "
                     "was called (it would return to %08x)\n", c->pr);
     exit(2);
+}
+
+/* ---- checking the replacements against the library they replace ------------------------------- */
+
+/* kr_files_check runs the game's own function, then the replacement with the same
+ * arguments in a second copy of main memory, and compares what each left: the result,
+ * every file's record, and whatever else that function writes. The game goes on with
+ * the original's answers and timing, so a whole run is checked call by call without
+ * being changed by the checking. A game wraps each replaced address with it, and leaves
+ * out the library's calls to itself. The runner prints the count when it ends.
+ *
+ * The copy is made when the library is started. The replacement reads nothing of the
+ * game's but the names it is given, which are copied across before each call. */
+
+static struct {
+    uint8_t *ram;
+    unsigned long calls, differences;
+} check;
+#define RAM_SIZE (16u << 20)
+#define AT(address) ((address) & (RAM_SIZE - 1u))
+
+unsigned long kr_files_check_differences(void) { return check.differences; }
+
+void kr_files_check_report(void) {
+    if (!check.ram) return;
+    fprintf(stderr, "katana-recomp: files check: %lu calls compared, %lu differences\n", check.calls, check.differences);
+}
+
+static void differs(const char *name, const uint32_t *arg, const char *what, uint32_t theirs, uint32_t ours) {
+    if (check.differences++ < 40)
+        fprintf(stderr, "files check: %s(%08x, %08x, %08x, %08x) %s: the library %08x, the replacement %08x\n",
+                name, arg[0], arg[1], arg[2], arg[3], what, theirs, ours);
+}
+
+static uint32_t peek(const uint8_t *ram, uint32_t address, unsigned bytes) {
+    uint32_t v = 0;
+    for (unsigned i = 0; i < bytes; i++) v |= (uint32_t)ram[AT(address + i)] << (8 * i);
+    return v;
+}
+
+static void check_bytes(const char *name, const uint32_t *arg, const char *what, uint32_t address, uint32_t bytes,
+                        const uint8_t *real) {
+    if (!memcmp(real + AT(address), check.ram + AT(address), bytes)) return;
+    uint32_t i = 0;
+    while (real[AT(address + i)] == check.ram[AT(address + i)]) i++;
+    char where[64];
+    snprintf(where, sizeof where, "%s byte %u of %u", what, i, bytes);
+    differs(name, arg, where, real[AT(address + i)], check.ram[AT(address + i)]);
+}
+
+static void check_records(const char *name, const uint32_t *arg, const uint8_t *real) {
+    static const struct { uint8_t at, bytes; const char *what; } field[] = {
+        {F_LIBRARY, 4, "library"}, {F_TAG, 4, "tag"}, {F_FIRST, 4, "first sector"}, {F_BYTES, 4, "bytes"},
+        {F_SECTORS, 4, "sectors"}, {F_POSITION, 4, "position"}, {F_TRANSFERRED, 4, "transferred"}, {F_ASKED, 4, "asked"},
+        {F_DONE_FN, 4, "done function"}, {F_ERROR_FN, 4, "error function"}, {F_ERROR_ARG, 4, "error argument"},
+        {F_KIND, 2, "kind"}, {F_PHASE, 2, "phase"}, {F_OPEN, 2, "open"}, {F_STATE, 2, "state"}, {F_ERROR, 2, "error"},
+    };
+    for (uint32_t i = 0; i <= lib.files; i++) {
+        char what[48];
+        for (size_t f = 0; f < sizeof field / sizeof field[0]; f++) {
+            uint32_t theirs = peek(real, record(i) + field[f].at, field[f].bytes);
+            uint32_t ours = peek(check.ram, record(i) + field[f].at, field[f].bytes);
+            if (theirs == ours) continue;
+            snprintf(what, sizeof what, "record %u %s", i, field[f].what);
+            differs(name, arg, what, theirs, ours);
+        }
+        int theirs = peek(real, record(i) + F_REQUEST, 4) != 0, ours = peek(check.ram, record(i) + F_REQUEST, 4) != 0;
+        snprintf(what, sizeof what, "record %u request outstanding", i);
+        if (theirs != ours) differs(name, arg, what, (uint32_t)theirs, (uint32_t)ours);
+    }
+}
+
+static void check_directory(const char *name, const uint32_t *arg, uint32_t dir, const uint8_t *real) {
+    static const char *const head[] = {"directory entries", "directory room", "directory loaded"};
+    for (uint32_t i = 0; i < 3; i++)
+        if (peek(real, dir + 4 * i, 4) != peek(check.ram, dir + 4 * i, 4))
+            differs(name, arg, head[i], peek(real, dir + 4 * i, 4), peek(check.ram, dir + 4 * i, 4));
+    int32_t count = (int32_t)peek(real, dir + D_COUNT, 4);
+    for (int32_t i = 0; i < count && i < 4096; i++) {
+        uint32_t at = dir + D_ENTRIES + N_SIZE * (uint32_t)i;
+        char what[48];
+        snprintf(what, sizeof what, "directory entry %d", i);
+        if (memcmp(real + AT(at), check.ram + AT(at), N_NAME) ||
+                strncmp((const char *)real + AT(at + N_NAME), (const char *)check.ram + AT(at + N_NAME), NAME_LENGTH + 1))
+            differs(name, arg, what, peek(real, at, 4), peek(check.ram, at, 4));
+    }
+}
+
+void kr_files_check(kr_ctx *c, kr_fn original, kr_fn native, const char *name) {
+    uint32_t arg[4] = {c->r[4], c->r[5], c->r[6], c->r[7]};
+    kr_ctx twin = *c;
+    if (native == kr_files_start && !check.ram) {
+        check.ram = malloc(RAM_SIZE);
+        if (!check.ram) { perror("katana-recomp: files check"); exit(2); }
+        memcpy(check.ram, kr_ram, RAM_SIZE);
+    }
+    original(c);
+    if (!check.ram || c->resume) return;
+    int named = native == kr_files_dir_load || native == kr_files_open || native == kr_files_info;
+    if (named && kr_is_ram(arg[0]) && AT(arg[0]) + 256u <= RAM_SIZE)
+        memcpy(check.ram + AT(arg[0]), kr_ram + AT(arg[0]), 256);
+    uint8_t *real = kr_ram;
+    kr_ram = check.ram;
+    lib.quiet = 1;
+    native(&twin);
+    lib.quiet = 0;
+    kr_ram = real;
+    check.calls++;
+
+    uint32_t result = c->r[0];
+    if (native != kr_files_finish && native != kr_files_interrupt && result != twin.r[0])
+        differs(name, arg, "result", result, twin.r[0]);
+    if (!lib.work) return;
+    check_records(name, arg, real);
+    if (native == kr_files_start) check_directory(name, arg, arg[3], real);
+    if (native == kr_files_dir_prepare) check_directory(name, arg, arg[0], real);
+    if (native == kr_files_dir_load) check_directory(name, arg, arg[1] ? arg[1] : lib.current, real);
+    if (native == kr_files_dir_set) check_directory(name, arg, lib.current, real);
+    if (native == kr_files_info && result == 0) check_bytes(name, arg, "answer", arg[1], 9, real);
+    if ((native == kr_files_size || native == kr_files_sectors) && result == 1) check_bytes(name, arg, "answer", arg[1], 4, real);
+    if (native == kr_files_at_end && result == 0) check_bytes(name, arg, "answer", arg[1], 4, real);
+    if (native == kr_files_audio_poll && result == 0) check_bytes(name, arg, "music", lib.work + POLL, 14, real);
+    if ((native == kr_files_read || native == kr_files_read_unaligned) && (int32_t)result > 0 && result < 8192u)
+        check_bytes(name, arg, "sectors", arg[2], result * SECTOR, real);
+    if (native == kr_files_read_wait && result == 0 && arg[1] < 8192u) {
+        /* The original was cut at the end of the file; so much the replacement read too. */
+        uint32_t file = arg[0], got = peek(real, file + F_TRANSFERRED, 4);
+        if (got <= arg[1] * SECTOR) check_bytes(name, arg, "sectors", arg[2], got, real);
+    }
 }

@@ -11,6 +11,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "kr/kr.h"
+#include "kr/kr_files.h"
 #include "kr/kr_aica.h"
 #include "kr/kr_mixer.h"
 #include "kr_capture.h"
@@ -291,6 +292,7 @@ static void snapshot(const char *reason, int status) {
     kr_trace_sq_summary();
     kr_boundary_report();
     kr_calls_report();
+    kr_files_check_report();
     if (!audio_close() && !status) status = 4;
     if (!status && !kr_capture_report()) status = 4;
     for (unsigned i = 1; i <= watch_count; i++) {

@@ -42,6 +42,7 @@ void kr_files_tell(kr_ctx *c);
 void kr_files_at_end(kr_ctx *c);          /* R4 file, R5 word out */
 void kr_files_read(kr_ctx *c);            /* R4 file, R5 sectors, R6 buffer on a 32-byte boundary */
 void kr_files_read_unaligned(kr_ctx *c);  /* the same for any buffer */
+void kr_files_read_wait(kr_ctx *c);       /* either, and wait for it */
 void kr_files_wait(kr_ctx *c);            /* R4 file: finish its request */
 void kr_files_stop(kr_ctx *c);
 void kr_files_state(kr_ctx *c);
@@ -57,6 +58,14 @@ void kr_files_audio_poll(kr_ctx *c);
 void kr_files_audio_play(kr_ctx *c);      /* R4 first track, R5 last, R6 repeats */
 void kr_files_audio_pause(kr_ctx *c);
 void kr_files_audio_resume(kr_ctx *c);
+
+/* Check a replacement against the function it replaces: run `original`, then `native`
+ * with the same arguments in a second copy of main memory, and compare what each left.
+ * The game continues from the original's answers. Differences are printed, and a count
+ * at exit. Use it for every replaced address, but not for the library's calls to itself. */
+void kr_files_check(kr_ctx *c, kr_fn original, kr_fn native, const char *name);
+void kr_files_check_report(void);         /* one line, if anything was checked */
+unsigned long kr_files_check_differences(void);
 
 #ifdef __cplusplus
 }

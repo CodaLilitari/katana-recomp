@@ -150,6 +150,10 @@ static void test_start(void) {
     assert(call(kr_files_start, 9, WORK + 64, 8, DIR2) == 0);                  /* a second start changes nothing */
     for (uint32_t n = 0; n <= 2; n++) assert(word(RECORD(n)) == WORK);
     assert(half(RECORD(0) + 76) == 1 && half(RECORD(1) + 76) == 0 && half(RECORD(2) + 76) == 0);
+    /* The drive's own record shows the library's last read of its own: the root directory. */
+    assert(word(RECORD(0) + 8) == ROOT + 150 && word(RECORD(0) + 12) == 2048 && word(RECORD(0) + 16) == 1);
+    assert(word(RECORD(0) + 20) == 1 && word(RECORD(0) + 24) == 2048 && word(RECORD(0) + 28) == 1);
+    assert(half(RECORD(0) + 74) == 2 && half(RECORD(0) + 80) == 1);
     assert(call(kr_files_drive, 0, 0, 0, 0) == RECORD(0) && call(kr_files_busy, 0, 0, 0, 0) == 0);
 }
 
@@ -160,6 +164,7 @@ static void test_directories(void) {
     assert(call(kr_files_dir_load, name("BOOT.BIN"), DIR2, 0, 0) == (uint32_t)-11);
     assert(call(kr_files_dir_load, name("shell"), DIR2, 0, 0) == 0);           /* names match in either case */
     assert(word(DIR2) == 5 && word(DIR2 + 8) == SHELL + 150);                  /* its second sector too */
+    assert(word(RECORD(0) + 8) == SHELL + 1 + 150 && half(RECORD(0) + 80) == 1);
     expect_entry(DIR2, 0, ".", SHELL, 4096, 1);
     expect_entry(DIR2, 1, "..", ROOT, 2048, 1);
     expect_entry(DIR2, 2, "RESOURCE.TBL", TABLE, 3 * 2048 + 1, 0);
@@ -250,6 +255,19 @@ static void test_files(void) {
     assert(call(kr_files_wait, boot, 0, 0, 0) == (uint32_t)-32 && call(kr_files_wait, RECORD(3), 0, 0, 0) == (uint32_t)-25);
     assert(call(kr_files_read, boot, 1, BUFFER, 0) == 1);
     assert(call(kr_files_wait, table, 0, 0, 0) == 0 && state(boot) == 1);     /* serving finishes whatever is out */
+
+    /* Read and wait in one call: whatever else is outstanding is finished first. */
+    assert(call(kr_files_seek, table, 1, 0, 0) == 0 && call(kr_files_seek, boot, 0, 0, 0) == 0);
+    assert(call(kr_files_read, boot, 1, BUFFER, 0) == 1 && state(boot) == 2);
+    memset(ram + (BUFFER & 0xFFFFFFu), 0, 3 * 2048);
+    assert(call(kr_files_read_wait, table, 2, BUFFER + 3, 0) == 0);            /* any buffer will do */
+    assert(state(boot) == 1 && state(table) == 1 && call(kr_files_tell, table, 0, 0, 0) == 3);
+    assert(call(kr_files_transferred, table, 0, 0, 0) == 2 * 2048 && call(kr_files_busy, 0, 0, 0, 0) == 0);
+    assert(ram[(BUFFER & 0xFFFFFFu) + 3] == pattern(TABLE + 1, 0) && ram[(BUFFER & 0xFFFFFFu) + 2] == 0);
+    assert(call(kr_files_read_wait, table, 4, BUFFER, 0) == 0 && call(kr_files_tell, table, 0, 0, 0) == 4);
+    assert(call(kr_files_read_wait, table, 4, BUFFER, 0) == 0 && call(kr_files_transferred, table, 0, 0, 0) == 0);
+    assert(call(kr_files_read_wait, RECORD(3), 1, BUFFER, 0) == (uint32_t)-10);
+    assert(call(kr_files_seek, boot, 1, 0, 0) == 0);
 
     /* Stopping and closing finish what is under way. */
     assert(call(kr_files_read, boot, 1, BUFFER, 0) == 1 && state(boot) == 2);
@@ -347,6 +365,71 @@ static void test_music(void) {
     assert(state(drive) == 5 && call(kr_files_wait, drive, 0, 0, 0) == (uint32_t)-1);
 }
 
+/* kr_files_check: stand-ins for a game's own functions, working in the real memory. */
+static void their_start(kr_ctx *c) {
+    kr_files_start(c);
+    uint32_t result = c->r[0];
+    kr_files_finish(c);                          /* so that the replacement starts afresh in its copy */
+    kr_write16(c, RECORD(0) + 76, 1);
+    c->r[0] = result;
+}
+static void their_tell(kr_ctx *c) { c->r[0] = kr_read32(c, c->r[4] + 20); }
+static void wrong_tell(kr_ctx *c) { c->r[0] = kr_read32(c, c->r[4] + 20) + 1; }
+static void their_seek(kr_ctx *c) { kr_write32(c, c->r[4] + 20, c->r[5]); c->r[0] = 0; }
+static void wrong_seek(kr_ctx *c) { kr_write32(c, c->r[4] + 20, c->r[5] + 1); c->r[0] = 0; }
+static void their_open_boot(kr_ctx *c) {         /* BOOT.BIN, as the library leaves a record */
+    static const uint8_t cleared[] = {20, 24, 28, 32, 36, 44, 52, 60, 64, 68, 72, 80};
+    uint32_t file = RECORD(1);
+    for (unsigned i = 0; i < sizeof cleared; i++) kr_write32(c, file + cleared[i], 0);
+    kr_write32(c, file + 4, 4);
+    kr_write32(c, file + 8, BOOT + 150);
+    kr_write32(c, file + 12, 5000);
+    kr_write32(c, file + 16, 3);
+    kr_write16(c, file + 76, 1);
+    c->r[0] = file;
+}
+static void their_read(kr_ctx *c) {
+    uint32_t file = c->r[4];
+    assert(kr_disc_read_guest(c, BOOT + kr_read32(c, file + 20), c->r[5], c->r[6]));
+    kr_write32(c, file + 24, 0);
+    kr_write32(c, file + 28, c->r[5]);
+    kr_write32(c, file + 60, 9);                 /* the library's request numbers are its own */
+    kr_write16(c, file + 72, 1);
+    kr_write16(c, file + 74, 1);
+    kr_write16(c, file + 80, 2);
+    c->r[0] = c->r[5];
+}
+static void wrong_read(kr_ctx *c) { their_read(c); kr_ram[(c->r[6] & 0xFFFFFFu) + 2047]++; }
+
+static uint32_t checked(kr_fn theirs, kr_fn ours, uint32_t a, uint32_t b, uint32_t d, uint32_t e) {
+    ctx.r[4] = a; ctx.r[5] = b; ctx.r[6] = d; ctx.r[7] = e;
+    ctx.pr = MARK;
+    kr_files_check(&ctx, theirs, ours, "test");
+    assert(ctx.pr == MARK && kr_ram == ram);
+    return ctx.r[0];
+}
+
+static void test_check(void) {
+    checked(wrong_tell, kr_files_tell, RECORD(1), 0, 0, 0);                    /* before a start: nothing is compared */
+    assert(kr_files_check_differences() == 0);
+    assert(checked(their_start, kr_files_start, 2, WORK, 8, DIR) == 0 && kr_files_check_differences() == 0);
+    assert(word(DIR) == 6);                                                    /* the game goes on in its own memory */
+    uint32_t boot = checked(their_open_boot, kr_files_open, name("boot.bin"), 0, 0, 0);
+    assert(boot == RECORD(1) && kr_files_check_differences() == 0);
+    assert(checked(their_seek, kr_files_seek, boot, 1, 0, 0) == 0 && kr_files_check_differences() == 0);
+    assert(checked(their_tell, kr_files_tell, boot, 0, 0, 0) == 1 && kr_files_check_differences() == 0);
+    assert(checked(wrong_tell, kr_files_tell, boot, 0, 0, 0) == 2 && kr_files_check_differences() == 1);   /* the result */
+    assert(checked(wrong_seek, kr_files_seek, boot, 1, 0, 0) == 0 && kr_files_check_differences() == 2);   /* a record */
+    assert(checked(their_seek, kr_files_seek, boot, 1, 0, 0) == 0 && kr_files_check_differences() == 2);
+    assert(checked(their_read, kr_files_read, boot, 2, BUFFER, 0) == 2 && kr_files_check_differences() == 2);
+    assert(ram[BUFFER & 0xFFFFFFu] == pattern(BOOT + 1, 0));
+    call(kr_files_frame, WORK, 0, 0, 0);         /* the replacement's own state is the copy's: finish its read there */
+    kr_write32(&ctx, boot + 20, 1);
+    kr_write16(&ctx, boot + 80, 0);
+    assert(checked(wrong_read, kr_files_read, boot, 1, BUFFER, 0) == 1 && kr_files_check_differences() == 3);  /* what was read */
+    kr_files_check_report();
+}
+
 int main(void) {
     write_disc();
     test_start();
@@ -356,6 +439,8 @@ int main(void) {
     test_music();
     call(kr_files_finish, 0, 0, 0, 0);
     assert(half(RECORD(0) + 76) == 0 && call(kr_files_start, 2, WORK, 8, DIR) == 0);
+    call(kr_files_finish, 0, 0, 0, 0);
+    test_check();
     puts("files: ok");
     return 0;
 }

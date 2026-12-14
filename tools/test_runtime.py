@@ -35,7 +35,7 @@ SUITES = {
     "trace": (*CORE, *PREVIEW, "boundary", "calls", "headless"),
     "files": ("disc", "mixer"),
 }
-LIBRARIES = {"files": ("files",)}           # from runtime/lib
+LIBRARIES = {"files": ("files",), "trace": ("files",)}           # from runtime/lib
 
 
 def check_trace(exe, tmp, env):
