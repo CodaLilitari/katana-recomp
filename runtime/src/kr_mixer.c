@@ -49,6 +49,10 @@ static kr_mixer_sink sink;
 static void *sink_user;
 static uint64_t rendered;
 static int32_t level_gain[256];      /* Q15 */
+static kr_mixer_cd_source cd_source;
+static void *cd_user;
+static uint8_t cd_send[2], cd_pans[2];
+static int32_t cd_gain[2][2];        /* Q15: [disc channel][output side] */
 
 /* 10^(-0.375 * 2^k / 20) in Q30, k = 0..7: one constant per bit of the level. */
 static const uint32_t level_bits[8] = {
@@ -70,13 +74,22 @@ static void tables(void) {
     }
 }
 
+static void pan_gain(unsigned pan, int64_t gain, int32_t *left, int32_t *right) {
+    int32_t l = 32768, r = 32768;
+    if (pan & 0x10u) r = step_gain[15u - (pan & 15u)];
+    else l = step_gain[15u - (pan & 15u)];
+    *left = (int32_t)((gain * l) >> 15);
+    *right = (int32_t)((gain * r) >> 15);
+}
+
 static void set_gain(voice *v) {
-    int32_t left = 32768, right = 32768;
-    if (v->pan & 0x10u) right = step_gain[15u - (v->pan & 15u)];
-    else left = step_gain[15u - (v->pan & 15u)];
     int64_t gain = ((int64_t)level_gain[v->level] * step_gain[v->send & 15u]) >> 15;
-    v->gain_l = (int32_t)((gain * left) >> 15);
-    v->gain_r = (int32_t)((gain * right) >> 15);
+    pan_gain(v->pan, gain, &v->gain_l, &v->gain_r);
+}
+
+static void set_cd_gain(void) {
+    for (unsigned ch = 0; ch < 2; ch++)
+        pan_gain(cd_pans[ch], step_gain[cd_send[ch] & 15u], &cd_gain[ch][0], &cd_gain[ch][1]);
 }
 
 /* A driver keeps a copy of each voice's settings and hands the whole copy over at key-on.
@@ -101,6 +114,27 @@ void kr_mixer_reset(const uint8_t *memory, uint32_t size) {
     ram = memory;
     ram_size = size;
     rendered = 0;
+    cd_send[0] = cd_send[1] = 0;
+    cd_pans[0] = 0x1F;               /* the disc's left to the left, its right to the right */
+    cd_pans[1] = 0x0F;
+    set_cd_gain();
+}
+
+void kr_mixer_cd(kr_mixer_cd_source source, void *user) {
+    cd_source = source;
+    cd_user = user;
+}
+
+void kr_mixer_cd_send(unsigned left, unsigned right) {
+    cd_send[0] = (uint8_t)(left & 15u);
+    cd_send[1] = (uint8_t)(right & 15u);
+    set_cd_gain();
+}
+
+void kr_mixer_cd_pan(unsigned left, unsigned right) {
+    cd_pans[0] = (uint8_t)(left & 31u);
+    cd_pans[1] = (uint8_t)(right & 31u);
+    set_cd_gain();
 }
 
 void kr_mixer_set_sink(kr_mixer_sink out, void *user) {
@@ -303,6 +337,17 @@ void kr_mixer_render(uint64_t tick) {
         memset(sum, 0, sizeof(int32_t) * 2u * count);
         for (unsigned i = 0; i < KR_MIXER_VOICES; i++)
             if (voices[i].playing) mix(&voices[i], sum, count);
+        if (cd_source) {
+            /* Always ask: the disc turns whether or not anything of it is let through. */
+            unsigned got = cd_source(out, count, cd_user);
+            if (got > count) got = count;
+            if (cd_gain[0][0] | cd_gain[0][1] | cd_gain[1][0] | cd_gain[1][1])
+                for (unsigned i = 0; i < got; i++) {
+                    int32_t l = out[2u * i], r = out[2u * i + 1u];
+                    sum[2u * i] += (l * cd_gain[0][0] + r * cd_gain[1][0]) >> 15;
+                    sum[2u * i + 1u] += (l * cd_gain[0][1] + r * cd_gain[1][1]) >> 15;
+                }
+        }
         for (unsigned i = 0; i < 2u * count; i++) out[i] = (int16_t)clamp16(sum[i]);
         sink(out, count, sink_user);
         rendered += count;

@@ -84,9 +84,7 @@ static void clear_ring_except_consumer(void) {
 
 /* AICA output ticks from absolute virtual time. Splitting seconds off first
  * avoids overflow even when the cycle counter is close to UINT64_MAX. */
-static uint64_t audio_tick(void) {
-    return kr_cycles / KR_CPU_HZ * 44100u + kr_cycles % KR_CPU_HZ * 44100u / KR_CPU_HZ;
-}
+static uint64_t audio_tick(void) { return kr_audio_tick(); }
 
 /* One sample at natural pitch = 1024 fine steps, shifted by eight to
  * preserve fractional phase even at octave -8. */
@@ -266,11 +264,29 @@ static unsigned driver_pan(unsigned value) {
     return value ? (16u - value) & 15u : 15u;
 }
 
+/* The disc's two channels each have a pan, 0 (left) through 64 (centre) to 127 (right).
+ * The driver keeps the top five bits and folds them onto the chip's scale. */
+static unsigned driver_cd_pan(unsigned value) {
+    uint32_t pan = (value >> 2) - 16u;
+    if (pan & 0x80000000u) pan = (pan ^ 0xFFu) + 0x10u;
+    return pan & 31u;
+}
+
+/* What the driver leaves the disc input at when it starts, and on request 0x3E: both
+ * sends off, the pans at opposite ends. A game sets both before it plays a track. */
+static void mix_cd_defaults(void) {
+    kr_mixer_cd_send(0, 0);
+    kr_mixer_cd_pan(0x0F, 0x1F);
+}
+
 /* What the driver would make audible, handed to the mixer in the driver's own order.
  * The cursor model below is separate and unchanged: it decides what the game sees. */
 static void mix_request(uint16_t command, const uint8_t packet[RING_ENTRY_SIZE]) {
     unsigned channel = packet[2];
     switch (command) {
+    case 0x35: kr_mixer_cd_send((packet[2] & 0x7Fu) >> 3, (packet[3] & 0x7Fu) >> 3); break;
+    case 0x36: kr_mixer_cd_pan(driver_cd_pan(packet[2]), driver_cd_pan(packet[3])); break;
+    case 0x3E: mix_cd_defaults(); break;
     case 0x90:
         kr_mixer_open(channel, sound_offset(load32(packet + 4)), load32(packet + 8), packet[12],
                       (unsigned)packet[13] << 8 | packet[14]);
@@ -409,6 +425,7 @@ void kr_aica_reset(uint8_t *ram) {
     log_requests = getenv("KR_LOG_AICA") != NULL;    /* every request the driver is sent, as four words */
     memset(&aica, 0, sizeof aica);
     kr_mixer_reset(ram, AICA_RAM_SIZE);
+    mix_cd_defaults();
     aica.ram = ram;
     aica.clear_on_doorbell = 1;
 }

@@ -78,7 +78,9 @@ Read from `AUDIO64.DRV` version 1.90h.2 (the 19,180-byte file named above) on 14
 | `0xAD` | `0x41BC` | **Level (byte 3), pan (byte 4), sends (bytes 5 and 10), an optional event position (bytes 8 and 9), then the play of `0x93`, looping when word 3 is not zero.** One request that starts an effect |
 | `0x9C`, `0x9D` | `0x3E6C`, `0x3F38` | Key-on or key-off for every channel in a 64-bit mask, together. Byte 2 bit 0 of `0x9C` is the loop flag |
 | `0x94` | `0x3FBC` | Key-off for one channel |
-| `0x35`, `0x36` | `0x33DC`, `0x340C` | CD input level (top four bits of a 7-bit value) and pan, left and right |
+| `0x35` | `0x33DC` | The disc's level, left (byte 2) and right (byte 3): the top four bits of a 7-bit value, on the 3 dB scale where 15 is full and 0 is off |
+| `0x36` | `0x340C` | The disc's pan, left (byte 2) and right (byte 3), each 0 (left) through 64 (centre) to 127 (right). The driver keeps the top five bits and folds them onto the chip's pan scale |
+| `0x3E` | `0x3454` | The disc input as the driver leaves it when it starts: both levels off, the two pans at opposite ends. A game sets level and pan before it plays a track |
 
 The template gives every voice an instant attack, no decay, the fastest release, no LFO, the filter switched off, full direct level, centre pan and no effect send. In the two Demolition cases surveyed, no request changes any of that. So a voice there is a sample, a rate, a level, a pan and a loop.
 
@@ -88,14 +90,16 @@ The template gives every voice an instant attack, no decay, the fastest release,
 
 The requests carry the sound chip's units, so the mixer uses the chip's scales, as its user manual tabulates them: level in 0.375 dB steps, pan and send in 3 dB steps, pitch as 44.1 kHz times two to the octave times (1024 + fraction) / 1024, 16-bit and 8-bit samples, and the 4-bit Yamaha ADPCM whose decoding formula the manual gives. Format 3 is the same ADPCM without the restart at the loop, for streams. A key-off is a 3.6 ms fade. Samples are interpolated linearly. All arithmetic is integer, so a scripted run gives the same samples on every host. **That is all of the chip there is**: no registers, no envelope generator, no LFO, no filter, no DSP, no ARM code.
 
+**The disc's audio** comes in as a second input. [`kr_disc.c`](../runtime/src/kr_disc.c) is asked for the next samples of whatever the drive is playing, from the track files [`dcdisc.py audio`](chd.md#audio-tracks) writes, and they are mixed at the level and pan of requests `0x35` and `0x36`. The drive's state changes are mixed in order too: a play, pause, resume or stop first renders everything up to that moment. A track with no file plays as silence in the same time, so a run without the files is the run with them, minus the music. The delay of a real drive before a track starts is not modelled: the first sample sounds when the play command is sent.
+
 Rendering changes nothing the game can see: with and without `KR_AUDIO`, the runner's whole trace for Demolition's `steer` case is identical apart from the audio line.
 
-**Not in yet.** CD audio. And the cursor model above still ignores `0xAD`, so an effect started that way sounds but its position never moves for the game; fixing that changes what the game sees and needs new references.
+**Not in yet.** The cursor model above still ignores `0xAD`, so an effect started that way sounds but its position never moves for the game; fixing that changes what the game sees and needs new references.
 
 ## Coverage and limits
 
 `tests/test_aica.c` checks reset isolation, invalid offsets and spans, partial header rewrites, command order, wraparound, stereo synchronization, high channel masks, pitch changes, loop offsets, long time jumps, marker crossings, cancellation, wraparound and simultaneous responses. `tests/test_dev_dma.c` checks masking, pending state and source acknowledgement. `tools/test_runtime.py` runs it without game files.
 
-`tests/test_mixer.c` checks the mixer by itself (each format, level, pan and send values, pitch and interpolation, loops, the ADPCM formula on hand-computed values, release, the clock, refusal of out-of-range requests and saturation), and `test_requests_reach_the_mixer` drives it through the ring.
+`tests/test_mixer.c` checks the mixer by itself (each format, level, pan and send values, pitch and interpolation, loops, the ADPCM formula on hand-computed values, release, the clock, refusal of out-of-range requests, saturation, and the disc input's levels, pans and clipping), and `test_requests_reach_the_mixer` drives it through the ring. `tests/test_disc_audio.c` plays synthetic audio tracks through the drive commands and compares what reaches the mixer sample for sample: the join between two tracks, a pause and a resume, repeats, a stop, a missing file and a file of the wrong size. Each of four deliberate faults in the disc code (byte order, repeat count, offset within a track, no mix before a command) makes it fail.
 
-Additional driver layouts, CD audio, and `0xAD` in the cursor model remain open. DSP effects are not used by Demolition and are not modelled.
+Additional driver layouts and `0xAD` in the cursor model remain open. DSP effects are not used by Demolition and are not modelled.

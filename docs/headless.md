@@ -137,6 +137,7 @@ Trace builds provide the following controls. They use virtual time for input and
 | `KR_LOG_GDROM` | When set with a disc, trace the drive calls and sector transfers to standard error. |
 | `KR_LOG_AICA` | When set, print [every request the sound driver is sent](aica.md#observed-interface) as four words with its cycle. |
 | `KR_AUDIO` | A new file to write the [mixed sound](aica.md#the-mixer) to: WAV, 16-bit stereo, 44.1 kHz. An existing file is refused. The stop report adds `audio frames=N peak=P fnv64=H`, a digest of the samples. Unset, nothing is mixed. |
+| `KR_CDDA` | A directory of `trackNN.raw` files from [`dcdisc.py audio`](chd.md#audio-tracks), for the disc's music in the mixed sound. Unset, they are looked for beside `disc.toc`; a track without its file is silent. |
 | `KR_BOUNDARY` | A game's code range as `LOW:HIGH` in hexadecimal, to [profile the library boundary](#profiling-the-library-boundary). |
 | `KR_ABORT_ON_MENU` | When set, stop on a request to return to the console system menu or reset. This is separate from entering a game's menu. |
 

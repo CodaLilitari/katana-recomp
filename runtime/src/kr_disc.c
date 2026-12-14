@@ -4,6 +4,12 @@
  * with disc.toc and one trackNN.iso of 2048-byte sectors per data track. KR_DISC names
  * the directory.
  *
+ * Audio tracks are optional. `dcdisc.py audio` writes each as trackNN.raw (2352-byte
+ * sectors of 16-bit little-endian stereo); they are looked for in the directory given to
+ * kr_disc_cdda, else the one KR_CDDA names, else beside disc.toc. A track without its
+ * file plays as silence, in the same time. What plays is handed to the mixer as its disc
+ * input; the game never sees the samples, only the drive's state.
+ *
  * GD-ROM calls arrive through the vector at 0x8C0000BC with r6 selecting the group
  * (0: drive functions, -1: miscellaneous) and r7 the function. Drive commands are
  * carried out when they are sent and report "completed" when checked; reads copy
@@ -12,6 +18,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr.h"
+#include "kr/kr_mixer.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +26,8 @@
 
 #define FAD_OFFSET 150u
 #define SECTOR 2048u
+#define AUDIO_SECTOR 2352u
+#define SECTOR_FRAMES 588u           /* stereo sample frames in one sector of an audio track */
 
 static struct track {
     int number, data;
@@ -70,10 +79,64 @@ enum { AUDIO_PLAYING = 0x11, AUDIO_PAUSED = 0x12, AUDIO_ENDED = 0x13 };
 static struct {
     uint32_t first, sectors, repeat, state;
     uint64_t origin, elapsed;
+    uint32_t start, pass;            /* first LBA of the range; repeats already played */
+    uint64_t cursor;                 /* the next sample frame, counted from the range's start */
 } audio;
+static char cdda_dir[1024];
 
 static void audio_clear(void) {
     memset(&audio, 0, sizeof audio);
+}
+
+/* Whatever sounded before a change of the drive's state is mixed before the change. */
+static void audio_sync(void) {
+    kr_mixer_render(kr_audio_tick());
+}
+
+/* The mixer's disc input: the next `count` frames of what the drive is playing. */
+static unsigned cd_frames(int16_t *out, unsigned count, void *user) {
+    (void)user;
+    if (audio.state != AUDIO_PLAYING) return 0;
+    uint64_t length = (uint64_t)audio.sectors * SECTOR_FRAMES;
+    unsigned done = 0;
+    while (done < count) {
+        if (audio.cursor >= length) {
+            if (audio.repeat != 15) {            /* 15 repeats for ever */
+                if (audio.pass >= audio.repeat) break;
+                audio.pass++;
+            }
+            audio.cursor = 0;
+        }
+        uint32_t lba = audio.start + (uint32_t)(audio.cursor / SECTOR_FRAMES);
+        const struct track *t = NULL;
+        for (int i = 0; i < n_tracks; i++)
+            if (tracks[i].lba <= lba && lba < tracks[i].lba + tracks[i].frames) t = &tracks[i];
+        if (!t) break;
+        uint64_t begin = (uint64_t)(t->lba - audio.start) * SECTOR_FRAMES;
+        uint64_t end = begin + (uint64_t)t->frames * SECTOR_FRAMES;
+        unsigned n = count - done;
+        if (n > end - audio.cursor) n = (unsigned)(end - audio.cursor);
+        int16_t *dst = out + 2u * done;
+        unsigned got = 0;
+        while (got < n) {
+            uint8_t bytes[2048];
+            unsigned want = n - got > sizeof bytes / 4u ? (unsigned)(sizeof bytes / 4u) : n - got;
+            uint64_t at = (audio.cursor - begin + got) * 4u;
+            if (!t->f || t->data || fseek(t->f, (long)at, SEEK_SET) ||
+                    fread(bytes, 4, want, t->f) != want) break;
+            for (unsigned i = 0; i < 2u * want; i++)
+                dst[2u * got + i] = (int16_t)(uint16_t)(bytes[2u * i] | bytes[2u * i + 1u] << 8);
+            got += want;
+        }
+        memset(dst + 2u * got, 0, (size_t)(n - got) * 2u * sizeof *dst);
+        done += n;
+        audio.cursor += n;
+    }
+    return done;
+}
+
+void kr_disc_cdda(const char *dir) {
+    snprintf(cdda_dir, sizeof cdda_dir, "%s", dir ? dir : "");
 }
 
 /* Accept only the local track names produced by dcdisc.py. Parse numbers
@@ -131,6 +194,33 @@ static void close_tracks(struct track *list, int count) {
         if (list[i].f) fclose(list[i].f);
 }
 
+/* Open trackNN.raw for each audio track that has one of the right size. */
+static void open_audio(struct track *list, int count, const char *dir) {
+    int wanted = 0, found = 0;
+    char path[1100];
+    for (int i = 0; i < count; i++) {
+        struct track *t = &list[i];
+        if (t->data) continue;
+        wanted++;
+        int len = snprintf(path, sizeof path, "%s/track%02d.raw", dir, t->number);
+        if (len < 0 || (size_t)len >= sizeof path) continue;
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        /* The longest track a disc holds is under a gigabyte, so a long offset will do. */
+        long size = fseek(f, 0, SEEK_END) ? -1 : ftell(f);
+        if (size < 0 || (uint64_t)size != (uint64_t)t->frames * AUDIO_SECTOR) {
+            fprintf(stderr, "katana-recomp: %s is not %u sectors of %u bytes; track %d stays silent\n",
+                    path, t->frames, AUDIO_SECTOR, t->number);
+            fclose(f);
+            continue;
+        }
+        t->f = f;
+        found++;
+    }
+    if (found)
+        fprintf(stderr, "katana-recomp: disc audio for %d of %d audio tracks from %s\n", found, wanted, dir);
+}
+
 int kr_disc_open(const char *dir) {
     char path[1024];
     int len = snprintf(path, sizeof path, "%s/disc.toc", dir);
@@ -150,6 +240,9 @@ int kr_disc_open(const char *dir) {
     memcpy(tracks, pending, (size_t)count * sizeof *tracks);
     n_tracks = count;
     audio_clear();
+    const char *audio_dir = cdda_dir[0] ? cdda_dir : getenv("KR_CDDA");
+    open_audio(tracks, n_tracks, audio_dir && *audio_dir ? audio_dir : dir);
+    kr_mixer_cd(cd_frames, NULL);
     active.id = 0;
     log_gdrom = getenv("KR_LOG_GDROM") != NULL;
     fprintf(stderr, "katana-recomp: disc with %d tracks from %s\n", n_tracks, dir);
@@ -187,6 +280,9 @@ static int32_t play_tracks(uint32_t first, uint32_t last, uint32_t repeat) {
     audio.first = first;
     audio.sectors = end - start;
     audio.repeat = repeat;
+    audio.start = start;
+    audio.pass = 0;
+    audio.cursor = 0;
     audio.state = AUDIO_PLAYING;
     if (log_gdrom) fprintf(stderr, "gdrom: cdda play tracks %u-%u repeat %u sectors %u\n",
                            first, last, repeat, audio.sectors);
@@ -234,6 +330,7 @@ static void get_toc(kr_ctx *c, uint32_t area, uint32_t buf) {
 
 static int32_t run_command(kr_ctx *c, uint32_t cmd, uint32_t params, uint32_t status[4]) {
     memset(status, 0, 4 * sizeof status[0]);
+    audio_sync();
     audio_update();
     switch (cmd) {
     case CMD_PIOREAD:
@@ -330,6 +427,7 @@ int kr_gdrom_call(kr_ctx *c) {
         return 1;
     case 3:                                           /* initialise */
     case 9:                                           /* reset */
+        audio_sync();
         audio_clear();
         active.id = 0;
         c->r[0] = 0;

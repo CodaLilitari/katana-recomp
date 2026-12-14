@@ -58,6 +58,10 @@ typedef void (*kr_fn)(kr_ctx *c);
 #define KR_CPU_HZ 200000000ull
 #define KR_FRAME_CYCLES (KR_CPU_HZ / 60u)
 extern uint64_t kr_cycles;
+/* The 44.1 kHz sample clock that sound is mixed on: a pure function of the cycle count. */
+static inline uint64_t kr_audio_tick(void) {
+    return kr_cycles / KR_CPU_HZ * 44100u + kr_cycles % KR_CPU_HZ * 44100u / KR_CPU_HZ;
+}
 extern uint64_t kr_next_event;
 void kr_event(struct kr_ctx *c);
 void kr_event_at(struct kr_ctx *c, uint32_t pc);

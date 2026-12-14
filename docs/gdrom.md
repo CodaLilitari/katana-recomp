@@ -21,7 +21,9 @@ Set `KR_LOG_GDROM=1` to trace submissions, declined commands and reads. [The dis
 
 Command 20 starts the inclusive range of audio tracks supplied by the guest. A request must stay in one density area and name contiguous tracks in the mounted map. Gaps, data tracks and invalid repeat counts fail without restarting the previous track. The runtime treats 0 as one pass, 1 through 14 as additional passes and 15 as indefinite. The [command list](https://kos-docs.dreamcast.wiki/group__gdrom__syscalls.html) and [track and subcode fields](https://kos-docs.dreamcast.wiki/syscalls_8h_source.html) give the interface. Finite repeat semantics and treatment of pregaps need comparison with a physical drive.
 
-Elapsed virtual CPU cycles determine the position at [75 frames per second](https://www.13thmonkey.org/documentation/SCSI/mmc5r04.pdf#page=98). Polling never advances the clock. Command 22 freezes the elapsed cycle count, including fractions of a sector. Command 23 resumes a paused track. A new valid play request replaces the old one. Stop, seek, initialization and reset clear the transport. Aborting a request discards the result only. There is no sample decoding or output here.
+Elapsed virtual CPU cycles determine the position at [75 frames per second](https://www.13thmonkey.org/documentation/SCSI/mmc5r04.pdf#page=98). Polling never advances the clock. Command 22 freezes the elapsed cycle count, including fractions of a sector. Command 23 resumes a paused track. A new valid play request replaces the old one. Stop, seek, initialization and reset clear the transport. Aborting a request discards the result only.
+
+The same clock positions the samples. When the [mixer](aica.md#the-mixer) is on and the track's file is there, `kr_disc.c` hands it the next samples of the playing range, across track joins and repeats, and stops at a pause exactly where the clock stops. The game never sees samples, only the states below, so a run is the same with and without the files.
 
 | State | Drive function 4 | Command 34, selector 1, byte 1 |
 | --- | ---: | ---: |

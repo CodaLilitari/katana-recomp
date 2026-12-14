@@ -6,6 +6,7 @@
     python tools/dcdisc.py extract   game.chd out_dir [/1ST_READ.BIN ...]
     python tools/dcdisc.py hashes    game.chd            # TSV: lba, size, sha256, path
     python tools/dcdisc.py tracks    game.chd out_dir [--require-cdfl]    # data tracks + disc.toc
+    python tools/dcdisc.py audio     game.chd out_dir [4 5 ...]          # audio tracks as trackNN.raw
 
 `--known` takes a game project's known-files.json ({"builds": [{"name", "boot_file":
 {"sha256"}}]}) and reports whether the boot executable matches one of its builds.
@@ -176,6 +177,53 @@ def cmd_tracks(args) -> int:
     return 0
 
 
+def _roughness(samples: bytes, big_endian: bool) -> int:
+    """Sum of the steps between successive left samples: small for sound, large for noise."""
+    order = "big" if big_endian else "little"
+    total, last = 0, None
+    for i in range(0, len(samples) - 1, 4):
+        value = int.from_bytes(samples[i:i + 2], order, signed=True)
+        if last is not None:
+            total += abs(value - last)
+        last = value
+    return total
+
+
+def cmd_audio(args) -> int:
+    """Export audio tracks as trackNN.raw: 2352-byte sectors of 16-bit little-endian stereo
+    at 44.1 kHz, which is what a runtime's KR_CDDA directory holds. Never commit them."""
+    with open_image(args.image) as disc:
+        if isinstance(disc, ChdImage) and "cdfl" in disc.chd.compressors:
+            require_cdfl()                 # FLAC-coded hunks cannot be replaced by silence here
+        wanted = [t for t in disc.tracks if t.is_audio and (not args.tracks or t.number in args.tracks)]
+        missing = sorted(set(args.tracks) - {t.number for t in wanted})
+        if missing or not wanted:
+            raise GdRomError(f"not audio tracks of this disc: {missing}" if missing else "the disc has no audio tracks")
+        paths = _outputs(args.out, [f"track{t.number:02d}.raw" for t in wanted])
+        os.makedirs(args.out, exist_ok=True)
+        print("# number lba frames seconds peak sha256 file")
+        for t in wanted:
+            name = f"track{t.number:02d}.raw"
+            digest, peak, straight, swapped = hashlib.sha256(), 0, 0, 0
+            with open(paths[name], "xb") as f:
+                for k in range(t.frames):
+                    sector = disc.read_audio_sector(t.lba + k)
+                    f.write(sector)
+                    digest.update(sector)
+                    if k % 64 == 0:        # a sample of the track is enough for both checks
+                        straight += _roughness(sector, False)
+                        swapped += _roughness(sector, True)
+                        for i in range(0, 2352, 2):
+                            peak = max(peak, abs(int.from_bytes(sector[i:i + 2], "little", signed=True)))
+                    if k % 5000 == 0:
+                        print(f"track {t.number}: {k}/{t.frames}", file=sys.stderr, flush=True)
+            if straight > swapped:
+                raise GdRomError(f"track {t.number} reads as noise in the byte order written, and as sound in the "
+                                 f"other ({straight} against {swapped}). The export is wrong: delete {paths[name]}")
+            print(f"{t.number} {t.lba} {t.frames} {t.frames / 75:.2f} {peak} {digest.hexdigest()} {name}")
+    return 0
+
+
 def main(argv: list[str] | None = None, default_known: str | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -198,6 +246,11 @@ def main(argv: list[str] | None = None, default_known: str | None = None) -> int
     s.add_argument("--require-cdfl", action="store_true",
                    help="require libFLAC for CHDs declaring cdfl and forbid zero substitution")
     s.set_defaults(func=cmd_tracks)
+    s = sub.add_parser("audio", help="write audio tracks as raw 16-bit little-endian stereo, 2352 bytes a sector")
+    s.add_argument("image")
+    s.add_argument("out")
+    s.add_argument("tracks", nargs="*", type=int, help="track numbers (default: every audio track)")
+    s.set_defaults(func=cmd_audio)
     s = sub.add_parser("hashes", help="SHA-256 of every file, as TSV")
     s.add_argument("image")
     s.set_defaults(func=cmd_hashes)

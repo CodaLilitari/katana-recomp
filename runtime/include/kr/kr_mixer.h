@@ -2,7 +2,8 @@
  *
  * It is fed in the units a Katana sound driver passes on from a game's sound library
  * (a sample in sound memory, a format, a pitch word, a level, a pan, loop points, key
- * on and off) and mixes on the caller's clock: the caller says "render up to tick N".
+ * on and off, and the disc's audio with a level and a pan for each side) and mixes on
+ * the caller's clock: the caller says "render up to tick N".
  * All arithmetic is integer, so a scripted run produces the same samples on every
  * host. With no sink set it does nothing and costs nothing.
  *
@@ -54,6 +55,16 @@ void kr_mixer_pitch(unsigned voice, unsigned octave, unsigned fraction);
 /* Start from the first sample with the pending settings, or let go (a 3.6 ms release). */
 void kr_mixer_key_on(unsigned voice, int loop);
 void kr_mixer_key_off(unsigned voice);
+
+/* The disc's audio: a source of 44.1 kHz stereo frames, mixed in through a send and a pan
+ * for each of its two channels (same scales as a voice's). The source is asked for the
+ * next `count` frames each time that many are mixed, whatever the send is, so a disc that
+ * plays keeps its place while it is turned down; it returns how many it wrote, and the
+ * rest count as silence. Both sends start at 0, which is off. */
+typedef unsigned (*kr_mixer_cd_source)(int16_t *frames, unsigned count, void *user);
+void kr_mixer_cd(kr_mixer_cd_source source, void *user);
+void kr_mixer_cd_send(unsigned left, unsigned right);
+void kr_mixer_cd_pan(unsigned left, unsigned right);
 
 /* Mix every output sample before this tick of the 44.1 kHz clock and hand it to the sink. */
 void kr_mixer_render(uint64_t tick);

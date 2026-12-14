@@ -8,7 +8,7 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 - [x] LBA mapping across both density areas, IP.BIN, ISO 9660, a command line (`tools/dcdisc.py`)
 - [x] Decode `cdfl` hunks with [optional libFLAC](chd.md) for strict data-track exports and verify their CRC16
 - [x] Use the track map to [time CD audio requests and report pause, resume and completion](gdrom.md)
-- [ ] Export CD audio samples and mix them with the other sound sources
+- [x] Export CD audio samples ([`dcdisc.py audio`](chd.md#audio-tracks)) and [mix them](aica.md#the-mixer) with the other sound sources
 
 ## Phase 1: analysis tools (mostly done)
 
@@ -51,7 +51,8 @@ Phases 3 and 5 produced a baseline in which the libraries run recompiled over de
 - [ ] GD-ROM file system and ADXF: native reads from the disc image (retires the drive-command model)
 - [ ] Peripherals: native controller state (retires the Maple model)
 - [x] Sound on the baseline, part one: [a native mixer](aica.md#the-mixer) fed by the sound driver's request ring (effects, movie soundtracks, streams), a WAV and a digest per run, SDL3 output in the play build
-- [ ] Sound on the baseline, part two: CD audio from the disc's audio tracks; `0xAD` in the cursor model, with new references
+- [x] Sound on the baseline, part two: the disc's audio tracks as a second input to the mixer, at the level and pan the game sets; a [queue to the sound device](play.md#sound) that follows the device's clock
+- [ ] Sound on the baseline, part three: `0xAD` in the cursor model, with new references; the play build heard on a real device
 - [ ] The mixer, sample decoding and output move unchanged under the sound library's API (which retires the request-ring model)
 - [ ] Sofdec: native MPEG-1 video with ADX audio (retires the YUV converter model)
 - [ ] Kamui2: textures and render control (retires most PowerVR2 register handling; the tile-accelerator translator stays for game-built lists)
@@ -73,7 +74,6 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 
 ## Phase 6: platform features
 
-- Sound arrives with the sound library replacement in phase 4, not as a mixer on the baseline's device model
 - Keyboard and mouse as first-class input, with rebinding (fixed keyboard and controller bindings exist in the [play front end](play.md))
 - Texture dump and replacement by hash (HD texture packs)
 - Resolution (an internal scale factor exists), widescreen and frame-pacing hooks

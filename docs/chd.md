@@ -49,6 +49,14 @@ files can stay in the output directory. A pre-existing `disc.toc` blocks
 the entire track export, including a request for a single track. The tool
 writes the new manifest only after all selected data tracks finish.
 
+### Audio tracks
+
+```sh
+python -B tools/dcdisc.py audio /path/to/game.chd /scratch/new-audio 4 5 12
+```
+
+writes each named audio track (every one, with no numbers) as `trackNN.raw`: its 2352-byte sectors as they are on the disc, 16-bit little-endian stereo at 44.1 kHz, left first. A CHD keeps those samples with the high byte first; the tool turns them round, and stops with an error if what it wrote reads as noise in that order and as sound in the other. It prints one line per track with the duration, the peak and the SHA-256 of the file, creates each file exclusively and needs libFLAC for a CHD that declares `cdfl`. The runtime looks for these files [where `KR_CDDA` points](headless.md#repeat-a-guest-time-checkpoint), or beside `disc.toc`. They are the game's music: keep them outside every checkout and never commit them.
+
 The extractor rejects traversal components, backslashes, drive names and
 links in the extracted directory tree. Use a trusted destination and avoid
 changing its directories during extraction. If a read or write fails, partial

@@ -1,4 +1,5 @@
-/* The native sound mixer: formats, level, pan, send, pitch, loops, release and the clock.
+/* The native sound mixer: formats, level, pan, send, pitch, loops, release, the clock and
+ * the disc input.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -248,7 +249,80 @@ static void refuses_what_is_out_of_range(void) {
     assert(out[0] == 32767 && out[1] == 32767);
 }
 
+static unsigned disc_left, disc_asked;
+
+static unsigned disc(int16_t *dst, unsigned count, void *user) {
+    assert(user == ram);
+    disc_asked += count;
+    unsigned n = count < disc_left ? count : disc_left;
+    for (unsigned i = 0; i < n; i++) {
+        dst[2u * i] = 10000;
+        dst[2u * i + 1u] = -20000;
+    }
+    disc_left -= n;
+    return n;
+}
+
+static void disc_input(void) {
+    start();
+    kr_mixer_cd(disc, ram);
+    disc_left = 1000;
+    disc_asked = 0;
+    run(4);                                         /* sends start off: the disc turns unheard */
+    assert(disc_asked == 4 && disc_left == 996);
+    for (unsigned i = 0; i < 8; i++) assert(out[i] == 0);
+
+    kr_mixer_cd_send(15, 15);                       /* full, left to the left and right to the right */
+    run(4);
+    for (unsigned i = 0; i < 4; i++) assert(out[2 * i] == 10000 && out[2 * i + 1] == -20000);
+
+    kr_mixer_cd_send(12, 9);                        /* -9 dB and -18 dB: 11627 and 4125 in Q15 */
+    run(2);
+    assert(out[0] == 3548 && out[1] == -2518);      /* an arithmetic shift rounds down */
+
+    kr_mixer_cd_send(15, 15);
+    kr_mixer_cd_pan(0x0F, 0x1F);                    /* crossed over */
+    run(2);
+    assert(out[0] == -20000 && out[1] == 10000);
+    kr_mixer_cd_pan(0x10, 0x00);                    /* both in the middle */
+    run(2);
+    assert(out[0] == -10000 && out[1] == -10000);
+    kr_mixer_cd_pan(0x13, 0x1F);                    /* left: its right side 9 dB down. Right: all to the left */
+    run(2);
+    assert(out[0] == -10000 && out[1] == 3548);
+
+    /* It is summed with the voices and clipped with them. */
+    kr_mixer_cd_pan(0x1F, 0x0F);
+    for (int i = 0; i < 4; i++) put16(0x200 + 2 * i, 30000);
+    kr_mixer_open(1, 0x200, 8, KR_MIXER_PCM16, 0);
+    kr_mixer_key_on(1, 1);
+    run(3);
+    for (unsigned i = 0; i < 3; i++) assert(out[2 * i] == 32767 && out[2 * i + 1] == 10000);
+    kr_mixer_close(1);
+    kr_mixer_key_off(1);
+    run(200);                                       /* past the release */
+
+    /* A source that runs dry leaves silence, and is still asked. */
+    disc_left = 3;
+    disc_asked = 0;
+    run(5);
+    assert(disc_asked == 5 && disc_left == 0);
+    for (unsigned i = 0; i < 3; i++) assert(out[2 * i] == 10000 && out[2 * i + 1] == -20000);
+    for (unsigned i = 6; i < 10; i++) assert(out[i] == 0);
+
+    /* A reset turns the sends off and keeps the source. */
+    start();
+    disc_left = 10;
+    disc_asked = 0;
+    run(1);
+    assert(disc_asked == 1 && out[0] == 0 && out[1] == 0);
+    kr_mixer_cd(NULL, NULL);
+    run(1);
+    assert(disc_asked == 1);
+}
+
 int main(void) {
+    disc_input();
     pcm16_plays_once_at_full_level();
     level_pan_and_send();
     settings_wait_for_the_key();

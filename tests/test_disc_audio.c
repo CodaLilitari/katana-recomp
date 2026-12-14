@@ -1,13 +1,17 @@
-/* Timed drive status against a synthetic disc.toc from tools/test_runtime.py.
+/* Timed drive status, and what the drive plays, against a synthetic disc.toc and audio
+ * tracks from tools/test_runtime.py.
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr.h"
+#include "kr/kr_mixer.h"
 
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 void kr_runtime_init(void);
 int kr_disc_open(const char *dir);
+void kr_disc_cdda(const char *dir);
 int kr_gdrom_call(kr_ctx *c);
 const kr_fn_entry kr_fn_table[] = {{0, 0}}, kr_continuation_table[] = {{0, 0}};
 const uint32_t kr_fn_count = 0, kr_continuation_count = 0;
@@ -149,10 +153,121 @@ static void test_reset_and_long_intervals(kr_ctx *c) {
     expect_state(c, 1, 0x13);
 }
 
+/* What the drive plays reaches the mixer, sample for sample. tools/test_runtime.py writes
+ * track02.raw, track03.raw and music/track07.raw with the pattern below, and a track04.raw
+ * of the wrong size. */
+#define HEARD_MAX 100000u
+static int16_t heard[2u * HEARD_MAX];
+static unsigned heard_frames;
+
+static void hear(const int16_t *frames, unsigned count, void *user) {
+    (void)user;
+    assert(heard_frames + count <= HEARD_MAX);
+    memcpy(heard + 2u * heard_frames, frames, 4u * count);
+    heard_frames += count;
+}
+
+static void listen(uint64_t cycles) {
+    kr_cycles += cycles;
+    kr_mixer_render(kr_audio_tick());
+}
+
+static void expect_track(unsigned at, unsigned track, unsigned frame, unsigned count) {
+    assert(at + count <= heard_frames);
+    for (unsigned i = 0; i < count; i++) {
+        int left = (int)(((frame + i) * 37u + track * 1000u) % 30000u) - 15000;
+        if (heard[2u * (at + i)] != left || heard[2u * (at + i) + 1u] != -left - 1) {
+            fprintf(stderr, "frame %u: heard %d %d, expected track %u frame %u (%d %d)\n", at + i,
+                    heard[2u * (at + i)], heard[2u * (at + i) + 1u], track, frame + i, left, -left - 1);
+            assert(0);
+        }
+    }
+}
+
+static void expect_silence(unsigned at, unsigned count) {
+    assert(at + count <= heard_frames);
+    for (unsigned i = 2u * at; i < 2u * (at + count); i++) assert(heard[i] == 0);
+}
+
+static void start_listening(void) {
+    static uint8_t memory[16];
+    kr_cycles = 0;
+    kr_mixer_reset(memory, sizeof memory);
+    kr_mixer_set_sink(hear, NULL);
+    kr_mixer_cd_send(15, 15);
+    heard_frames = 0;
+}
+
+static void test_samples(kr_ctx *c) {
+    /* Tracks 2 and 3 are one second together. Pause after a quarter of it. */
+    /* Nothing asks for a mix between the commands: each one mixes what came before it. */
+    start_listening();
+    kr_cycles += SECOND / 100;                      /* 441 frames before the drive plays */
+    assert(command(c, 20, 2, 3, 0) == 2);
+    kr_cycles += SECOND / 4;                        /* 11,025 frames */
+    assert(command(c, 22, 0, 0, 0) == 2);
+    kr_cycles += SECOND;
+    assert(command(c, 23, 0, 0, 0) == 2);
+    listen(SECOND);
+    assert(heard_frames == 441u + 11025u + 44100u + 44100u);
+    expect_silence(0, 441);
+    expect_track(441, 2, 0, 588);
+    expect_track(441 + 588, 3, 0, 11025 - 588);
+    expect_silence(441 + 11025, 44100);
+    expect_track(441 + 11025 + 44100, 3, 11025 - 588, 44100 - 11025);
+    expect_silence(441 + 11025 + 44100 + 33075, 11025);
+    expect_state(c, 1, 0x13);
+
+    /* Two repeats are three passes; fifteen never stop. */
+    start_listening();
+    assert(command(c, 20, 2, 2, 2) == 2);
+    listen(SECOND / 10);
+    assert(heard_frames == 4410);
+    for (unsigned pass = 0; pass < 3; pass++) expect_track(588 * pass, 2, 0, 588);
+    expect_silence(3 * 588, 4410 - 3 * 588);
+    start_listening();
+    assert(command(c, 20, 2, 2, 15) == 2);
+    listen(SECOND / 10);
+    for (unsigned pass = 0; pass < 7; pass++) expect_track(588 * pass, 2, 0, 588);
+    expect_track(7 * 588, 2, 0, 4410 - 7 * 588);
+
+    /* A stop cuts it off where it is; a track whose file is the wrong size is silent. */
+    kr_cycles += SECOND / 100;
+    assert(command(c, 33, 0, 0, 0) == 2);
+    listen(SECOND / 100);
+    expect_track(4410, 2, 294, 294);                /* 4410 frames are seven and a half passes */
+    expect_track(4704, 2, 0, 147);
+    expect_silence(4851, 441);
+    start_listening();
+    assert(command(c, 20, 4, 4, 0) == 2);
+    listen(SECOND / 10);
+    expect_silence(0, 4410);
+    expect_state(c, 3, 0x11);
+
+    /* The files can live somewhere other than beside disc.toc. */
+    kr_disc_cdda("music");
+    assert(kr_disc_open("second"));
+    start_listening();
+    assert(command(c, 20, 7, 7, 0) == 2);
+    listen(SECOND / 2);
+    expect_track(0, 7, 0, 22050);
+    kr_disc_cdda(NULL);
+    assert(kr_disc_open("second"));                 /* no files beside this one's disc.toc */
+    start_listening();
+    assert(command(c, 20, 7, 7, 0) == 2);
+    listen(SECOND / 10);
+    expect_silence(0, 4410);
+
+    kr_mixer_set_sink(NULL, NULL);
+    kr_cycles = 0;
+    assert(kr_disc_open("."));
+}
+
 int main(void) {
     kr_ctx c = {0};
     kr_runtime_init();
     assert(kr_disc_open("."));
+    test_samples(&c);
     test_clock(&c);
     test_rejections(&c);
     test_reopen(&c);

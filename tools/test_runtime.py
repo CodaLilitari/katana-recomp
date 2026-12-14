@@ -19,7 +19,7 @@ SUITES = {
     "mixer": ("mixer",),
     "maple": ("maple",),
     "dev_rtc": ("dev", "aica", "mixer", "maple"),
-    "gdrom_getscd": ("disc",),
+    "gdrom_getscd": ("disc", "mixer"),
     "dev_dma": (*CORE, "texture"),
     "ocram": CORE,
     "texture": (*CORE, "texture"),
@@ -311,6 +311,15 @@ def main():
                 (Path(tmp) / "disc.toc").write_text(
                     "1 data 0 45000 -\n2 audio 45000 1 -\n3 audio 45001 74 -\n"
                     "4 audio 45100 75 -\n5 data 45175 150 -\n", encoding="ascii")
+                # Audio tracks as `dcdisc.py audio` writes them, with a pattern the test knows.
+                def raw(track, sectors):
+                    lefts = [((n * 37 + track * 1000) % 30000) - 15000 for n in range(sectors * 588)]
+                    return b"".join(struct.pack("<hh", left, -left - 1) for left in lefts)
+                (Path(tmp) / "track02.raw").write_bytes(raw(2, 1))
+                (Path(tmp) / "track03.raw").write_bytes(raw(3, 74))
+                (Path(tmp) / "track04.raw").write_bytes(bytes(10))      # wrong size: ignored
+                (Path(tmp) / "music").mkdir()
+                (Path(tmp) / "music" / "track07.raw").write_bytes(raw(7, 75))
                 # Reopen another disc while a PLAY result is outstanding.
                 for folder, body in {
                     "second": "1 data 0 1 track01.iso\n7 audio 45000 75 -\n",

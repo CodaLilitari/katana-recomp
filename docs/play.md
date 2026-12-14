@@ -1,6 +1,6 @@
 # The play front end
 
-`runtime/play` turns a recompiled program into a window you can play in: frames drawn on the GPU as the game requests them, keyboard and controller input, and the virtual 60 Hz held against the host clock. **There is no sound yet.** The headless runner and its traces are unchanged; this is a second front end on the same runtime.
+`runtime/play` turns a recompiled program into a window you can play in: frames drawn on the GPU as the game requests them, keyboard and controller input, and the virtual 60 Hz held against the host clock, with the runtime's [mixed sound](#sound) on the default playback device. The headless runner and its traces are unchanged; this is a second front end on the same runtime.
 
 It needs [SDL3](https://www.libsdl.org) (zlib licence) and an OpenGL 3.3 driver. Nothing from SDL or OpenGL is vendored here. SDL3 is the current SDL line; its audio streams and GPU API are what the sound work and a later renderer will build on.
 
@@ -78,9 +78,29 @@ The program prints these counters when it exits.
 
 For a game, `--shot REQUEST=FILE.ppm` saves the frame drawn for a given render request, and `--unthrottled` removes the pacing; with the same `KR_MAPLE_SCRIPT` the request numbers match the headless runner's, so a GPU frame can be compared with the CPU preview of the same request. `--probe X,Y` with `--shot` lists the polygons that cover one pixel of that frame, in drawing order, with their state words, depth and texture coordinates. OpenDemolition's [play guide](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md) has the measured comparisons.
 
+## Sound
+
+The mixer's samples go to SDL3's default playback device. `--mute` switches that off and `--unthrottled` runs without it. `--cdda DIR` names the disc's [audio tracks](chd.md#audio-tracks) (default: `KR_CDDA`, then the `--disc` directory); without them the music is silent and nothing else changes.
+
+The game and the device run on different clocks, so a cushion is kept between them: 40 ms plus one of the device's own pieces, and at least 60 ms.
+
+- **Once a frame the stream's speed is nudged**, in proportion to how far the smoothed queue is from that target and never by more than 1%. That absorbs the difference between the two clocks, and a display a little off 60 Hz.
+- **A stream that has run dry** (the first sound, or the game stalled) starts again behind a cushion of silence. The test is "nothing to hand over", because a stream that converts the sample rate keeps a few samples back and never reports an empty queue.
+- **More than 300 ms queued is dropped.** Fast-forward (Tab) is silent.
+- **A frame that ends more than 4 ms late is not made up for.** The next one is timed from now. Racing to catch up would hand the device a burst it could only play late.
+
+Two lines report it, one at the start and one at exit:
+
+```text
+katana-recomp: sound: dummy, 44100 Hz in pieces of 23 ms, 63 ms kept queued
+katana-recomp: sound: started 8 times, dropped late sound 0 times, 18 to 104 ms queued at a frame, played at 0.9938 to 1.0057 of its speed
+```
+
+`KR_LOG_SOUND=1` adds a line a second, and one for each restart or drop with its frame number. Those two lines are from 14 December 2026: 2,400 paced frames of Demolition's `shell` script at `--scale 1` with SDL's dummy device, under Xvfb and Mesa's software renderer. The eight restarts are frames that renderer took too long over; at the default scale it cannot hold 60 frames a second in a 3D menu and the stream runs dry every few frames, which is what a machine too slow for the game will sound like. **The dummy device's own clock is about one percent off, and nobody has listened to this path.** An earlier version cleared the queue whenever it passed a quarter of a second and never noticed a dry stream. Coda saw the first when she captured that version's output with SDL's disk driver: about 250 ms of sound, then 50 ms of silence, repeating. That driver keeps its own time, so it does not show what a real device would have played; the weakness was real either way.
+
 ## Not done yet
 
-- **CD music, and sound checked on real hardware.** Effects, movie soundtracks and streams are [mixed natively](aica.md#the-mixer) and sent to SDL3 (`--mute` switches that off; `--unthrottled` runs without it). A 50 ms cushion keeps the device fed between frames, and sound that piles up past a quarter of a second, as after fast-forward, is dropped. That path has only run against SDL's dummy audio driver so far: nobody has heard it from this build. CD audio is not mixed yet.
+- **Sound heard on real hardware.** Effects, movie soundtracks, streams and the disc's music are [mixed natively](aica.md#the-mixer), and [the queue to the device](#sound) holds its target against SDL's dummy driver. Nobody has heard it from this build on a real device.
 - **Everything under the library boundary.** This front end runs on the baseline: recompiled libraries over device models. [The design](architecture.md#where-the-implementation-stands-and-the-decision-of-14-december-2026) replaces those family by family; the window, input, pacing and the tile-accelerator translator carry over.
 - **Presentation detail:** frames are shown when rendered rather than when the game flips the display address.
 - **Input:** rebinding, more than one controller, memory-unit saves.

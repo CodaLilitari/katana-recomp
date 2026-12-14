@@ -1,7 +1,9 @@
 """GDI track extents and exports using miniature synthetic sectors only."""
 
 import contextlib
+import hashlib
 import io
+import struct
 import sys
 import tempfile
 import unittest
@@ -59,6 +61,47 @@ class GdiTracks(unittest.TestCase):
         self.assertEqual(self.export(), 0)
         self.assertFalse((self.out / "track02.iso").exists())
         self.assertIn("2 audio 451 1 -", (self.out / "disc.toc").read_text())
+
+    def audio(self, *tracks):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                status = dcdisc.main(["audio", str(self.gdi), str(self.out), *map(str, tracks)])
+            except SystemExit as exc:
+                status = exc.code
+        return status, out.getvalue(), err.getvalue()
+
+    def test_audio_export_is_little_endian_and_checked(self):
+        # A slow ramp: as little-endian samples it is smooth, with the bytes swapped it is not.
+        ramp = b"".join(struct.pack("<hh", 300 * i, -300 * i) for i in range(-50, 50)) * 6
+        sound = (ramp + bytes(2352))[:2352]
+        (self.root / "music.raw").write_bytes(sound + bytes(2352))
+        (self.root / "data.iso").write_bytes(COOKED)
+        self.gdi.write_text("2\n2 451 0 2352 music.raw 0\n3 45000 4 2048 data.iso 0\n", encoding="ascii")
+        with gdrom.open_image(str(self.gdi)) as disc:
+            self.assertEqual(disc.read_audio_sector(451), sound)
+            with self.assertRaises(gdrom.GdRomError):
+                disc.read_audio_sector(45000)                    # a data track
+            disc.audio_big_endian = True                         # as a CHD stores it
+            swapped = disc.read_audio_sector(451)
+            self.assertEqual(swapped[0::2], sound[1::2])
+            self.assertEqual(swapped[1::2], sound[0::2])
+        status, listing, _ = self.audio()
+        self.assertEqual(status, 0)
+        self.assertEqual((self.out / "track02.raw").read_bytes(), sound + bytes(2352))
+        row = listing.splitlines()[1].split()
+        self.assertEqual(row[:5], ["2", "451", "2", "0.03", "15000"])
+        self.assertEqual(row[5], hashlib.sha256(sound + bytes(2352)).hexdigest())
+        self.assertNotEqual(self.audio()[0], 0)                  # never overwrite
+        self.assertNotEqual(self.audio(3)[0], 0)                 # a data track is not audio
+
+    def test_audio_export_refuses_swapped_samples(self):
+        ramp = b"".join(struct.pack(">hh", 300 * i, -300 * i) for i in range(-50, 50)) * 6
+        (self.root / "music.raw").write_bytes((ramp + bytes(2352))[:2352])
+        self.gdi.write_text("1\n2 451 0 2352 music.raw 0\n", encoding="ascii")
+        status, _, err = self.audio()
+        self.assertNotEqual(status, 0)
+        self.assertIn("reads as noise", err)
 
     def test_invalid_track_layout_fails_before_export(self):
         (self.root / "a").write_bytes(COOKED * 2)

@@ -6,7 +6,12 @@
  * blank (read input, show the frame, wait for the next 1/60 s) and at every render
  * request (draw the submitted scene on the GPU). Input reaches the game only through
  * the controller interface, sampled once per vertical blank, so a run is still a pure
- * function of the disc and the per-frame input. There is no sound yet.
+ * function of the disc and the per-frame input. Sound is what the runtime's mixer
+ * produces on the game's clock, handed to the default playback device.
+ *
+ *     --cdda DIR             the disc's audio tracks, as tools/dcdisc.py audio writes them
+ *                            (default: KR_CDDA, then the --disc directory); without them
+ *                            the music is silent
  *
  * Options for tests and measurements:
  *     --no-vsync             do not wait for the display when showing a frame
@@ -17,6 +22,7 @@
  *     --probe X,Y            with --shot: list the polygons covering that pixel
  *     --load-address ADDR    where the boot executable goes (default 0x8C010000)
  * KR_MAPLE_SCRIPT (docs/maple.md) still applies and is combined with live input.
+ * KR_LOG_SOUND adds a line a second about the queue to the sound device (docs/play.md).
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -37,6 +43,7 @@
 void kr_runtime_init(void);
 void kr_bios_install(kr_ctx *c);
 int kr_disc_open(const char *dir);
+void kr_disc_cdda(const char *dir);
 uint32_t kr_disc_read(uint32_t lba, uint32_t count, uint8_t *dst);
 void kr_call(kr_ctx *c, uint32_t target);
 
@@ -53,6 +60,8 @@ static SDL_Window *window;
 static SDL_Gamepad *pad;
 static int unthrottled, fullscreen, vsync = 1, mute;
 static SDL_AudioStream *audio;
+static struct { unsigned starts, drops; int least, most; float slowest, fastest; } audio_stats =
+    {0, 0, 1 << 30, 0, 1.0f, 1.0f};
 static uint64_t frame, frame_limit, requests, presented_requests;
 static uint64_t deadline, second_start, second_frames, second_requests;   /* host nanoseconds */
 #define FRAME_NS (UINT64_C(1000000000) / 60u)
@@ -69,6 +78,12 @@ static void finish(int status) {
             (unsigned long long)s->triangles, (unsigned long long)s->batches,
             (unsigned long long)s->texture_decodes, (unsigned long long)s->dropped,
             (unsigned long long)s->unsupported);
+    if (audio && audio_stats.starts)
+        fprintf(stderr, "katana-recomp: sound: started %u times, dropped late sound %u times, "
+                "%d to %d ms queued at a frame, played at %.4f to %.4f of its speed\n",
+                audio_stats.starts, audio_stats.drops,
+                audio_stats.least * 1000 / (int)KR_MIXER_RATE, audio_stats.most * 1000 / (int)KR_MIXER_RATE,
+                (double)audio_stats.slowest, (double)audio_stats.fastest);
     if (shots_done < shot_count) {
         fprintf(stderr, "katana-recomp: %u requested frames were never reached\n", shot_count - shots_done);
         if (!status) status = 4;
@@ -105,6 +120,8 @@ static void open_pad(void) {
     SDL_free(ids);
     if (pad) fprintf(stderr, "katana-recomp: controller: %s\n", SDL_GetGamepadName(pad));
 }
+
+static void pace_audio(int fast);
 
 static void read_input(void) {
     SDL_Event e;
@@ -184,26 +201,69 @@ static void read_input(void) {
     kr_maple_set_buttons((uint16_t)buttons);
     kr_maple_set_analog(x, y, (uint8_t)left, (uint8_t)right);
     if (fast) deadline = 0;                           /* Tab held: skip the wait this frame */
+    pace_audio(fast);
 }
 
 /* ---- sound ------------------------------------------------------------------------------------------ */
 
-#define AUDIO_CUSHION (KR_MIXER_RATE / 20u)      /* 50 ms of silence ahead of the game's sound */
-#define AUDIO_LIMIT   (KR_MIXER_RATE)            /* bytes: a quarter of a second in the queue */
+#define AUDIO_LIMIT_MS 300                /* more than this queued is sound that would play late */
 
-/* The mixer produces a frame's worth of samples at a time, on the game's clock. A short
- * cushion keeps the device fed between frames. After fast-forward or a stall, what has
- * piled up is dropped instead of being played late. */
+static int audio_skip;                   /* fast-forward has nothing to listen to */
+static int audio_log;                    /* KR_LOG_SOUND: a line a second, and one per start or drop */
+static int audio_target;                 /* frames kept between the game and the device */
+static double audio_fill;                /* frames in the queue, smoothed over half a second */
+
+/* The mixer hands over a frame's worth of samples in pieces, on the game's clock, and the
+ * device takes them in pieces of its own on another clock, so a cushion is kept between
+ * the two. Two things can go wrong, both audible and both counted for the line printed
+ * at exit. The stream runs dry (the first sound, or the game stalled): it starts again
+ * behind a cushion of silence. Or far too much piles up: the pile is dropped. */
 static void on_audio(const int16_t *frames, unsigned count, void *user) {
-    static const int16_t silence[2u * AUDIO_CUSHION];
+    static const int16_t silence[2u * 1024u];
     (void)user;
-    int queued = SDL_GetAudioStreamQueued(audio);
-    if (queued > (int)AUDIO_LIMIT) {
+    if (audio_skip) return;
+    int queued = SDL_GetAudioStreamQueued(audio) / 4;
+    if (queued > AUDIO_LIMIT_MS * (int)KR_MIXER_RATE / 1000) {
         SDL_ClearAudioStream(audio);
-        queued = 0;
+        audio_stats.drops++;
+        if (audio_log) fprintf(stderr, "sound: frame %llu dropped %d ms\n", (unsigned long long)frame,
+                               queued * 1000 / (int)KR_MIXER_RATE);
     }
-    if (queued <= 0) SDL_PutAudioStreamData(audio, silence, (int)sizeof silence);
+    /* "Nothing to hand over" is the test, not "nothing queued": a stream that is changing
+     * the sample rate keeps a few of the last samples back until more arrive. */
+    if (SDL_GetAudioStreamAvailable(audio) <= 0) {
+        for (int left = audio_target; left > 0; left -= 1024)
+            SDL_PutAudioStreamData(audio, silence, (left < 1024 ? left : 1024) * 4);
+        audio_fill = audio_target;
+        audio_stats.starts++;
+        if (audio_log) fprintf(stderr, "sound: frame %llu started\n", (unsigned long long)frame);
+    }
     SDL_PutAudioStreamData(audio, frames, (int)(count * 4u));
+}
+
+/* Once a frame. The game's 60 Hz and the sound device's sample clock never agree exactly,
+ * so the queue would creep up or down until it overflowed or ran dry. Playing a little
+ * fast or slow, in proportion to how far the smoothed queue is from its target and never
+ * by more than one percent, holds it there. */
+static void pace_audio(int fast) {
+    if (!audio) return;
+    if (fast != audio_skip) {
+        audio_skip = fast;
+        if (fast) SDL_ClearAudioStream(audio);
+    }
+    if (fast || !audio_stats.starts) return;
+    int queued = SDL_GetAudioStreamQueued(audio) / 4;
+    if (queued < audio_stats.least) audio_stats.least = queued;
+    if (queued > audio_stats.most) audio_stats.most = queued;
+    audio_fill += (queued - audio_fill) / 32.0;
+    double ratio = 1.0 + (audio_fill - audio_target) / (4.0 * KR_MIXER_RATE);
+    float speed = (float)(ratio < 0.99 ? 0.99 : ratio > 1.01 ? 1.01 : ratio);
+    SDL_SetAudioStreamFrequencyRatio(audio, speed);
+    if (speed < audio_stats.slowest) audio_stats.slowest = speed;
+    if (speed > audio_stats.fastest) audio_stats.fastest = speed;
+    if (audio_log && frame % 60u == 0)
+        fprintf(stderr, "sound: frame %llu queue %d ms (smoothed %d) speed %.4f\n", (unsigned long long)frame,
+                queued * 1000 / (int)KR_MIXER_RATE, (int)(audio_fill * 1000.0 / KR_MIXER_RATE), (double)speed);
 }
 
 static void open_audio(void) {
@@ -216,6 +276,17 @@ static void open_audio(void) {
         audio = NULL;
         return;
     }
+    /* The cushion has to outlast one video frame and one piece of the device's size with
+     * room to spare: 40 ms plus the device's piece, and never under 60 ms. */
+    SDL_AudioSpec device = {0};
+    int piece = 0, piece_ms = 0;
+    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(audio), &device, &piece) && device.freq > 0)
+        piece_ms = piece * 1000 / device.freq;
+    int target_ms = 40 + piece_ms < 60 ? 60 : 40 + piece_ms > 200 ? 200 : 40 + piece_ms;
+    audio_target = target_ms * (int)KR_MIXER_RATE / 1000;
+    audio_log = getenv("KR_LOG_SOUND") != NULL;
+    fprintf(stderr, "katana-recomp: sound: %s, %d Hz in pieces of %d ms, %d ms kept queued\n",
+            SDL_GetCurrentAudioDriver(), device.freq, piece_ms, target_ms);
     kr_mixer_set_sink(on_audio, NULL);
 }
 
@@ -232,15 +303,17 @@ static void on_vblank(kr_ctx *c) {
     SDL_GL_SwapWindow(window);
     presented_requests = requests;
 
-    /* Hold the virtual 60 Hz against the host clock. Late by more than a quarter of a
-     * second (a long load, a dragged window): start again from now instead of racing. */
+    /* Hold the virtual 60 Hz against the host clock. A frame that ends more than 4 ms late
+     * (a long load, a dragged window, a display slower than 60 Hz) is not made up for: the
+     * next one is timed from now. Racing to catch up would only hand the sound device a
+     * burst it has to play late. */
     uint64_t now = SDL_GetTicksNS();
     if (!unthrottled && deadline) {
         if (now < deadline) {
             SDL_DelayPrecise(deadline - now);
             now = SDL_GetTicksNS();
         }
-        deadline = now - deadline > UINT64_C(250000000) ? now + FRAME_NS : deadline + FRAME_NS;
+        deadline = now - deadline > UINT64_C(4000000) ? now + FRAME_NS : deadline + FRAME_NS;
     } else {
         deadline = now + FRAME_NS;
     }
@@ -284,10 +357,12 @@ static void *load_gl(const char *name) {
 
 static int usage(const char *program) {
     fprintf(stderr,
-            "usage: %s 1ST_READ.BIN --disc TRACKS [--scale N] [--fullscreen] [--no-vsync] [--mute]\n"
-            "       [--unthrottled] [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y]\n"
-            "       [--load-address ADDR]\n"
+            "usage: %s 1ST_READ.BIN --disc TRACKS [--cdda AUDIO] [--scale N] [--fullscreen]\n"
+            "       [--no-vsync] [--mute] [--unthrottled] [--frames N] [--shot REQUEST=FILE.ppm]\n"
+            "       [--probe X,Y] [--load-address ADDR]\n"
             "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
+            "AUDIO holds the disc's music as written by tools/dcdisc.py audio (default: KR_CDDA,\n"
+            "then TRACKS). Without it the music is silent.\n"
             "Keys: arrows or WASD steer, J K U I = A B X Y, Q E = triggers, Enter = Start,\n"
             "      Tab = fast forward, F11 = full screen, F12 = save the frame, Esc = quit.\n",
             program);
@@ -305,6 +380,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--no-vsync")) vsync = 0;
         else if (!strcmp(a, "--mute")) mute = 1;
         else if (!strcmp(a, "--disc") && value) { disc = value; i++; }
+        else if (!strcmp(a, "--cdda") && value) { kr_disc_cdda(value); i++; }
         else if (!strcmp(a, "--scale") && value) { scale = (unsigned)strtoul(value, NULL, 10); i++; }
         else if (!strcmp(a, "--frames") && value) { frame_limit = strtoull(value, NULL, 10); i++; }
         else if (!strcmp(a, "--load-address") && value) { base = (uint32_t)strtoul(value, NULL, 0); i++; }

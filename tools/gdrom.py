@@ -56,6 +56,7 @@ class GdRomError(Exception):
 
 class _Image:
     tracks: list[TrackSpan]
+    audio_big_endian = False   # byte order of 16-bit samples as read_raw_sector returns them
 
     def close(self) -> None:
         pass
@@ -88,6 +89,20 @@ class _Image:
 
     def read_sectors(self, lba: int, count: int) -> bytes:
         return b"".join(self.read_sector(lba + i) for i in range(count))
+
+    def read_audio_sector(self, lba: int) -> bytes:
+        """2352 bytes of an audio track: 588 stereo frames, 16-bit little-endian, left first."""
+        t = self.track_for_lba(lba)
+        if not t.is_audio:
+            raise GdRomError(f"LBA {lba} is in data track {t.number}")
+        raw = self.read_raw_sector(lba)
+        if len(raw) != 2352:
+            raise GdRomError(f"audio track {t.number} has {len(raw)}-byte sectors")
+        if not self.audio_big_endian:
+            return raw
+        swapped = bytearray(raw)
+        swapped[0::2], swapped[1::2] = raw[1::2], raw[0::2]
+        return bytes(swapped)
 
     # boot area ------------------------------------------------------------
     def read_ipbin(self) -> bytes:
@@ -164,6 +179,8 @@ class _Image:
 
 
 class ChdImage(_Image):
+    audio_big_endian = True    # a CHD keeps CD audio with the high byte of each sample first
+
     def __init__(self, path: str):
         self.chd = ChdFile(path)
         try:
