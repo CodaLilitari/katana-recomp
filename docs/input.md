@@ -15,7 +15,7 @@ The [play build](play.md) gives the game up to four Dreamcast controllers, one p
 
 **Every gamepad connected plays the one controller.** Pads can be plugged in and pulled out while the game runs, up to eight at once. Buttons held on any of them are held, and the stick pushed furthest wins. The mouse does nothing until a bindings file gives it a part, and a file can [give players 2 to 4 their own controllers](#two-to-four-players).
 
-The window keeps four keys for itself, and they cannot be bound: Esc quits, F10 lets go of the mouse or takes it again, F11 switches full screen, and F12 saves the frame.
+The window keeps six keys for itself, and they cannot be bound: Esc quits, F5 saves the game's state and F9 loads it back ([save states](state.md)), F10 lets go of the mouse or takes it again, F11 switches full screen, and F12 saves the frame.
 
 ## A bindings file
 

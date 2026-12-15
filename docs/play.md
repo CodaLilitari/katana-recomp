@@ -28,6 +28,7 @@ PATH_TO/kr_play ../dc-work/boot/1ST_READ.BIN --disc ../dc-work/tracks
 | Enter | Start |
 | Every gamepad connected | Buttons, D-pad, left stick and triggers as labelled |
 | Tab (hold) | Fast forward |
+| F5, F9 | Save the game's state, load it back ([below](#save-states)) |
 | F10, F11, F12, Esc | Let go of or take the mouse, full screen, save the frame as `katana-frame-NNN.ppm`, quit |
 
 That is the built-in table. `--bindings FILE` changes it and can give the mouse a part: buttons, the wheel, and steering. [Keyboard, mouse and gamepads](input.md) has the file format, how the mouse steers and how all of it is checked. A game project keeps the file that suits its game.
@@ -35,6 +36,10 @@ That is the built-in table. `--bindings FILE` changes it and can give the mouse 
 ### Saves
 
 `--memory FOLDER` plugs in [memory units](maple.md#memory-units) kept in that folder, which is made if it is missing. `A1.bin` is the unit in port A, made and formatted the first time; `A2.bin` and `B1.bin` to `D2.bin` are used if they are there, a port's once it has a controller. A game saves and loads through them as it would on the console, with its own save library over the bus or with [Katana's native one](backup.md) if the build has it; either way the units are the same files. Without the option the game finds no unit, which is what the [checks](#checking-it) and the reference cases assume. `tools/test_play.py` checks that the folder and a formatted unit are made, and that a unit put there is used.
+
+### Save states
+
+F5 saves the whole machine in `states/quick.state` and F9 loads it back, each at the next [safe point](state.md#safe-points), which comes after every vertical blank: the game goes on from exactly where it was, sound and picture included. `--states FOLDER` keeps the file somewhere else. `--load-state FILE` starts from a snapshot, and `--save-state N:FILE` writes one at the Nth frame's safe point; `KR_STATE_HASHES=FILE` writes each safe point's fingerprints as the [headless runner](state.md#the-headless-runner) does. A snapshot belongs to one build: another build, or the same one with other options, refuses it and says so. Memory units are not part of it, as a real one would not be. [state.md](state.md#the-play-build) has what the front end adds and how it is checked.
 
 ## How it fits the runtime
 
@@ -127,6 +132,8 @@ On 15 December 2026 Demolition's play build with every native library ran the `s
 `python -B tools/test_play.py` builds the disc-free [Afterglow scene](preview.md#try-it-without-a-disc) as a play program, draws it on the GPU and compares the frame with the CPU preview's image in `docs/images/afterglow.png`. It then checks [texture packs](#texture-packs) on the scene's one texture: the image written is that texture, texel for texel, under the digest Python works out for it, and `textures.tsv` lists it as drawn (clamped both ways, filtered, translucent, its alpha seen, from an 8-bit palette of ARGB8888); a pack with it at twice the size draws the same frame, waiting for the image and, with each read held back 200 ms, read in the background and drawn as it was until then; and a pack with a clear image takes away the lights it drew and nothing else. The program is built to draw the scene again about every frame, so that a later frame can show an image read in the background. It takes the same `--sdl` option as the build. It passes when at least 99.5% of pixels are within 8/255 per channel. On 14 December 2026, with SDL 3.4.22 and Mesa's software renderer (llvmpipe 25.2) under Xvfb, 99.976% were. It exits with status 77 when SDL3 or a display is missing. On Linux without a display it uses `xvfb-run` when installed.
 
 `python -B tools/test_upscale_pack.py` checks the [upscale tool](#upscaling-a-dump-with-a-model) with small models it makes itself, so it needs no download: a network whose last layer is zero must enlarge each texture texel for texel where it can be seen, and one with random weights must give a repeating texture edges that meet (the middle of nine copies of it), the same result in pieces as whole, each axis framed as the list says, and cut-outs only 0 or 255; one-colour and invisible textures are left out, a second run makes nothing, a model failing in bf16 falls back to fp32, and a `.pth` holding code is refused without running it. It exits with status 77 without torch, spandrel, numpy or Pillow.
+
+It then checks [save states](#save-states): in one run F9 with nothing saved, a state written at the tenth safe point, F5 at frame 20 and F9 at frame 30; in a second process the tenth safe point's state loaded at its start; and a state cut short refused. Every safe point that comes twice, in either run, has the same fingerprints both times.
 
 For a game, `--shot REQUEST=FILE.ppm` saves the frame drawn for a given render request, and `--unthrottled` removes the pacing; with the same `KR_MAPLE_SCRIPT` the request numbers match the headless runner's, so a GPU frame can be compared with the CPU preview of the same request. `--probe X,Y` with `--shot` lists the polygons that cover one pixel of that frame, in drawing order, with their state words, depth and texture coordinates. OpenDemolition's [play guide](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md) has the measured comparisons.
 

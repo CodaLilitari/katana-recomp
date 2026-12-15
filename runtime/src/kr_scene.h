@@ -28,4 +28,10 @@ const kr_scene *kr_scene_select(kr_recorder *r, const uint8_t *vram, size_t byte
                                 uint32_t region_base, uint32_t param_cfg,
                                 uint32_t isp_feed, int incomplete, const char **error);
 
+/* For save states (kr_state.h), with the recorder as the user pointer: the recordings, so that
+ * a render after a load draws what the game sent before it. */
+size_t kr_scene_state_size(void *recorder);
+void kr_scene_state_save(void *recorder, uint8_t *out);
+int kr_scene_state_load(void *recorder, const uint8_t *in, size_t size, int apply);
+
 #endif

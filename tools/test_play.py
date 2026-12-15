@@ -4,7 +4,9 @@ compare it with the CPU preview's image (docs/images/afterglow.png). Then check 
 packs: write the scene's texture out, and draw the scene with a pack made from it
 (docs/play.md#texture-packs). Then check live input: stage key presses, mouse movement
 and a gamepad on SDL's event queue and compare the controller the game would be given,
-frame by frame (docs/input.md).
+frame by frame (docs/input.md). Then check save states (docs/state.md): F5 and F9 in one
+run, and a state written at one safe point and loaded by another process, with every safe
+point's fingerprints the same wherever it comes again.
 
 Needs SDL3 development files, an OpenGL 3.3 driver and a display. On Linux without a
 display it uses xvfb-run when that is installed (Mesa's software renderer is enough).
@@ -152,6 +154,45 @@ def check_input(run, exe, boot, tmp, env):
     if (first.returncode or again.returncode or first.stdout != again.stdout
             or "a = key:LShift\n" not in first.stdout or "mouse-steer = wheel\n" not in first.stdout):
         return f"--print-bindings: status {first.returncode} and {again.returncode}\n{first.stdout}{first.stderr}"
+    return None
+
+
+STATE_LINE = re.compile(r"^(\d+) (\d+) ([0-9a-f]{16}) ([0-9a-f]{16})$", re.M)
+
+
+def check_states(run, exe, boot, tmp, env):
+    """Save states: returns what is wrong, or None."""
+    def play(name, *options, staged=None):
+        hashes = tmp / f"{name}-hashes.txt"
+        extra = {"KR_STATE_HASHES": str(hashes), **({"KR_PLAY_INPUT": staged} if staged else {})}
+        result = subprocess.run([*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "40",
+                                 "--states", "states", *options], cwd=tmp, env={**env, **extra},
+                                capture_output=True, text=True, timeout=120)
+        lines = STATE_LINE.findall(hashes.read_text(encoding="ascii")) if hashes.is_file() else []
+        return result.returncode, result.stdout + result.stderr, [(int(n), c, g, h) for n, c, g, h in lines]
+
+    # F9 with nothing saved yet, F5 at frame 20 and F9 at frame 30: back to safe point 21.
+    status, log, first = play("first", "--save-state", "10:ten.state", staged="5:+F9,6:-F9,20:+F5,21:-F5,30:+F9,31:-F9")
+    numbers = [n for n, *_ in first]
+    if status or numbers != [*range(1, 31), *range(21, 40)] or not all(
+            text in log for text in ("state: nothing this build can load in states/quick.state at safe point 6",
+                                     "state: saved ten.state at safe point 10",
+                                     "state: saved states/quick.state at safe point 21",
+                                     "state: loaded states/quick.state at safe point 21")):
+        return f"F5 and F9: status {status}, safe points {numbers}\n{log}"
+    status, log, second = play("second", "--load-state", "ten.state")
+    if status or [n for n, *_ in second] != list(range(10, 40)) or "state: loaded ten.state at safe point 10" not in log:
+        return f"--load-state: status {status}, safe points {[n for n, *_ in second]}\n{log}"
+    seen = {}
+    for line in first + second:
+        if seen.setdefault(line[0], line) != line:
+            return f"safe point {line[0]} came out two ways: {seen[line[0]]} and {line}"
+    # A state cut short is refused, and the run stops.
+    data = (tmp / "ten.state").read_bytes()
+    (tmp / "short.state").write_bytes(data[:-1])
+    status, log, _ = play("short", "--load-state", "short.state")
+    if status != 1 or "short.state is not a save state this build can load" not in log:
+        return f"a state cut short: status {status}\n{log}"
     return None
 
 
@@ -384,6 +425,7 @@ def main(argv=None):
             shutil.copy2(frame, args.keep / "frame.ppm")
         wrong_textures = check_textures(wrapper, exe, boot, tmp, env, frame)
         wrong_input = check_input(wrapper, exe, boot, tmp, env)
+        wrong_states = check_states(wrapper, exe, boot, tmp, env)
     print(f"{share:.4%} of pixels within {TOLERANCE}/255 of the CPU preview (largest difference {worst})")
     if share < REQUIRED:
         print(f"expected at least {REQUIRED:.1%}", file=sys.stderr)
@@ -397,6 +439,10 @@ def main(argv=None):
         print(wrong_input, file=sys.stderr)
         return 1
     print(f"Live input test passed ({len(INPUT_RUNS)} staged runs)")
+    if wrong_states:
+        print(wrong_states, file=sys.stderr)
+        return 1
+    print("Save state test passed")
     return 0
 
 

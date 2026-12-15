@@ -269,8 +269,19 @@ static void light(void) {
     point(-45, 193, 0x00ff8045, END);
 }
 
+#define AGAIN 0x8C010100u   /* the loop drawing the scene again: a back edge, for safe points */
+
 static void start(kr_ctx *c) {
     ctx = c;
+#ifdef AFTERGLOW_AGAIN
+    uint32_t resume = c->resume;
+    c->resume = 0;
+    if (resume == AGAIN) goto again;
+    if (resume) {
+        kr_bad_jump(c, 0x8C010000u, resume);
+        return;
+    }
+#endif
     kr_write32(c, 0xFF000038u, 0x10);
     kr_write32(c, 0x005F802Cu, 0x1000); /* type 1 region array */
     kr_write32(c, 0x005F807Cu, 0);
@@ -301,11 +312,16 @@ static void start(kr_ctx *c) {
     kr_write32(c, 0x005F8014u, 1);
 #ifdef AFTERGLOW_AGAIN
     /* For tools/test_play.py: the same scene drawn again about every frame, so that a texture
-     * pack's image read in the background shows in a later one. */
-    for (unsigned n = 1;; n++) {
-        KR_POLL(1024);
-        if (n % 3256u == 0) kr_write32(c, 0x005F8014u, 1);
-    }
+     * pack's image read in the background shows in a later one. Written as generated code
+     * is, its count in a register and its poll at the back edge, so that a safe point can
+     * be made there and a save state go on from it. */
+    c->r[8] = 1;
+    KR_POLL_AT(1024, AGAIN);
+again:
+    if (c->r[8] % 3256u == 0) kr_write32(c, 0x005F8014u, 1);
+    c->r[8]++;
+    KR_POLL_AT(1024, AGAIN);
+    goto again;
 #else
     for (;;) KR_POLL(1024);
 #endif
@@ -313,5 +329,10 @@ static void start(kr_ctx *c) {
 
 const kr_fn_entry kr_fn_table[] = {{0x8C010000u, start}};
 const uint32_t kr_fn_count = 1;
+#ifdef AFTERGLOW_AGAIN
+const kr_fn_entry kr_continuation_table[] = {{AGAIN, start}};
+const uint32_t kr_continuation_count = 1;
+#else
 const kr_fn_entry kr_continuation_table[] = {{0, NULL}};
 const uint32_t kr_continuation_count = 0;
+#endif

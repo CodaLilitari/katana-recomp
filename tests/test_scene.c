@@ -283,6 +283,51 @@ static void limits(void) {
     kr_recorder_free(r);
 }
 
+/* A save state keeps the recordings: a render after a load draws what was sent before it. */
+static void save_state(void) {
+    kr_recorder *r = kr_recorder_create();
+    CHECK(r);
+    kr_scene_begin(r, 0, 0, 0, 1);
+    submit(r, 1);
+    submit(r, 2);
+    kr_scene_begin(r, 0, 0x1000, 0, 1);         /* a second recording, at another object list */
+    submit(r, 3);
+    size_t size = kr_scene_state_size(r);
+    uint8_t *saved = malloc(size), *again = malloc(size);
+    CHECK(saved && again);
+    kr_scene_state_save(r, saved);
+
+    kr_scene_begin(r, 0, 0, 0, 1);              /* what is sent after the save replaces the first */
+    submit(r, 7);
+    CHECK(one(r, 0, NULL)->segments[0].parameters[0].data[1] == 7);
+    CHECK(kr_scene_state_load(r, saved, size, 0) && kr_scene_state_load(r, saved, size, 1));
+    const kr_scene *s = one(r, 0, NULL);
+    CHECK(s->segments[0].count == 2 && s->segments[0].parameters[0].data[1] == 1 &&
+          s->segments[0].parameters[1].data[1] == 2);
+    s = one(r, 0x1000, NULL);
+    CHECK(s->segments[0].count == 1 && s->segments[0].parameters[0].data[1] == 3);
+    CHECK(kr_scene_state_size(r) == size);
+    kr_scene_state_save(r, again);
+    CHECK(memcmp(saved, again, size) == 0);     /* saved again, the same bytes */
+
+    /* Refused, and nothing changed: cut short, a buffer that does not exist, more parameters
+     * than there are, a parameter in a sixth list. */
+    CHECK(!kr_scene_state_load(r, saved, size - 1, 0));
+    memcpy(again, saved, size);
+    again[0] = 9;
+    CHECK(!kr_scene_state_load(r, again, size, 0));
+    memcpy(again, saved, size);
+    again[6] = 1;
+    CHECK(!kr_scene_state_load(r, again, size, 0));
+    memcpy(again, saved, size);
+    again[4u * 118u + 68u] = 5;
+    CHECK(!kr_scene_state_load(r, again, size, 0));
+    CHECK(one(r, 0, NULL)->segments[0].count == 2);
+    free(saved);
+    free(again);
+    kr_recorder_free(r);
+}
+
 int main(void) {
     double_buffer();
     multipass();
@@ -291,6 +336,7 @@ int main(void) {
     reuse();
     continuation_reuse();
     limits();
+    save_state();
     puts("scene tests passed");
     return 0;
 }

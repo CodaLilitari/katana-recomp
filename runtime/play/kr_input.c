@@ -51,7 +51,8 @@ static const struct { const char *name; uint8_t code; } keys[] = {
     {"Minus", 45}, {"Equals", 46}, {"LeftBracket", 47}, {"RightBracket", 48}, {"Backslash", 49},
     {"Semicolon", 51}, {"Apostrophe", 52}, {"Grave", 53}, {"Comma", 54}, {"Period", 55}, {"Slash", 56},
     {"CapsLock", 57},
-    {"F1", 58}, {"F2", 59}, {"F3", 60}, {"F4", 61}, {"F5", 62}, {"F6", 63}, {"F7", 64}, {"F8", 65}, {"F9", 66},
+    {"F1", 58}, {"F2", 59}, {"F3", 60}, {"F4", 61}, {"F5", KR_KEY_F5}, {"F6", 63}, {"F7", 64}, {"F8", 65},
+    {"F9", KR_KEY_F9},
     {"F10", KR_KEY_F10}, {"F11", KR_KEY_F11}, {"F12", KR_KEY_F12},
     {"Insert", 73}, {"Home", 74}, {"PageUp", 75}, {"Delete", 76}, {"End", 77}, {"PageDown", 78},
     {"Right", 79}, {"Left", 80}, {"Down", 81}, {"Up", 82},
@@ -177,7 +178,8 @@ static int source_named(const char *s, size_t n) {
         for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
             if (same(s + 4, keys[i].name, n - 4)) {
                 unsigned code = keys[i].code;
-                if (code == KR_KEY_ESCAPE || code == KR_KEY_F10 || code == KR_KEY_F11 || code == KR_KEY_F12)
+                if (code == KR_KEY_ESCAPE || code == KR_KEY_F5 || code == KR_KEY_F9 || code == KR_KEY_F10 ||
+                        code == KR_KEY_F11 || code == KR_KEY_F12)
                     return -2;
                 return SRC_KEY + (int)code;
             }

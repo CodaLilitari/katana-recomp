@@ -37,7 +37,7 @@ enum {
 };
 
 /* The play window's own keys, as keyboard usage numbers. They cannot be bound. */
-enum { KR_KEY_ESCAPE = 41, KR_KEY_F10 = 67, KR_KEY_F11 = 68, KR_KEY_F12 = 69 };
+enum { KR_KEY_ESCAPE = 41, KR_KEY_F5 = 62, KR_KEY_F9 = 66, KR_KEY_F10 = 67, KR_KEY_F11 = 68, KR_KEY_F12 = 69 };
 
 /* The built-in bindings, with everything released. */
 void kr_input_reset(void);

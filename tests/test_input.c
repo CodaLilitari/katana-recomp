@@ -242,6 +242,7 @@ static void test_files(void) {
         "a = key:J\nb = key:Nope\n",                         /* no such key */
         "a = key:\n", "a = J\n", "a = mouse:wheel\n", "a = pad:lstick\n", "a = stick:left\n",
         "a = key:Escape\n", "fast = key:F10\n", "b = key:f11\n", "b = key:F12\n",   /* the window's own */
+        "x = key:F5\n", "y = key:f9\n",
         "a key:J\n", "a\n", "= key:J\n", "a == key:J\n",
         "a = key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9\n",
         "mouse-steer = sideways\n", "mouse-steer =\n", "mouse-steer = turn wheel\n",

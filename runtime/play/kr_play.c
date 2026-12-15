@@ -58,6 +58,7 @@
 #include "kr/kr_files.h"
 #include "kr/kr_maple.h"
 #include "kr/kr_mixer.h"
+#include "kr/kr_state.h"
 #include "kr_gl.h"
 #include "kr_input.h"
 #include "kr_host.h"
@@ -85,6 +86,8 @@ static struct { unsigned starts, drops; int least, most; float slowest, fastest;
     {0, 0, 1 << 30, 0, 1.0f, 1.0f};
 static uint64_t frame, frame_limit, requests, presented_requests;
 static uint64_t deadline, second_start, second_frames, second_requests;   /* host nanoseconds */
+static uint64_t last_fps, last_rendered;
+static int save_wanted, load_wanted;        /* F5 and F9: done at the next safe point */
 #define FRAME_NS (UINT64_C(1000000000) / 60u)
 static struct { uint64_t request; const char *path; } shots[MAX_SHOTS];
 static unsigned shot_count, shots_done, manual_shots;
@@ -506,7 +509,8 @@ static int save_ppm(const char *path) {
 
 /* kr_input.h numbers keys, pad buttons and pad axes as SDL does, so they pass straight through. */
 #define SAME(ours, sdl) ((int)(ours) == (int)(sdl))
-_Static_assert(SAME(KR_KEY_ESCAPE, SDL_SCANCODE_ESCAPE) && SAME(KR_KEY_F10, SDL_SCANCODE_F10) &&
+_Static_assert(SAME(KR_KEY_ESCAPE, SDL_SCANCODE_ESCAPE) && SAME(KR_KEY_F5, SDL_SCANCODE_F5) &&
+               SAME(KR_KEY_F9, SDL_SCANCODE_F9) && SAME(KR_KEY_F10, SDL_SCANCODE_F10) &&
                SAME(KR_KEY_F11, SDL_SCANCODE_F11) && SAME(KR_KEY_F12, SDL_SCANCODE_F12), "key numbers");
 _Static_assert(SAME(KR_PAD_SOUTH, SDL_GAMEPAD_BUTTON_SOUTH) && SAME(KR_PAD_NORTH, SDL_GAMEPAD_BUTTON_NORTH) &&
                SAME(KR_PAD_START, SDL_GAMEPAD_BUTTON_START) &&
@@ -692,6 +696,10 @@ static void read_input(void) {
             if (e.key.repeat) break;
             if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
                 finish(0);
+            } else if (e.key.scancode == SDL_SCANCODE_F5) {
+                save_wanted = 1;                      /* at the next safe point */
+            } else if (e.key.scancode == SDL_SCANCODE_F9) {
+                load_wanted = 1;
             } else if (e.key.scancode == SDL_SCANCODE_F10) {
                 hold_mouse(!mouse_held);
             } else if (e.key.scancode == SDL_SCANCODE_F11) {
@@ -857,6 +865,111 @@ static void open_audio(void) {
     kr_mixer_set_sink(on_audio, NULL);
 }
 
+/* ---- save states ------------------------------------------------------------------------------------
+ * F5 saves the machine in FOLDER/quick.state (--states, default "states") and F9 loads it back,
+ * each at the next safe point (docs/state.md), which comes after every vertical blank.
+ * --load-state FILE starts from a snapshot and --save-state N:FILE writes one at safe point N,
+ * for checks; KR_STATE_HASHES=FILE writes each safe point's fingerprints, as the headless
+ * runner does. */
+static const char *state_folder = "states";
+static const char *start_state, *save_path;
+static uint64_t save_at;
+static uint64_t safe_points;                /* in the state, as the host's: the numbers go on after a load */
+static FILE *state_hashes;
+static char notice[48];
+static uint64_t notice_until;               /* host nanoseconds */
+
+static void set_title(void) {
+    char title[160];
+    int n = snprintf(title, sizeof title, "katana-recomp  |  %llu fps, %llu rendered", (unsigned long long)last_fps,
+                     (unsigned long long)last_rendered);
+    if (notice[0] && SDL_GetTicksNS() < notice_until && n > 0 && (size_t)n < sizeof title)
+        snprintf(title + n, sizeof title - (size_t)n, "  |  %s", notice);
+    SDL_SetWindowTitle(window, title);
+}
+
+static void say(const char *what, const char *path) {
+    fprintf(stderr, "katana-recomp: state: %s %s at safe point %llu\n", what, path, (unsigned long long)safe_points);
+    snprintf(notice, sizeof notice, "%s", what);
+    notice_until = SDL_GetTicksNS() + UINT64_C(3000000000);
+    set_title();
+}
+
+/* A state file is replaced whole or not at all. */
+static int write_state(kr_ctx *c, const char *path) {
+    size_t size = kr_state_size();
+    uint8_t *buffer = malloc(size);
+    char temp[1100];
+    snprintf(temp, sizeof temp, "%s.new", path);
+    int ok = buffer && kr_state_save(c, buffer, size) == size;
+    SDL_IOStream *out = ok ? SDL_IOFromFile(temp, "wb") : NULL;
+    ok = out && SDL_WriteIO(out, buffer, size) == size;
+    if (out && !SDL_CloseIO(out)) ok = 0;
+    free(buffer);
+    if (ok) ok = SDL_RenamePath(temp, path);
+    if (!ok && out) SDL_RemovePath(temp);
+    return ok;
+}
+
+static int read_state(kr_ctx *c, const char *path) {
+    size_t size = 0;
+    void *data = SDL_LoadFile(path, &size);
+    int ok = data && kr_state_load(c, data, size);
+    SDL_free(data);
+    return ok;
+}
+
+/* After a load: the sound queued is from the run left behind, and the pace starts again. */
+static void loaded(void) {
+    if (audio) SDL_ClearAudioStream(audio);
+    deadline = 0;
+    second_frames = 0;
+    second_requests = presented_requests = requests;
+}
+
+static void on_safe_point(kr_ctx *c, void *user) {
+    (void)user;
+    char quick[1024];
+    snprintf(quick, sizeof quick, "%s/quick.state", state_folder);
+    safe_points++;
+    if (start_state) {
+        if (!read_state(c, start_state)) {
+            fprintf(stderr, "katana-recomp: state: %s is not a save state this build can load\n", start_state);
+            finish(1);
+        }
+        loaded();
+        say("loaded", start_state);
+        start_state = NULL;
+    }
+    if (save_path && safe_points == save_at) {
+        if (!write_state(c, save_path)) {
+            fprintf(stderr, "katana-recomp: state: could not write %s\n", save_path);
+            finish(1);
+        }
+        say("saved", save_path);
+    }
+    if (save_wanted) {
+        save_wanted = 0;
+        SDL_CreateDirectory(state_folder);
+        say(write_state(c, quick) ? "saved" : "could not save", quick);
+    }
+    if (load_wanted) {
+        load_wanted = 0;
+        if (read_state(c, quick)) {
+            loaded();
+            say("loaded", quick);
+        } else {
+            say("nothing this build can load in", quick);
+        }
+    }
+    if (state_hashes) {
+        fprintf(state_hashes, "%llu %llu %016llx %016llx\n", (unsigned long long)safe_points,
+                (unsigned long long)kr_cycles, (unsigned long long)kr_state_hash(c, KR_STATE_GAME),
+                (unsigned long long)kr_state_hash(c, KR_STATE_HOST));
+        fflush(state_hashes);
+    }
+}
+
 /* ---- host hooks ------------------------------------------------------------------------------------- */
 
 static void on_vblank(kr_ctx *c) {
@@ -888,10 +1001,9 @@ static void on_vblank(kr_ctx *c) {
 
     second_frames++;
     if (now - second_start >= UINT64_C(1000000000)) {
-        char title[128];
-        snprintf(title, sizeof title, "katana-recomp  |  %llu fps, %llu rendered",
-                 (unsigned long long)second_frames, (unsigned long long)(requests - second_requests));
-        SDL_SetWindowTitle(window, title);
+        last_fps = second_frames;
+        last_rendered = requests - second_requests;
+        set_title();
         second_start = now;
         second_frames = 0;
         second_requests = requests;
@@ -930,6 +1042,7 @@ static int usage(const char *program) {
             "       [--memory FOLDER] [--textures FOLDER [--wait-for-textures]] [--dump-textures FOLDER]\n"
             "       [--scale N] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
+            "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
             "       %s [--bindings FILE] --print-bindings\n"
             "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
             "AUDIO holds the disc's music as written by tools/dcdisc.py audio (default: KR_CDDA,\n"
@@ -944,8 +1057,10 @@ static int usage(const char *program) {
             "Q E = triggers, Enter = Start, Tab = fast forward, and every gamepad plays. A FILE\n"
             "changes that, can give the mouse a part and players 2 to 4 their own controllers;\n"
             "--print-bindings shows its form.\n"
-            "Always: F10 = let go of or take the mouse, F11 = full screen, F12 = save the frame,\n"
-            "Esc = quit.\n",
+            "Always: F5 = save the game's state, F9 = load it back, F10 = let go of or take the\n"
+            "mouse, F11 = full screen, F12 = save the frame, Esc = quit. A state is kept in\n"
+            "FOLDER/quick.state (--states, default states); --load-state starts from one, and\n"
+            "--save-state writes one at the Nth frame's safe point.\n",
             program, program);
     return 2;
 }
@@ -982,6 +1097,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--scale") && value) { scale = (unsigned)strtoul(value, NULL, 10); i++; }
         else if (!strcmp(a, "--frames") && value) { frame_limit = strtoull(value, NULL, 10); i++; }
         else if (!strcmp(a, "--load-address") && value) { base = (uint32_t)strtoul(value, NULL, 0); i++; }
+        else if (!strcmp(a, "--states") && value) { state_folder = value; i++; }
+        else if (!strcmp(a, "--load-state") && value) { start_state = value; i++; }
+        else if (!strcmp(a, "--save-state") && value) {
+            char *end;
+            save_at = strtoull(value, &end, 10);
+            if (!save_at || *end != ':' || !end[1]) return usage(argv[0]);
+            save_path = end + 1;
+            i++;
+        }
         else if (!strcmp(a, "--probe") && value) {
             if (sscanf(value, "%d,%d", &probe_x, &probe_y) != 2 || probe_x < 0 || probe_y < 0) return usage(argv[0]);
             i++;
@@ -1058,6 +1182,16 @@ int main(int argc, char **argv) {
     kr_runtime_init();
     kr_files_register_state();
     kr_backup_register_state();
+    kr_state_block("play-frames", &frame, sizeof frame, KR_STATE_HOST);
+    kr_state_block("play-requests", &requests, sizeof requests, KR_STATE_HOST);
+    kr_state_block("play-safe-points", &safe_points, sizeof safe_points, KR_STATE_HOST);
+    const char *hashes = getenv("KR_STATE_HASHES");
+    if (hashes && !(state_hashes = fopen(hashes, "w"))) {
+        fprintf(stderr, "katana-recomp: cannot write %s for KR_STATE_HASHES\n", hashes);
+        SDL_Quit();
+        return 1;
+    }
+    kr_safe_points(on_safe_point, NULL);
     for (int port = 1; port < players; port++) kr_maple_connect((unsigned)port, 1);
     if (memory) {
         SDL_CreateDirectory(memory);            /* if it is not there yet */

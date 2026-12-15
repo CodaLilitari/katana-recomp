@@ -45,6 +45,17 @@ A snapshot is `KRSTATE1`, a version, the number of parts, then the context (`cpu
 
 The number of a safe point is itself part of the state (the runner's HOST block), so the lines of a run that loaded a snapshot carry on from the run that saved it, and two files can be compared line by line.
 
+## The play build
+
+[`kr_play.c`](../runtime/play/kr_play.c) takes a safe point every frame and does there what it was asked: F5 saves `FOLDER/quick.state` (`--states`, default `states`), F9 loads it back, `--load-state FILE` loads one at the first safe point and `--save-state N:FILE` writes one at safe point N. A file is written beside its place and renamed over it, so a state is replaced whole or not at all. `KR_STATE_HASHES` works as in the headless runner. F5 and F9 are the window's own keys, so a bindings file cannot take them ([input.md](input.md)).
+
+What the front end adds to the state, as HOST parts:
+
+- **The lists sent for the next render** (`kr_scene_state_save`, from the renderer's recorder): at a safe point the game is often part-way through the next frame's lists, and without them the first frame after a load would be drawn from the lists of the run left behind. Each of the four recordings is kept with its parameters, segments and layouts; the region array is read from video memory again at every render.
+- The two PowerVR registers the renderer keeps (punch-through alpha reference, half-pixel offset), and its counters of frames, render requests and safe points, so that `--shot` and `--frames` count the same after a load.
+
+After a load the sound queued for the device is dropped (it is sound of the run left behind), and the pace is taken from that moment. The texture cache needs nothing: it checks every texture against video memory at each render. Not in a state: the frames kept for the game to read back (below), and with them the video memory the front end watches.
+
 ## Checks
 
 `tests/test_state.c` (in `tools/test_runtime.py`) builds synthetic generated functions with their continuation tables and checks:
@@ -57,9 +68,10 @@ The number of a safe point is itself part of the state (the runner's HOST block)
 
 Five deliberate faults in `kr_state.c` (no call-depth test, no continuation test, applying blocks before every part was checked, accepting a snapshot without `c->resume`, safe points due before they were turned on) each fail it.
 
+`tests/test_scene.c` saves the recorder with two recordings, sends a new list, loads, and finds the two again, the same bytes when saved again; a state cut short, with a buffer that does not exist, more parameters than there are or a parameter in a sixth list is refused and changes nothing. `tools/test_play.py` checks the play build's keys and options on the [Afterglow scene](preview.md#try-it-without-a-disc), whose loop is written as generated code is so that it has safe points: F9 with nothing saved, F5 and F9 in one run, `--save-state` in that run and `--load-state` in a second process, every safe point that comes twice with the same fingerprints both times, and a state cut short refused.
+
 ## Not yet
 
-- **The play build.** The front end has state of its own that matters after a load: the tile-accelerator parameters recorded for the next render, and its counters. Quick save and load come next.
 - **A frame read back from the GPU** (`kr_host`'s `frame_read`) is the host's picture, written into video memory: after a load the game reads the last frame drawn before it, and it is not the same picture on every GPU. Online play needs it made the same everywhere.
 - **Every host the same.** The fingerprints are the same run after run on one machine; the same build on Linux and on Windows has not been compared yet.
 - **Cost.** A snapshot copies 27 MB. Rollback takes one every frame; it should copy only what changed.

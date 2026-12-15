@@ -910,6 +910,6 @@ void kr_dev_register_state(void) {
     kr_state_block("yuv", &yuv, sizeof yuv, KR_STATE_GAME);
     kr_state_block("ta-packet", packet, sizeof packet, KR_STATE_HOST);
     kr_state_block("ta-packet-words", &packet_words, sizeof packet_words, KR_STATE_HOST);
-    kr_state_block("vram-watch", watched, sizeof watched, KR_STATE_HOST);
-    kr_state_block("vram-watch-count", &watch_count, sizeof watch_count, KR_STATE_HOST);
+    /* Not the video memory a front end watches: that goes with the frames it keeps to write
+     * there, which are its own and stay as they are. */
 }

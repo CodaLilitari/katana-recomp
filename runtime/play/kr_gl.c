@@ -36,6 +36,7 @@
 #include "kr_host.h"
 
 #include "kr/kr.h"
+#include "kr/kr_state.h"
 #include "kr/kr_texture.h"
 #include "kr_geometry.h"
 #include "kr_material.h"
@@ -488,6 +489,12 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     }
     g.alpha_ref = 255;
     g.half_offset = 7;
+    /* In save states: the lists the game has sent for the next render, which it may be
+     * part-way through at a safe point, and the two registers kept here. */
+    kr_state_part("renderer-lists", &(kr_state_code){kr_scene_state_size, kr_scene_state_save,
+                                                     kr_scene_state_load, g.recorder}, KR_STATE_HOST);
+    kr_state_block("renderer-alpha-reference", &g.alpha_ref, sizeof g.alpha_ref, KR_STATE_HOST);
+    kr_state_block("renderer-half-offset", &g.half_offset, sizeof g.half_offset, KR_STATE_HOST);
     g.ready = 1;
     fprintf(stderr, "katana-recomp: OpenGL %s on %s, %u x %u, %s %gx\n", (const char *)gl.GetString(GL_VERSION),
             (const char *)gl.GetString(GL_RENDERER), g.width, g.height, "anisotropic filtering of pack images",

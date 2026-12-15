@@ -224,3 +224,126 @@ const kr_scene *kr_scene_select(kr_recorder *r, const uint8_t *vram, size_t byte
     if (error) *error = NULL;
     return &selected->view;
 }
+
+/* ---- save states (kr_state.h) ------------------------------------------------------------------
+ * A front end that draws from the recordings keeps them in its save states: at a safe point the
+ * game may be part-way through sending a list. Each recording in turn: which buffer it uses, how
+ * many parameters it has, why it was given up (0 for not, else one of the reasons below), the
+ * view's size and segments (each as an offset into the parameters and a count), the layouts;
+ * then the parameters, sixteen words, a count and a list each. Words are little-endian. The
+ * region array is read again at every select, so it is not kept. */
+static const char *const reasons[] = {"segment_limit", "list_bounds", "invalid_parameter", "parameter_limit",
+                                      "unknown"};
+#define REASONS (sizeof reasons / sizeof reasons[0])
+#define HEADER_WORDS (6u + 2u * KR_MAX_SEGMENTS + (2u + 2u * LISTS) * KR_MAX_SEGMENTS)
+#define PARAMETER_WORDS 18u
+
+static void put_le32(uint8_t *p, uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+size_t kr_scene_state_size(void *recorder) {
+    const kr_recorder *r = recorder;
+    size_t n = 0;
+    for (unsigned i = 0; i < HISTORY; ++i) n += 4u * (HEADER_WORDS + PARAMETER_WORDS * r->history[i].count);
+    return n;
+}
+
+void kr_scene_state_save(void *recorder, uint8_t *out) {
+    const kr_recorder *r = recorder;
+    for (unsigned i = 0; i < HISTORY; ++i) {
+        const recording *rec = &r->history[i];
+        uint32_t words[HEADER_WORDS], *w = words;
+        uint32_t buffer = 0, reason = 0;
+        while (buffer < HISTORY && rec->data != r->storage[buffer]) ++buffer;
+        if (rec->invalid) {
+            reason = REASONS;                       /* "unknown", unless it is one of these */
+            for (unsigned k = 0; k + 1 < REASONS; ++k)
+                if (!strcmp(rec->invalid, reasons[k])) reason = k + 1;
+        }
+        *w++ = buffer;
+        *w++ = (uint32_t)rec->count;
+        *w++ = reason;
+        *w++ = rec->view.width;
+        *w++ = rec->view.height;
+        *w++ = rec->view.segment_count;
+        for (unsigned k = 0; k < KR_MAX_SEGMENTS; ++k) {
+            const kr_segment *seg = &rec->view.segments[k];
+            int used = k < rec->view.segment_count && seg->parameters;
+            *w++ = used ? (uint32_t)(seg->parameters - rec->data) : 0;
+            *w++ = used ? (uint32_t)seg->count : 0;
+        }
+        for (unsigned k = 0; k < KR_MAX_SEGMENTS; ++k) {
+            const layout *l = &rec->layouts[k];
+            *w++ = l->cols;
+            *w++ = l->rows;
+            for (unsigned j = 0; j < LISTS; ++j) *w++ = l->base[j];
+            for (unsigned j = 0; j < LISTS; ++j) *w++ = l->step[j];
+        }
+        for (unsigned k = 0; k < HEADER_WORDS; ++k) put_le32(out + 4u * k, words[k]);
+        out += 4u * HEADER_WORDS;
+        for (size_t k = 0; k < rec->count; ++k) {
+            const kr_parameter *q = &rec->data[k];
+            for (unsigned j = 0; j < 16; ++j) put_le32(out + 4u * j, q->data[j]);
+            put_le32(out + 64, q->count);
+            put_le32(out + 68, q->list);
+            out += 4u * PARAMETER_WORDS;
+        }
+    }
+}
+
+int kr_scene_state_load(void *recorder, const uint8_t *in, size_t size, int apply) {
+    kr_recorder *r = recorder;
+    const uint8_t *at = in, *end = in + size;
+    unsigned buffers = 0;
+    for (unsigned i = 0; i < HISTORY; ++i) {
+        if ((size_t)(end - at) < 4u * HEADER_WORDS) return 0;
+        uint32_t buffer = read_le32(at), count = read_le32(at + 4), reason = read_le32(at + 8);
+        if (buffer >= HISTORY || (buffers >> buffer & 1u) || count > MAX_PARAMETERS || reason > REASONS ||
+                read_le32(at + 20) > KR_MAX_SEGMENTS)
+            return 0;
+        buffers |= 1u << buffer;
+        for (unsigned k = 0; k < KR_MAX_SEGMENTS; ++k)
+            if ((uint64_t)read_le32(at + 24 + 8 * k) + read_le32(at + 28 + 8 * k) > count) return 0;
+        at += 4u * HEADER_WORDS;
+        if ((size_t)(end - at) / (4u * PARAMETER_WORDS) < count) return 0;
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint8_t *q = at + (size_t)4u * PARAMETER_WORDS * k;
+            uint32_t n = read_le32(q + 64);
+            if ((n != 8 && n != 16) || read_le32(q + 68) >= LISTS) return 0;
+        }
+        at += (size_t)4u * PARAMETER_WORDS * count;
+    }
+    if (at != end) return 0;
+    if (!apply) return 1;
+    at = in;
+    for (unsigned i = 0; i < HISTORY; ++i) {
+        recording *rec = &r->history[i];
+        uint32_t buffer = read_le32(at), reason = read_le32(at + 8);
+        *rec = (recording){ .data = r->storage[buffer], .count = read_le32(at + 4) };
+        rec->invalid = reason ? reasons[reason - 1] : NULL;
+        rec->view.width = read_le32(at + 12);
+        rec->view.height = read_le32(at + 16);
+        rec->view.segment_count = read_le32(at + 20);
+        const uint8_t *w = at + 24;
+        for (unsigned k = 0; k < KR_MAX_SEGMENTS; ++k, w += 8)
+            if (k < rec->view.segment_count)
+                rec->view.segments[k] = (kr_segment){ rec->data + read_le32(w), read_le32(w + 4) };
+        for (unsigned k = 0; k < KR_MAX_SEGMENTS; ++k) {
+            layout *l = &rec->layouts[k];
+            l->cols = read_le32(w);
+            l->rows = read_le32(w + 4);
+            w += 8;
+            for (unsigned j = 0; j < LISTS; ++j, w += 4) l->base[j] = read_le32(w);
+            for (unsigned j = 0; j < LISTS; ++j, w += 4) l->step[j] = read_le32(w);
+        }
+        at += 4u * HEADER_WORDS;
+        for (size_t k = 0; k < rec->count; ++k, at += 4u * PARAMETER_WORDS) {
+            kr_parameter *q = &rec->data[k];
+            for (unsigned j = 0; j < 16; ++j) q->data[j] = read_le32(at + 4u * j);
+            q->count = read_le32(at + 64);
+            q->list = read_le32(at + 68);
+        }
+    }
+    return 1;
+}
