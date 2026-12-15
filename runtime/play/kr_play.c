@@ -20,6 +20,10 @@
  *     --memory FOLDER        memory units, kept in FOLDER (made if missing): A1.bin in socket 1
  *                            of port A, made if missing, and any of A2.bin to D2.bin there
  *                            (docs/maple.md#memory-units); without it the game finds none
+ *     --textures FOLDER      a texture pack: PNG images, in FOLDER or below it, drawn in place
+ *                            of the textures their names give (docs/play.md#texture-packs)
+ *     --dump-textures FOLDER write each texture the game draws to FOLDER (made if missing) as a
+ *                            PNG named for a pack, once; a texture already there is left alone
  *
  * Options for tests and measurements:
  *     --no-vsync             do not wait for the display when showing a frame
@@ -48,6 +52,7 @@
 #include "kr_gl.h"
 #include "kr_input.h"
 #include "kr_host.h"
+#include "kr_texpack.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,6 +81,125 @@ static struct { uint64_t request; const char *path; } shots[MAX_SHOTS];
 static unsigned shot_count, shots_done, manual_shots;
 static int probe_x = -1, probe_y = -1;
 
+/* ---- texture packs ------------------------------------------------------------------------------------ */
+
+#define PACK_IMAGE_MAX 8192u        /* a side; larger images are refused */
+
+static const char *texture_pack, *texture_dumps;
+static kr_texpack_index pack;
+static kr_texpack_cache pack_images = {.budget = (size_t)512 << 20};
+static struct { uint64_t reads, unreadable, read_ns, dumped, unwritten; } pack_stats;
+static struct { uint64_t *digests; size_t count, capacity; } dumps;    /* an open-addressing set */
+
+static const uint32_t *pack_replace(void *context, uint64_t digest, unsigned *width, unsigned *height) {
+    (void)context;
+    const kr_texpack_image *image = kr_texpack_cached(&pack_images, digest);
+    if (!image) {
+        const char *path = kr_texpack_find(&pack, digest);
+        if (!path) return NULL;
+        uint64_t start = SDL_GetTicksNS();
+        SDL_Surface *read = SDL_LoadPNG(path);
+        SDL_Surface *argb = read ? SDL_ConvertSurface(read, SDL_PIXELFORMAT_ARGB8888) : NULL;
+        uint32_t *texels = NULL;
+        unsigned w = 0, h = 0;
+        if (argb && argb->w > 0 && argb->h > 0 && (unsigned)argb->w <= PACK_IMAGE_MAX &&
+            (unsigned)argb->h <= PACK_IMAGE_MAX && (texels = malloc((size_t)argb->w * (size_t)argb->h * 4u))) {
+            w = (unsigned)argb->w;
+            h = (unsigned)argb->h;
+            for (unsigned y = 0; y < h; y++)
+                memcpy(texels + (size_t)y * w, (const uint8_t *)argb->pixels + (size_t)y * (size_t)argb->pitch,
+                       (size_t)w * 4u);
+        } else {
+            fprintf(stderr, "katana-recomp: texture pack: cannot use %s: %s\n", path,
+                    argb ? "empty, too large (8192 a side at most) or out of memory" : SDL_GetError());
+            pack_stats.unreadable++;
+        }
+        SDL_DestroySurface(argb);
+        SDL_DestroySurface(read);
+        pack_stats.reads++;
+        pack_stats.read_ns += SDL_GetTicksNS() - start;
+        image = kr_texpack_keep(&pack_images, digest, w, h, texels);   /* a failure too: tried once */
+        if (!image) return NULL;
+    }
+    if (!image->argb) return NULL;
+    *width = image->width;
+    *height = image->height;
+    return image->argb;
+}
+
+/* Has this digest been written this run? Records it if not. */
+static int dumped_before(uint64_t digest) {
+    if (2u * (dumps.count + 1u) > dumps.capacity) {
+        size_t capacity = dumps.capacity ? 2u * dumps.capacity : 1024u;
+        uint64_t *digests = calloc(capacity, sizeof *digests);
+        if (!digests) return 1;                     /* out of memory: write nothing more */
+        for (size_t i = 0; i < dumps.capacity; i++) {
+            uint64_t d = dumps.digests[i];
+            if (!d) continue;
+            size_t at = (size_t)(d * UINT64_C(0x9E3779B97F4A7C15) >> 20) & (capacity - 1u);
+            while (digests[at]) at = (at + 1u) & (capacity - 1u);
+            digests[at] = d;
+        }
+        free(dumps.digests);
+        dumps.digests = digests;
+        dumps.capacity = capacity;
+    }
+    uint64_t key = digest ? digest : 1u;            /* zero marks an empty place */
+    size_t at = (size_t)(key * UINT64_C(0x9E3779B97F4A7C15) >> 20) & (dumps.capacity - 1u);
+    for (; dumps.digests[at]; at = (at + 1u) & (dumps.capacity - 1u))
+        if (dumps.digests[at] == key) return 1;
+    dumps.digests[at] = key;
+    dumps.count++;
+    return 0;
+}
+
+static void pack_dump(void *context, uint64_t digest, unsigned width, unsigned height, const uint32_t *argb) {
+    (void)context;
+    if (dumped_before(digest)) return;
+    char name[KR_TEXPACK_NAME_MAX], path[4096];
+    kr_texpack_name(name, width, height, digest);
+    int n = snprintf(path, sizeof path, "%s/%s", texture_dumps, name);
+    SDL_PathInfo info;
+    if (n < 0 || (size_t)n >= sizeof path || SDL_GetPathInfo(path, &info)) return;    /* there already */
+    SDL_Surface *image = SDL_CreateSurfaceFrom((int)width, (int)height, SDL_PIXELFORMAT_ARGB8888, (void *)argb,
+                                               (int)(width * 4u));
+    if (image && SDL_SavePNG(image, path)) {
+        pack_stats.dumped++;
+    } else {
+        if (!pack_stats.unwritten)
+            fprintf(stderr, "katana-recomp: cannot write the texture %s: %s\n", path, SDL_GetError());
+        pack_stats.unwritten++;
+    }
+    SDL_DestroySurface(image);
+}
+
+/* Index the pack's images, in its folder and below. */
+static int open_pack(void) {
+    int count = 0;
+    char **items = SDL_GlobDirectory(texture_pack, NULL, 0, &count);
+    if (!items) {
+        fprintf(stderr, "katana-recomp: cannot read the texture pack %s: %s\n", texture_pack, SDL_GetError());
+        return 0;
+    }
+    for (int i = 0; i < count; i++) {
+        char path[4096];
+        int n = snprintf(path, sizeof path, "%s/%s", texture_pack, items[i]);
+        if (n > 0 && (size_t)n < sizeof path && kr_texpack_add(&pack, path) < 0) {
+            fprintf(stderr, "katana-recomp: out of memory for the texture pack\n");
+            SDL_free(items);
+            return 0;
+        }
+    }
+    SDL_free(items);
+    kr_texpack_sort(&pack);
+    fprintf(stderr, "katana-recomp: texture pack %s: %llu images", texture_pack, (unsigned long long)pack.count);
+    if (pack.duplicates)
+        fprintf(stderr, " (%llu more share a texture with one of them and are not used)",
+                (unsigned long long)pack.duplicates);
+    fprintf(stderr, "\n");
+    return 1;
+}
+
 static void finish(int status) {
     const kr_gl_stats *s = kr_gl_statistics();
     fprintf(stderr, "katana-recomp: %llu frames, %llu render requests (%llu drawn, %llu without a scene%s%s), "
@@ -91,6 +215,14 @@ static void finish(int status) {
                 audio_stats.starts, audio_stats.drops,
                 audio_stats.least * 1000 / (int)KR_MIXER_RATE, audio_stats.most * 1000 / (int)KR_MIXER_RATE,
                 (double)audio_stats.slowest, (double)audio_stats.fastest);
+    if (texture_pack)
+        fprintf(stderr, "katana-recomp: texture pack: %llu textures drawn from it, %llu images read "
+                "(%llu could not be) in %llu ms\n", (unsigned long long)s->texture_replacements,
+                (unsigned long long)pack_stats.reads, (unsigned long long)pack_stats.unreadable,
+                (unsigned long long)(pack_stats.read_ns / 1000000u));
+    if (texture_dumps)
+        fprintf(stderr, "katana-recomp: %llu textures written to %s%s\n", (unsigned long long)pack_stats.dumped,
+                texture_dumps, pack_stats.unwritten ? " (some could not be)" : "");
     if (shots_done < shot_count) {
         fprintf(stderr, "katana-recomp: %u requested frames were never reached\n", shot_count - shots_done);
         if (!status) status = 4;
@@ -536,7 +668,8 @@ static void *load_gl(const char *name) {
 static int usage(const char *program) {
     fprintf(stderr,
             "usage: %s 1ST_READ.BIN --disc TRACKS [--cdda AUDIO] [--ramp MS] [--bindings FILE]\n"
-            "       [--memory FOLDER] [--scale N] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
+            "       [--memory FOLDER] [--textures FOLDER] [--dump-textures FOLDER] [--scale N]\n"
+            "       [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       %s [--bindings FILE] --print-bindings\n"
             "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
@@ -545,6 +678,8 @@ static int usage(const char *program) {
             "on a sounding voice over MS milliseconds (0 to 20; default 0, as the game asks).\n"
             "--memory keeps the memory units in FOLDER, so the game can save: A1.bin is the one\n"
             "in port A, made if missing; A2.bin to D2.bin are used if they are there.\n"
+            "--textures draws a texture pack's PNG images in place of the game's textures;\n"
+            "--dump-textures writes the game's textures as PNG images named for a pack.\n"
             "Without --bindings: arrows or WASD are the direction pad, J K U I = A B X Y,\n"
             "Q E = triggers, Enter = Start, Tab = fast forward, and every gamepad plays. A FILE\n"
             "changes that, can give the mouse a part and players 2 to 4 their own controllers;\n"
@@ -573,6 +708,8 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--disc") && value) { disc = value; i++; }
         else if (!strcmp(a, "--memory") && value) { memory = value; i++; }
+        else if (!strcmp(a, "--textures") && value) { texture_pack = value; i++; }
+        else if (!strcmp(a, "--dump-textures") && value) { texture_dumps = value; i++; }
         else if (!strcmp(a, "--cdda") && value) { kr_disc_cdda(value); i++; }
         else if (!strcmp(a, "--ramp") && value) {
             char *end;
@@ -633,10 +770,18 @@ int main(int argc, char **argv) {
     /* Pacing follows the virtual clock. Waiting for the display as well only removes
      * tearing; the deadline below already accounts for the time a swap takes. */
     SDL_GL_SetSwapInterval(vsync && !unthrottled ? 1 : 0);
-    if (!kr_gl_init(load_gl, scale)) {
+    if (!kr_gl_init(load_gl, scale) || (texture_pack && !open_pack())) {
         SDL_Quit();
         return 1;
     }
+    if (texture_dumps && !SDL_CreateDirectory(texture_dumps)) {
+        fprintf(stderr, "katana-recomp: cannot make %s for textures: %s\n", texture_dumps, SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    if (texture_pack || texture_dumps)
+        kr_gl_texture_hooks_set(&(kr_gl_texture_hooks){texture_pack ? pack_replace : NULL,
+                                                       texture_dumps ? pack_dump : NULL, NULL});
     open_pads();
     hold_mouse(1);
 

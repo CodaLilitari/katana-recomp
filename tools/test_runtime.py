@@ -38,10 +38,11 @@ SUITES = {
     "files": ("disc", "mixer"),
     "input": (),
     "sprite": (),
+    "texpack": (),
     "host": CORE,
 }
 LIBRARIES = {"files": ("files",), "trace": ("files",), "backup": ("backup",)}   # from runtime/lib
-PLAY = {"input": ("input",), "sprite": ("sprite",)}              # from runtime/play: the parts that need no SDL
+PLAY = {"input": ("input",), "sprite": ("sprite",), "texpack": ("texpack",)}   # from runtime/play: no SDL
 
 
 def check_trace(exe, tmp, env):

@@ -71,7 +71,7 @@ Known differences from the reference:
 | Secondary accumulation buffer, "outside" user clip | Ignored; counted as `unsupported` |
 | Bump maps | Not decoded |
 | Triangles with a vertex at or behind the eye plane | Skipped; counted as `dropped` |
-| Mip-map selection | Largest level only, like the reference |
+| Mip-map selection | Largest level only, like the reference; a [texture pack](#texture-packs)'s images have mipmaps of their own |
 | Framebuffer writes that bypass the tile accelerator | Not shown |
 | A frame the game reads back from video memory | Written there when the game reads it (below) |
 | Sprites above `--scale 1` | Drawn over the pixels they cover at scale 1, not the finer ones they would cover (below) |
@@ -82,9 +82,34 @@ The program prints these counters when it exits.
 
 **A game that reads its frame back gets it.** The console's renderer writes each frame into video memory, and a game can read it from there. Demolition copies the frame on display into main memory and draws it as a texture while the next screen starts: it tilts away after the memory-unit question, and folds down when a level begins. Frames here are drawn on the GPU and never reach video memory, so that copy came out black. So after each render the play build keeps the frame, at the tile grid's size, for the address it was drawn to. When the game first reads that memory, the runtime calls the front end's `frame_read` hook ([kr_host.h](../runtime/src/kr_host.h)), which reads the frame from the GPU and writes it there in the frame buffer's format (`FB_W_CTRL`). Nothing is read from the GPU for a game that never looks. A run that reads its frame back depends on the renderer's pixels, which is why this hook is the one exception to the rule that a front end changes nothing the game can see but its controllers. The headless runner attaches no front end, so its runs, and the 21 reference cases, are unchanged. [`tests/test_host.c`](../tests/test_host.c) checks the runtime's side; 13 deliberate faults in it each make the test fail. Found on 15 December 2026, when the frames after both of Demolition's transitions were black.
 
+## Texture packs
+
+A texture pack draws images of your own, at any size, in place of the textures a game draws. `--dump-textures FOLDER` writes the game's textures as it draws them, each once, as PNG images named for a pack. Copy the ones you want to change into another folder, paint over them at whatever size you like, keep the names, and play with `--textures` pointing at that folder:
+
+```sh
+kr_play 1ST_READ.BIN --disc TRACKS --dump-textures textures-as-drawn
+kr_play 1ST_READ.BIN --disc TRACKS --textures my-pack
+```
+
+- **The name is what matters.** A dumped texture is `WIDTHxHEIGHT-DIGEST.png`, for example `128x128-3ab5855cabaadc75.png`. A pack image needs only the digest at the end: `gauge-3ab5855cabaadc75.png` works, and so do subfolders, since the pack is read from its folder and every folder below it. Sixteen hex digits, then `.png` in any case; a seventeenth hex digit makes it no pack image. Two images for one texture: the path that sorts first is used, and the start-up line counts the other.
+- **The digest is of the texture as decoded**: 64-bit FNV-1a over its width and height (32 bits each, little-endian), then its texels, top row first, as ARGB8888 in four little-endian bytes (blue, green, red, alpha). It does not depend on where in texture memory the game put the texture, or on which of the hardware's layouts it used (twiddled, VQ, paletted, strided). A texture drawn with another palette is another texture, so a gauge whose colours the game changes has a digest for each set of colours.
+- **Images** are RGB or RGBA, any size up to 8,192 a side. The game's texture coordinates are fractions of the image, so an image four times the size lines up with the original. Keep the alpha where the original has it. Each image gets mipmaps, so it stays smooth when it is drawn smaller than it is; the game's choice of point or bilinear filtering is kept.
+- **What is written**: every texture the first time it is decoded, and never one a pack replaced. A texture decoded again in the same place within 30 render requests is a movie's or an animation's next frame: it is written only once it has stayed the same for a request. A texture already in the folder is left alone. A frame the game reads back and draws as a texture is written like any other.
+- **Which texture is that?** `--probe X,Y` with `--shot` lists the polygons covering a pixel, and now each one's `digest=`. With `--dump-textures` as well, it also writes the textures under that pixel, whatever they are. That is how to catch one whose colours change all the time.
+- **Cost.** Without either option nothing is computed. With them, each decode also takes the digest. A pack's images are read the first time they are needed, on the thread that draws, and kept in memory up to 512 MiB, the least recently used going first. The run reports both at exit:
+
+```text
+katana-recomp: texture pack my-pack: 3 images
+katana-recomp: texture pack: 3 textures drawn from it, 3 images read (0 could not be) in 119 ms
+```
+
+Replacing a texture changes only what is drawn: the game runs the same, frame for frame. SDL reads the images, and its reader is meant for images you trust, so take packs from people you trust. A pack is made from a game's art: it is distributed apart from the game's code, never in a repository of it.
+
+On 15 December 2026 Demolition's play build with every native library ran the `steer` script into the Desert level at `--scale 1` under Xvfb: 306 textures written over 4,400 frames, 3.2 MB. With a three-image pack (the sky as a grey 2,048 × 2,048 image with a grid painted on it, and both palettes of the gauge with their colours turned round, at four times the size), request 3,500 showed all three, and the run's frame, request and decode counts were the ones without the pack.
+
 ## Checking it
 
-`python -B tools/test_play.py` builds the disc-free [Afterglow scene](preview.md#try-it-without-a-disc) as a play program, draws it on the GPU and compares the frame with the CPU preview's image in `docs/images/afterglow.png`. It takes the same `--sdl` option as the build. It passes when at least 99.5% of pixels are within 8/255 per channel. On 14 December 2026, with SDL 3.4.22 and Mesa's software renderer (llvmpipe 25.2) under Xvfb, 99.976% were. It exits with status 77 when SDL3 or a display is missing. On Linux without a display it uses `xvfb-run` when installed.
+`python -B tools/test_play.py` builds the disc-free [Afterglow scene](preview.md#try-it-without-a-disc) as a play program, draws it on the GPU and compares the frame with the CPU preview's image in `docs/images/afterglow.png`. It then checks [texture packs](#texture-packs) on the scene's one texture: the image written is that texture, texel for texel, under the digest Python works out for it; a pack with it at twice the size draws the same frame; and a pack with a clear image takes away the lights it drew and nothing else. It takes the same `--sdl` option as the build. It passes when at least 99.5% of pixels are within 8/255 per channel. On 14 December 2026, with SDL 3.4.22 and Mesa's software renderer (llvmpipe 25.2) under Xvfb, 99.976% were. It exits with status 77 when SDL3 or a display is missing. On Linux without a display it uses `xvfb-run` when installed.
 
 For a game, `--shot REQUEST=FILE.ppm` saves the frame drawn for a given render request, and `--unthrottled` removes the pacing; with the same `KR_MAPLE_SCRIPT` the request numbers match the headless runner's, so a GPU frame can be compared with the CPU preview of the same request. `--probe X,Y` with `--shot` lists the polygons that cover one pixel of that frame, in drawing order, with their state words, depth and texture coordinates. OpenDemolition's [play guide](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md) has the measured comparisons.
 

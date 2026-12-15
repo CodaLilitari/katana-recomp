@@ -11,6 +11,7 @@ typedef struct {
     uint64_t frames, failed;            /* render requests drawn, and requests with no usable scene */
     uint64_t triangles, batches;        /* totals over all frames */
     uint64_t texture_decodes;           /* textures decoded or re-decoded after their memory changed */
+    uint64_t texture_replacements;      /* of those, drawn with an image from a texture pack */
     uint64_t dropped;                   /* triangles skipped: a vertex at or behind the eye plane */
     uint64_t unsupported;               /* triangles drawn without a feature: see docs/play.md */
     const char *last_error;             /* why the latest failed request had no scene */
@@ -49,5 +50,20 @@ void kr_gl_frame_read(uint32_t lo, uint32_t hi);
 void kr_gl_probe(int x, int y);
 
 const kr_gl_stats *kr_gl_statistics(void);
+
+/* Texture packs (docs/play.md#texture-packs). With hooks set, every texture decoded from
+ * texture memory gets its digest (kr_texpack.h). `replace` may return an image to draw
+ * instead, any size, as ARGB8888 texels top row first: it is uploaded at once, so the
+ * pointer need only last until the call returns. `dump` gets the decoded texture, unless
+ * it was replaced; one decoded again within 30 render requests of the last time (a
+ * movie's next frame, say) only once it has stayed the same for a request. While probing
+ * (kr_gl_probe) it also gets every texture under the pixel. Either hook may be NULL. */
+typedef struct {
+    const uint32_t *(*replace)(void *context, uint64_t digest, unsigned *width, unsigned *height);
+    void (*dump)(void *context, uint64_t digest, unsigned width, unsigned height, const uint32_t *argb);
+    void *context;
+} kr_gl_texture_hooks;
+
+void kr_gl_texture_hooks_set(const kr_gl_texture_hooks *hooks);
 
 #endif

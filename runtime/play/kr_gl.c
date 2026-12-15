@@ -20,7 +20,8 @@
  *     difference from the CPU reference.
  *   - Textures are decoded from texture memory with the runtime's own reader
  *     (kr_texture.c) into RGBA and cached; a hash of the source bytes, checked once per
- *     frame in use, catches uploads and movie frames.
+ *     frame in use, catches uploads and movie frames. A texture pack's image, found by
+ *     the decoded texture's digest, is drawn in its place, with mipmaps of its own.
  *
  * Not done yet, each counted in `unsupported`: modifier volumes, two-volume polygons
  * (area 0 only), the secondary accumulation buffer, "outside" user clipping, bump maps.
@@ -40,6 +41,7 @@
 #include "kr_material.h"
 #include "kr_scene.h"
 #include "kr_sprite.h"
+#include "kr_texpack.h"
 
 #include <SDL3/SDL_opengl.h>
 
@@ -85,6 +87,7 @@ uint8_t *kr_vram_ptr(void);
     X(void, EnableVertexAttribArray, (GLuint)) \
     X(void, FramebufferTexture2D, (GLenum, GLenum, GLenum, GLuint, GLint)) \
     X(void, GenBuffers, (GLsizei, GLuint *)) \
+    X(void, GenerateMipmap, (GLenum)) \
     X(void, GenFramebuffers, (GLsizei, GLuint *)) \
     X(void, GenSamplers, (GLsizei, GLuint *)) \
     X(void, GenTextures, (GLsizei, GLuint *)) \
@@ -245,10 +248,12 @@ typedef struct {
 
 typedef struct {
     uint64_t key, hash, checked;             /* checked: frame number + 1 of the last hash */
+    uint64_t decoded;                        /* frame number + 1 of the last decode */
     GLuint id;
     unsigned width, height;
     float u_scale;
-    int used;
+    int used, replaced;                      /* replaced: a pack's image, with mipmaps */
+    int dump_later;                          /* decoded again soon after the last time: dump it if it stays */
 } texture;
 
 static struct {
@@ -259,7 +264,7 @@ static struct {
     uint32_t alpha_ref, half_offset;
 
     GLuint program, vao, vbo, fbo, color, depth, fog_table, white;
-    GLuint samplers[2][3][3];
+    GLuint samplers[2][2][3][3];             /* [mipmaps][linear][wrap s][wrap t] */
     GLint u_view, u_uv_scale, u_flags, u_shading, u_fog, u_alpha_ref;
     GLint u_fog_ram, u_fog_vert, u_fog_density, u_clamp_min, u_clamp_max;
 
@@ -276,6 +281,7 @@ static struct {
     unsigned order_capacity;
 
     texture textures[TEXTURE_SLOTS];
+    kr_gl_texture_hooks hooks;
     kr_texture_source source;
     uint32_t *texels;
     size_t texel_capacity;
@@ -291,6 +297,11 @@ static struct {
 static uint32_t reg(uint32_t offset) { return *kr_holly_ptr(0x005F8000u + offset); }
 
 const kr_gl_stats *kr_gl_statistics(void) { return &g.stats; }
+
+void kr_gl_texture_hooks_set(const kr_gl_texture_hooks *hooks) {
+    if (hooks) g.hooks = *hooks;
+    else memset(&g.hooks, 0, sizeof g.hooks);
+}
 
 void kr_gl_size(unsigned *width, unsigned *height) {
     *width = g.width;
@@ -425,18 +436,21 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     g.white = target(0, GL_RGBA8, GL_BGRA, GL_UNSIGNED_BYTE, 1, 1);
     gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_BGRA, GL_UNSIGNED_BYTE, &white);
 
+    /* A pack's images have mipmaps: shrunk on screen they are filtered between levels. */
     static const GLint wraps[3] = {GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE};
-    for (unsigned f = 0; f < 2; f++)
-        for (unsigned s = 0; s < 3; s++)
-            for (unsigned t = 0; t < 3; t++) {
-                GLuint id;
-                gl.GenSamplers(1, &id);
-                gl.SamplerParameteri(id, GL_TEXTURE_MIN_FILTER, f ? GL_LINEAR : GL_NEAREST);
-                gl.SamplerParameteri(id, GL_TEXTURE_MAG_FILTER, f ? GL_LINEAR : GL_NEAREST);
-                gl.SamplerParameteri(id, GL_TEXTURE_WRAP_S, wraps[s]);
-                gl.SamplerParameteri(id, GL_TEXTURE_WRAP_T, wraps[t]);
-                g.samplers[f][s][t] = id;
-            }
+    static const GLint shrink[2][2] = {{GL_NEAREST, GL_LINEAR}, {GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_LINEAR}};
+    for (unsigned m = 0; m < 2; m++)
+        for (unsigned f = 0; f < 2; f++)
+            for (unsigned s = 0; s < 3; s++)
+                for (unsigned t = 0; t < 3; t++) {
+                    GLuint id;
+                    gl.GenSamplers(1, &id);
+                    gl.SamplerParameteri(id, GL_TEXTURE_MIN_FILTER, shrink[m][f]);
+                    gl.SamplerParameteri(id, GL_TEXTURE_MAG_FILTER, f ? GL_LINEAR : GL_NEAREST);
+                    gl.SamplerParameteri(id, GL_TEXTURE_WRAP_S, wraps[s]);
+                    gl.SamplerParameteri(id, GL_TEXTURE_WRAP_T, wraps[t]);
+                    g.samplers[m][f][s][t] = id;
+                }
 
     g.recorder = kr_recorder_create();
     if (!g.recorder) {
@@ -497,6 +511,22 @@ static uint64_t source_hash(uint32_t tsp, uint32_t tcw, unsigned w, unsigned h) 
     return hash;
 }
 
+/* Decode a texture's largest level into g.texels as ARGB8888, top row first. */
+static int decode(uint32_t tsp, uint32_t tcw, unsigned w, unsigned h) {
+    size_t count = (size_t)w * h;
+    if (count > g.texel_capacity) {
+        uint32_t *texels = realloc(g.texels, count * sizeof *texels);
+        if (!texels) return 0;
+        g.texels = texels;
+        g.texel_capacity = count;
+    }
+    for (unsigned v = 0; v < h; v++)
+        for (unsigned u = 0; u < w; u++)
+            if (!kr_texture_argb(&g.source, tsp, tcw, u, v, &g.texels[(size_t)v * w + u]))
+                g.texels[(size_t)v * w + u] = 0;
+    return 1;
+}
+
 /* Returns the texture to bind for a polygon's TSP and TCW words, decoding or
  * re-decoding it when its source bytes changed. NULL if the layout is unsupported. */
 static const texture *lookup(uint32_t tsp, uint32_t tcw) {
@@ -520,22 +550,45 @@ static const texture *lookup(uint32_t tsp, uint32_t tcw) {
 
     uint64_t hash = source_hash(tsp, tcw, w, h);
     if (!t->used || t->hash != hash || !t->id) {
-        size_t count = (size_t)w * h;
-        if (count > g.texel_capacity) {
-            uint32_t *texels = realloc(g.texels, count * sizeof *texels);
-            if (!texels) return NULL;
-            g.texels = texels;
-            g.texel_capacity = count;
+        if (!decode(tsp, tcw, w, h)) return NULL;
+        const uint32_t *image = g.texels;
+        unsigned image_w = w, image_h = h;
+        int replaced = 0;
+        if (g.hooks.replace || g.hooks.dump) {
+            uint64_t digest = kr_texpack_digest(w, h, g.texels);
+            unsigned rw = 0, rh = 0;
+            const uint32_t *r = g.hooks.replace ? g.hooks.replace(g.hooks.context, digest, &rw, &rh) : NULL;
+            if (r && rw && rh) {
+                image = r;
+                image_w = rw;
+                image_h = rh;
+                replaced = 1;
+            } else if (g.hooks.dump) {
+                /* A texture decoded again within 30 render requests is a movie's or an
+                 * animation's next frame, until it stays the same for a request. */
+                t->dump_later = t->used && t->decoded && t->decoded + 30u > g.stats.frames + 1;
+                if (!t->dump_later) g.hooks.dump(g.hooks.context, digest, w, h, g.texels);
+            }
         }
-        for (unsigned v = 0; v < h; v++)
-            for (unsigned u = 0; u < w; u++)
-                if (!kr_texture_argb(&g.source, tsp, tcw, u, v, &g.texels[(size_t)v * w + u]))
-                    g.texels[(size_t)v * w + u] = 0;
+        if (t->id && t->replaced != replaced) {        /* drop the levels of the image before */
+            gl.DeleteTextures(1, &t->id);
+            t->id = 0;
+        }
         if (!t->id) gl.GenTextures(1, &t->id);
         gl.ActiveTexture(GL_TEXTURE0);
         gl.BindTexture(GL_TEXTURE_2D, t->id);
-        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_BGRA, GL_UNSIGNED_BYTE, g.texels);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)image_w, (GLsizei)image_h, 0, GL_BGRA, GL_UNSIGNED_BYTE,
+                      image);
+        if (replaced) {
+            gl.GenerateMipmap(GL_TEXTURE_2D);
+            g.stats.texture_replacements++;
+        }
+        t->replaced = replaced;
+        t->decoded = g.stats.frames + 1;
         g.stats.texture_decodes++;
+    } else if (t->dump_later && g.hooks.dump) {
+        t->dump_later = 0;                      /* it stayed: write it out now */
+        if (decode(tsp, tcw, w, h)) g.hooks.dump(g.hooks.context, kr_texpack_digest(w, h, g.texels), w, h, g.texels);
     }
     t->used = 1;
     t->key = key;
@@ -679,11 +732,16 @@ static void probe(const kr_triangle *t, unsigned segment, int sorted) {
     double u = (w[0] * v[0].q * v[0].u + w[1] * v[1].q * v[1].u + w[2] * v[2].q * v[2].u) / q;
     double tv = (w[0] * v[0].q * v[0].v + w[1] * v[1].q * v[1].v + w[2] * v[2].q * v[2].v) / q;
     unsigned tw = 0, th = 0;
-    if (t->pcw & 8u) kr_texture_extent(t->tsp, t->tcw, g.source.text_control, &tw, &th);
+    uint64_t digest = 0;                        /* a texture pack's name for it */
+    if ((t->pcw & 8u) && kr_texture_extent(t->tsp, t->tcw, g.source.text_control, &tw, &th) &&
+        decode(t->tsp, t->tcw, tw, th)) {
+        digest = kr_texpack_digest(tw, th, g.texels);
+        if (g.hooks.dump) g.hooks.dump(g.hooks.context, digest, tw, th, g.texels);   /* whatever it is */
+    }
     fprintf(stderr, "katana-recomp: probe segment=%u list=%u%s pcw=%08x isp=%08x tsp=%08x tcw=%08x "
-            "q=%.9g u=%.6f v=%.6f texture=%ux%u base=%08x offset=%08x\n",
+            "q=%.9g u=%.6f v=%.6f texture=%ux%u digest=%016llx base=%08x offset=%08x\n",
             segment, t->list, sorted ? " sorted" : "", t->pcw, t->isp, t->tsp, t->tcw, q, u, tv, tw, th,
-            v[2].base, v[2].offset);
+            (unsigned long long)digest, v[2].base, v[2].offset);
 }
 
 /* A sprite above scale 1 covers exactly the pixels it covers at scale 1 (kr_sprite.h):
@@ -861,7 +919,7 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
 
     int flags = 0;
     float u_scale = 1.0f;
-    GLuint id = g.white, sampler = g.samplers[0][2][2];
+    GLuint id = g.white, sampler = g.samplers[0][0][2][2];
     if (b->pcw & 8u) {
         const texture *t = lookup(b->tsp, b->tcw);
         if (t) {
@@ -871,7 +929,7 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
             unsigned s = (b->tsp & (1u << 16)) ? 2u : (b->tsp & (1u << 18)) ? 1u : 0u;
             unsigned v = (b->tsp & (1u << 15)) ? 2u : (b->tsp & (1u << 17)) ? 1u : 0u;
             id = t->id;
-            sampler = g.samplers[linear][s][v];
+            sampler = g.samplers[t->replaced][linear][s][v];
             u_scale = t->u_scale;
         }
         flags |= 1;

@@ -26,7 +26,7 @@ Katana games reach almost all of the hardware through Sega's Shinobi library, NE
 
 | Library family | Native replacement | Feature hooks it enables |
 | --- | --- | --- |
-| Kamui2 / Ninja graphics | renderer on a modern GPU API | resolution, widescreen, texture dump and HD texture replacement |
+| Kamui2 / Ninja graphics | renderer on a modern GPU API | resolution, widescreen, texture dump and HD texture replacement ([texture packs](play.md#texture-packs) are in, at the tile-accelerator translator) |
 | Shinobi peripherals (controllers, VMU screens) | host input through SDL | keyboard and mouse, rebinding, input for netcode |
 | Shinobi GD-ROM file system | reads from the user's CHD or GDI | load times, CD audio tracks |
 | Shinobi backup (VMU saves) | save files on disk | |

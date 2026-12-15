@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Check the live renderer without a disc: draw the Afterglow test scene on the GPU and
-compare it with the CPU preview's image (docs/images/afterglow.png). Then check live
-input: stage key presses, mouse movement and a gamepad on SDL's event queue and compare
-the controller the game would be given, frame by frame (docs/input.md).
+compare it with the CPU preview's image (docs/images/afterglow.png). Then check texture
+packs: write the scene's texture out, and draw the scene with a pack made from it
+(docs/play.md#texture-packs). Then check live input: stage key presses, mouse movement
+and a gamepad on SDL's event queue and compare the controller the game would be given,
+frame by frame (docs/input.md).
 
 Needs SDL3 development files, an OpenGL 3.3 driver and a display. On Linux without a
 display it uses xvfb-run when that is installed (Mesa's software renderer is enough).
@@ -11,6 +13,7 @@ SDL3 or a display is missing.
 """
 
 import argparse
+import math
 import os
 import re
 from pathlib import Path
@@ -152,30 +155,32 @@ def check_input(run, exe, boot, tmp, env):
     return None
 
 
-def read_png(path):
-    """Decode an 8-bit RGB, non-interlaced PNG with the standard library."""
+def decode_png(path):
+    """Decode an 8-bit RGB or RGBA, non-interlaced PNG with the standard library: (width,
+    height, channels, pixels)."""
     data = path.read_bytes()
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError(f"{path} is not a PNG")
-    pos, idat, width, height = 8, b"", 0, 0
+    pos, idat, width, height, channels = 8, b"", 0, 0, 3
     while pos < len(data):
         length, kind = struct.unpack(">I4s", data[pos:pos + 8])
         body = data[pos + 8:pos + 8 + length]
         pos += 12 + length
         if kind == b"IHDR":
             width, height, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", body)
-            if (depth, colour, interlace) != (8, 2, 0):
-                raise ValueError("expected an 8-bit RGB, non-interlaced PNG")
+            if depth != 8 or colour not in (2, 6) or interlace:
+                raise ValueError("expected an 8-bit RGB or RGBA, non-interlaced PNG")
+            channels = 4 if colour == 6 else 3
         elif kind == b"IDAT":
             idat += body
-    raw, stride = zlib.decompress(idat), width * 3
+    raw, stride, n = zlib.decompress(idat), width * channels, channels
     out, prev = bytearray(), bytearray(stride)
     for y in range(height):
         kind = raw[y * (stride + 1)]
         line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
         for i in range(stride):
-            a = line[i - 3] if i >= 3 else 0
-            b, c = prev[i], prev[i - 3] if i >= 3 else 0
+            a = line[i - n] if i >= n else 0
+            b, c = prev[i], prev[i - n] if i >= n else 0
             if kind == 1:
                 line[i] = (line[i] + a) & 255
             elif kind == 2:
@@ -188,7 +193,91 @@ def read_png(path):
                 line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
         out += line
         prev = line
-    return width, height, bytes(out)
+    return width, height, channels, bytes(out)
+
+
+def read_png(path):
+    """Decode an 8-bit RGB, non-interlaced PNG: (width, height, pixels)."""
+    width, height, channels, pixels = decode_png(path)
+    if channels != 3:
+        raise ValueError(f"{path} is not an RGB PNG")
+    return width, height, pixels
+
+
+def write_png(path, width, height, rgba):
+    """Write 8-bit RGBA pixels as a PNG."""
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    rows = b"".join(b"\0" + rgba[y * width * 4:(y + 1) * width * 4] for y in range(height))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) +
+                     chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def texture_digest(width, height, argb):
+    """A texture pack's digest of a decoded texture: 64-bit FNV-1a over the width, the height and
+    the texels, little-endian (docs/play.md#texture-packs)."""
+    h = 0xCBF29CE484222325
+    for byte in struct.pack(f"<II{len(argb)}I", width, height, *argb):
+        h = ((h ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def check_textures(run, exe, boot, tmp, env, original):
+    """Write the scene's texture out, then draw the scene with packs made from it. Returns what is
+    wrong, or None."""
+    def draw(*options, shot):
+        result = subprocess.run([*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", *options,
+                                 "--shot", f"1={shot}"], cwd=tmp, env=env, capture_output=True, text=True, timeout=120)
+        return result.returncode, result.stdout + result.stderr
+
+    # The scene has one texture: a 64 x 64 lens, white, its alpha a ramp (tests/preview_demo.c).
+    lens = []
+    for y in range(64):
+        for x in range(64):
+            r = max(0.0, 1 - math.sqrt((2 * x - 63) ** 2 + (2 * y - 63) ** 2) / 64)
+            lens.append(int(255 * r * r * r + 0.5) << 24 | 0xFFFFFF)
+    digest = texture_digest(64, 64, lens)
+    status, log = draw("--dump-textures", "dumps", shot=tmp / "dumped.ppm")
+    written = sorted((tmp / "dumps").glob("*.png"))
+    if status or [f.name for f in written] != [f"64x64-{digest:016x}.png"] or "1 textures written to dumps" not in log:
+        return f"--dump-textures: status {status}, wrote {[f.name for f in written]}\n{log}"
+    width, height, channels, pixels = decode_png(written[0])
+    rgba = b"".join(struct.pack("4B", t >> 16 & 255, t >> 8 & 255, t & 255, t >> 24) for t in lens)
+    if (width, height, channels) != (64, 64, 4) or pixels != rgba:
+        return "--dump-textures: the image written is not the scene's texture"
+    if read_ppm(tmp / "dumped.ppm") != read_ppm(original):
+        return "--dump-textures changed what was drawn"
+    status, log = draw("--dump-textures", "dumps", shot=tmp / "dumped.ppm")
+    if status or "0 textures written to dumps" not in log:            # it is there already
+        return f"--dump-textures again: status {status}\n{log}"
+
+    # The same image at twice the size, in a pack's subfolder: the scene looks the same.
+    pack = tmp / "pack"
+    (pack / "lights").mkdir(parents=True)
+    (pack / "notes.txt").write_text("not an image", encoding="ascii")
+    write_png(pack / "lights" / f"lens-{digest:016x}.png", 128, 128,
+              b"".join(rgba[(y // 2 * 64 + x // 2) * 4:(y // 2 * 64 + x // 2) * 4 + 4] for y in range(128) for x in range(128)))
+    status, log = draw("--textures", "pack", shot=tmp / "packed.ppm")
+    if status or "texture pack pack: 1 images\n" not in log or \
+            "texture pack: 1 textures drawn from it, 1 images read (0 could not be)" not in log:
+        return f"--textures: status {status}\n{log}"
+    share, worst = compare(read_png(REFERENCE), read_ppm(tmp / "packed.ppm"))
+    if share < REQUIRED:
+        return f"--textures with the lens at twice the size: {share:.4%} of pixels within {TOLERANCE}/255 (worst {worst})"
+
+    # A clear image instead: the lights the lens drew are gone, and nothing else changes.
+    write_png(pack / "lights" / f"lens-{digest:016x}.png", 128, 128, bytes(128 * 128 * 4))
+    status, log = draw("--textures", "pack", shot=tmp / "cleared.ppm")
+    before, after = read_ppm(original)[2], read_ppm(tmp / "cleared.ppm")[2]
+    darker = sum(after[i] + TOLERANCE < before[i] for i in range(0, len(before), 3))
+    brighter = sum(after[i] > before[i] + TOLERANCE for i in range(len(before)))
+    if status or darker < len(before) // 3 // 50 or brighter:
+        return f"--textures with a clear lens: status {status}, {darker} pixels darker, {brighter} channels brighter\n{log}"
+
+    status, log = draw("--textures", "no-such-pack", shot=tmp / "none.ppm")
+    if status != 1 or "cannot read the texture pack no-such-pack" not in log:
+        return f"--textures with no pack: status {status}\n{log}"
+    return None
 
 
 def read_ppm(path):
@@ -266,12 +355,17 @@ def main(argv=None):
         share, worst = compare(read_png(REFERENCE), read_ppm(frame))
         if args.keep:
             shutil.copy2(frame, args.keep / "frame.ppm")
+        wrong_textures = check_textures(wrapper, exe, boot, tmp, env, frame)
         wrong_input = check_input(wrapper, exe, boot, tmp, env)
     print(f"{share:.4%} of pixels within {TOLERANCE}/255 of the CPU preview (largest difference {worst})")
     if share < REQUIRED:
         print(f"expected at least {REQUIRED:.1%}", file=sys.stderr)
         return 1
     print("Live renderer test passed")
+    if wrong_textures:
+        print(wrong_textures, file=sys.stderr)
+        return 1
+    print("Texture pack test passed")
     if wrong_input:
         print(wrong_input, file=sys.stderr)
         return 1

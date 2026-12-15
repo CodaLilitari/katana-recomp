@@ -82,6 +82,6 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 - [x] [Frames a game reads back](play.md#the-gpu-renderer) from video memory: the GPU's frame is written there when the game reads it
 - [x] [Two to four players](input.md#two-to-four-players): the [controller model](maple.md#ports-b-to-d) answers on ports A to D, and the bindings say which port the keyboard and each gamepad play
 - [ ] Vibration, changing bindings while the game runs, two people on one keyboard
-- Texture dump and replacement by hash (HD texture packs)
+- [x] [Texture packs](play.md#texture-packs): textures written out as PNG images named by a digest of the decoded texture, and a pack's images, any size, drawn in their place with mipmaps
 - Resolution (an internal scale factor; above 1, [sprites keep the pixels they cover at scale 1](play.md#the-gpu-renderer)), widescreen and frame-pacing hooks
 - Netcode support: GGPO integration, state hashing, a relay for players behind NAT
