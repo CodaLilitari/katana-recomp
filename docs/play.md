@@ -34,7 +34,7 @@ That is the built-in table. `--bindings FILE` changes it and can give the mouse 
 
 ### Saves
 
-`--memory FOLDER` plugs in [memory units](maple.md#memory-units) kept in that folder, which is made if it is missing. `A1.bin` is the unit in port A, made and formatted the first time; `A2.bin` and `B1.bin` to `D2.bin` are used if they are there, a port's once it has a controller. A game saves and loads through them as it would on the console. Without the option the game finds no unit, which is what the [checks](#checking-it) and the reference cases assume. `tools/test_play.py` checks that the folder and a formatted unit are made, and that a unit put there is used.
+`--memory FOLDER` plugs in [memory units](maple.md#memory-units) kept in that folder, which is made if it is missing. `A1.bin` is the unit in port A, made and formatted the first time; `A2.bin` and `B1.bin` to `D2.bin` are used if they are there, a port's once it has a controller. A game saves and loads through them as it would on the console, with its own save library over the bus or with [Katana's native one](backup.md) if the build has it; either way the units are the same files. Without the option the game finds no unit, which is what the [checks](#checking-it) and the reference cases assume. `tools/test_play.py` checks that the folder and a formatted unit are made, and that a unit put there is used.
 
 ## How it fits the runtime
 

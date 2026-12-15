@@ -61,7 +61,7 @@ Phases 3 and 5 produced a baseline in which the libraries run recompiled over de
 - [ ] Kamui2: textures and render control (retires most PowerVR2 register handling; the tile-accelerator translator stays for game-built lists)
 - [ ] System and timing: runtime-owned frames (retires the timer unit and interrupt delivery)
 - [x] Saves on the baseline: a [memory unit](maple.md#memory-units) in a controller's socket, kept as a file; Demolition creates its save there and loads it at the next start
-- [ ] Backup: the save library replaced natively, checked file for file against that unit (retires it)
+- [x] Backup: [the save library replaced natively](backup.md), checked file for file against that unit, which stays as its reference
 
 ## Phase 5: hardware fallback
 

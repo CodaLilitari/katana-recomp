@@ -492,6 +492,33 @@ static void memory_from_env(void) {
     if (folder && *folder) attach_folder(folder, 1);
 }
 
+/* Put a block of the image into the unit's file. A failure is reported once; the game
+ * still sees the block written, as the image keeps it. */
+static int store_block(struct memory_unit *m, unsigned block) {
+    if (fseek(m->file, (long)(block * MEMORY_BLOCK), SEEK_SET) ||
+        fwrite(m->image + block * MEMORY_BLOCK, 1, MEMORY_BLOCK, m->file) != MEMORY_BLOCK || fflush(m->file)) {
+        if (!m->failed)
+            fprintf(stderr, "katana-recomp: could not save block %u of a memory unit\n", block);
+        m->failed = 1;
+        return -1;
+    }
+    return 0;
+}
+
+/* The same units, for a native save library that works on them directly. A unit is
+ * there to it as it is to the bus: in its socket, with a controller in the port. */
+uint8_t *kr_maple_memory_image(unsigned port, unsigned socket) {
+    if (port >= MAPLE_PORTS || socket < 1 || socket > MEMORY_SOCKETS) return NULL;
+    struct memory_unit *m = &memory[port][socket - 1u];
+    return m->file && kr_maple_connected(port) ? m->image : NULL;
+}
+
+int kr_maple_memory_store(unsigned port, unsigned socket, unsigned block) {
+    if (port >= MAPLE_PORTS || socket < 1 || socket > MEMORY_SOCKETS || block >= MEMORY_BLOCKS) return -1;
+    struct memory_unit *m = &memory[port][socket - 1u];
+    return m->file ? store_block(m, block) : -1;
+}
+
 /* The File Error reply: the error bits, which Get Last Error reports again. */
 static void file_error(kr_ctx *c, uint32_t recv, uint32_t request, struct memory_unit *m, uint32_t bits) {
     m->error |= bits;
@@ -596,12 +623,7 @@ static void memory_frame(kr_ctx *c, uint32_t desc, uint32_t recv, uint32_t reque
         if (m->block >= 0) {
             if ((int)block == m->block && m->phases == MEMORY_WRITES && phase == MEMORY_WRITES) {
                 memcpy(m->image + block * MEMORY_BLOCK, m->pending, MEMORY_BLOCK);
-                if (fseek(m->file, (long)(block * MEMORY_BLOCK), SEEK_SET) ||
-                    fwrite(m->pending, 1, MEMORY_BLOCK, m->file) != MEMORY_BLOCK || fflush(m->file)) {
-                    if (!m->failed)          /* the game still sees the block written */
-                        fprintf(stderr, "katana-recomp: could not save block %u of a memory unit\n", block);
-                    m->failed = 1;
-                }
+                store_block(m, block);
             } else {
                 bits |= FE_PHASE;
             }

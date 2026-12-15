@@ -142,6 +142,7 @@ Trace builds provide the following controls. They use virtual time for input and
 | `KR_AUDIO_RAMP` | With `KR_AUDIO`: a number of samples, 0 to 4410, over which a level, pan or send change on a sounding voice [arrives](aica.md#the-mixer). Unset or 0 is at once, which is what reference digests use. The audio line ends `ramp=N` when it is set. |
 | `KR_CDDA` | A directory of `trackNN.raw` files from [`dcdisc.py audio`](chd.md#audio-tracks), for the disc's music in the mixed sound. Unset, they are looked for beside `disc.toc`; a track without its file is silent. |
 | `KR_LOG_FILES` | Any value. The [native file library](files.md) prints what is opened, read and played. |
+| `KR_LOG_BACKUP` | Any value but `0`. The [native save library](backup.md) prints each operation it finishes, with its result. |
 | `KR_CALLS` | Up to 32 function entry addresses, comma-separated. [Logs every call](#logging-calls-to-chosen-functions) of each with its arguments, and what it returned. `KR_CALLS_LIMIT` (default 2000) bounds the lines per address. |
 | `KR_BOUNDARY` | A game's code range as `LOW:HIGH` in hexadecimal, to [profile the library boundary](#profiling-the-library-boundary). |
 | `KR_ABORT_ON_MENU` | When set, stop on a request to return to the console system menu or reset. This is separate from entering a game's menu. |

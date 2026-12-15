@@ -19,6 +19,7 @@ SUITES = {
     "mixer": ("mixer",),
     "maple": ("maple",),
     "maple_trace": ("maple",),          # the same test built as a trace build: scripts that wait for a function
+    "backup": ("maple",),
     "dev_rtc": ("dev", "aica", "mixer", "maple"),
     "gdrom_getscd": ("disc", "mixer"),
     "dev_dma": (*CORE, "texture"),
@@ -39,7 +40,7 @@ SUITES = {
     "sprite": (),
     "host": CORE,
 }
-LIBRARIES = {"files": ("files",), "trace": ("files",)}           # from runtime/lib
+LIBRARIES = {"files": ("files",), "trace": ("files",), "backup": ("backup",)}   # from runtime/lib
 PLAY = {"input": ("input",), "sprite": ("sprite",)}              # from runtime/play: the parts that need no SDL
 
 

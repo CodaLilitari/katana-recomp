@@ -48,6 +48,14 @@ int kr_maple_memory(unsigned port, unsigned socket, const char *path);
  * answers once one is plugged in. */
 int kr_maple_memory_folder(const char *folder);
 
+/* For a native save library (runtime/lib/kr_backup.c), which works on the units without
+ * the bus. The image of the unit in a socket, 256 blocks of 512 bytes, or NULL when the
+ * socket is empty or its port has no controller: what is written to it is what the bus
+ * then reads. A changed block reaches the unit's file when it is stored: 0, or -1 if the
+ * file could not be written (reported once on standard error; the image keeps it). */
+uint8_t *kr_maple_memory_image(unsigned port, unsigned socket);
+int kr_maple_memory_store(unsigned port, unsigned socket, unsigned block);
+
 #ifdef __cplusplus
 }
 #endif

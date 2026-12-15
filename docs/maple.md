@@ -24,7 +24,7 @@ A Maple reset keeps what the front end plugged in. `tests/test_maple.c` (`test_p
 
 A memory unit sits in expansion socket 1 or 2 of a controller and is kept in a file: a 128 KiB image, its 256 blocks of 512 bytes in order. The file is read when the unit is plugged in, and each block goes to it as soon as the game finishes writing that block. A missing file is created, formatted. A file of any other size is left alone, and the socket stays empty. The image is an input like the disc: the same file and the same presses make the same run. If a block cannot be written to the file, that is reported once and the game still sees it written.
 
-Andrei decided on 15 December 2026 to put saves on the baseline first, as sound was. This unit is what a native save library will be checked against, file for file.
+Andrei decided on 15 December 2026 to put saves on the baseline first, as sound was. This unit is what the [native save library](backup.md) is checked against, file for file, and the same units serve it.
 
 - **The front end plugs one in** with `kr_maple_memory(port, socket, path)`, and pulls it out with a null path. `kr_maple_memory_folder(folder)` plugs in a folder of them. `A1.bin` is socket 1 of port A, made if it is missing; `A2.bin`, `B1.bin` … `D2.bin` are used when they are there. The [play build](play.md#saves)'s `--memory FOLDER` does this.
 - **`KR_MAPLE_MEMORY`** names such a folder for any run. A reset reads it again; units the front end plugged in stay. Unset, there are none, which is what the reference cases assume.
@@ -53,6 +53,8 @@ A request gets a File Error (`0xFB`) with one word of error bits for the wrong l
 A new unit is formatted as a Visual Memory is. The root block is block 255: sixteen bytes of `0x55`, a fixed date (1 January 2000), then the layout above. The FAT is block 254, the directory is 13 empty blocks from 253 down to 241, and blocks 0 to 199 are free for files. Blocks 200 to 240 are free in the FAT but outside the area for files. [VMS flash memory](http://mc.pp.se/dc/vms/flashmem.html)
 
 **Demolition with a unit plugged in** reads the root block, the FAT and the directory, and offers to create its save. It writes six blocks from 199 down, then the directory and the FAT, and reads the six back. At the next start it reads them again and says the game loaded. [OpenDemolition's saves notes](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/saves.md) have the run.
+
+**A native save library** works on the same units without the bus: `kr_maple_memory_image(port, socket)` is the unit's image, or NULL when the socket is empty or the port has no controller, and `kr_maple_memory_store(port, socket, block)` puts a changed block into its file, as a completed write on the bus does. A build with [Katana's](backup.md) sends no storage requests at all; the unit still answers Device Info, so the peripheral library still sees it in its socket.
 
 `tests/test_maple.c` checks the replies, a new unit's format, writes in order and out of it, errors and how they are reported, both sockets, ports without a controller, files that are not images, the folder and the variable. `tests/test_dev_dma.c` runs a descriptor list like the game's through the DMA walk, with and without a unit. 56 deliberate faults in the unit and the walk were each caught by these tests.
 
