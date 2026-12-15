@@ -17,7 +17,7 @@ This repository holds what every Katana game can use: the recompiler, the runtim
 
 ## Never commit game files or SDK code
 
-- No disc images, no files from a disc, no BIOS or flash images, no screenshots of game art.
+- No retail game data: no disc images, no files from a disc or anything converted from them (a texture saved as a PNG is still the texture), no BIOS or flash images. Screenshots of a build running are documentation and are fine; a game's own repository is the place for them.
 - **No code derived from a game:** recompiler output is generated locally under `generated/` and never committed. Decompiled game code belongs in a separate decompilation repository, never here.
 - **No code from Sega's, NEC's or CRI's development kits**, leaked or otherwise: no headers, no library objects, no sample code. The library replacements are written from what the libraries are observed to do in game binaries and from public documentation.
 - Library signatures (byte patterns with relocated operands masked, plus hashes) are fine: they identify functions without containing them.

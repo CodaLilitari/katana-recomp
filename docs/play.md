@@ -69,8 +69,11 @@ Known differences from the reference:
 | Triangles with a vertex at or behind the eye plane | Skipped; counted as `dropped` |
 | Mip-map selection | Largest level only, like the reference |
 | Framebuffer writes that bypass the tile accelerator | Not shown |
+| Bilinear filtering above `--scale 1` | Text and other sprites packed in one texture pick up thin lines from their neighbours (below) |
 
 The program prints these counters when it exits.
+
+**Above `--scale 1`, packed sprites bleed.** At the console's resolution a sprite drawn one texel to a pixel is sampled at texel centres, so bilinear filtering returns its own texels exactly. At `--scale 2` the samples nearest a sprite's edge fall a quarter texel outside it, and the filter mixes in the next sprite of the same texture. Demolition's menu text shows it: a faint vertical line after some letters, found on 15 December 2026 comparing frames at both scales. The fix to try is to keep each such sprite's samples half a texel inside its own texture rectangle; until then `--scale 1` is the faithful picture.
 
 ## Checking it
 
