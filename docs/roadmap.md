@@ -60,7 +60,8 @@ Phases 3 and 5 produced a baseline in which the libraries run recompiled over de
 - [ ] Sofdec: native MPEG-1 video with ADX audio (retires the YUV converter model)
 - [ ] Kamui2: textures and render control (retires most PowerVR2 register handling; the tile-accelerator translator stays for game-built lists)
 - [ ] System and timing: runtime-owned frames (retires the timer unit and interrupt delivery)
-- [ ] Backup: memory-unit saves as files
+- [x] Saves on the baseline: a [memory unit](maple.md#memory-units) in a controller's socket, kept as a file; Demolition creates its save there and loads it at the next start
+- [ ] Backup: the save library replaced natively, checked file for file against that unit (retires it)
 
 ## Phase 5: hardware fallback
 

@@ -1,5 +1,5 @@
-/* Minimal generic Maple controller, implemented from the public protocol documentation
- * cited in docs/maple.md. No peripheral SDK code is used.
+/* Minimal generic Maple peripherals, a controller and a memory unit, implemented from the
+ * public protocol documentation cited in docs/maple.md. No peripheral SDK code is used.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -8,6 +8,7 @@
 #endif
 #include "kr/kr_maple.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,23 @@
 #define MAPLE_MAX_CHANGES  1024u
 #define MAPLE_MAX_WAITS    64u
 #define NOT_YET            UINT64_MAX
+
+/* A memory unit: the storage function alone (no screen, no clock), one partition of 256
+ * blocks of 512 bytes, written in four accesses of 128 bytes and read in one. */
+#define MEMORY_FUNCTION    0x00000002u /* storage, as the wire value */
+#define MEMORY_DEFINITION  0x000F4100u
+#define MEMORY_BLOCKS      256u
+#define MEMORY_BLOCK       512u
+#define MEMORY_WRITES      4u
+#define MEMORY_ACCESS      (MEMORY_BLOCK / MEMORY_WRITES)
+#define MEMORY_IMAGE       (MEMORY_BLOCKS * MEMORY_BLOCK)
+#define MEMORY_SOCKETS     2u
+/* File Error bits */
+#define FE_PARTITION       0x00000001u
+#define FE_PHASE           0x00000002u
+#define FE_BLOCK           0x00000004u
+#define FE_WRITE           0x00000008u
+#define FE_LENGTH          0x00000010u
 
 /* What the host says each port's controller is doing. Port A always answers; B, C and D
  * answer once the host connects them, KR_MAPLE_PORTS counts them in, or the script
@@ -51,6 +69,21 @@ uint32_t kr_maple_wait;
 #ifdef KR_TRACE
 static unsigned last_change[MAPLE_PORTS];
 #endif
+static int log_maple;                  /* KR_LOG_MAPLE */
+
+/* Memory units, by port and expansion socket. Each is kept in a file: the image is read
+ * when the unit is plugged in, and a block goes to the file when its write completes. */
+static struct memory_unit {
+    FILE *file;                        /* NULL: the socket is empty */
+    int from_env;                      /* plugged in by KR_MAPLE_MEMORY */
+    int failed;                        /* the file could not be written: reported once */
+    int block;                         /* a block write in progress, or -1 */
+    unsigned phases;                   /* its accesses received, in order */
+    uint32_t error;                    /* File Error bits since the last Get Last Error */
+    uint8_t pending[MEMORY_BLOCK];
+    uint8_t image[MEMORY_IMAGE];
+} memory[MAPLE_PORTS][MEMORY_SOCKETS];
+static void memory_from_env(void);
 
 static unsigned script_error(unsigned entry, const char *reason) {
     fprintf(stderr, "katana-recomp: ignoring KR_MAPLE_SCRIPT at entry %u (%s)\n",
@@ -166,6 +199,8 @@ static void load_inputs(void) {
         else fprintf(stderr, "katana-recomp: ignoring KR_MAPLE_PORTS=%s (expected 1 to 4)\n", ports);
     }
     script_count = parse_script(getenv("KR_MAPLE_SCRIPT"));
+    log_maple = getenv("KR_LOG_MAPLE") != NULL;
+    memory_from_env();
     part_begins[0] = 0;
     for (unsigned i = 1; i <= MAPLE_MAX_WAITS; i++) part_begins[i] = NOT_YET;
     waits_met = 0;
@@ -286,37 +321,315 @@ static void padded_text(uint8_t *dst, size_t size, const char *text) {
     memcpy(dst, text, n);
 }
 
-static void write_info(kr_ctx *c, uint32_t recv, unsigned words) {
+/* Copy bytes to guest memory in the order they travel on the bus. */
+static void write_bytes(kr_ctx *c, uint32_t address, const uint8_t *p, unsigned words) {
+    for (unsigned i = 0; i < words; i++, p += 4)
+        kr_write32(c, address + 4u * i, (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+                                        (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24);
+}
+
+static const struct identity {
+    uint32_t functions, definition;
+    const char *product, *producer, *version;
+    uint16_t standby, maximum;         /* tenths of a milliampere */
+} controller_identity = {
+    0x00000001u, 0x000F06FEu,          /* the controller function; standard controller definition */
+    "Dreamcast Controller", "katana-recomp generic controller",
+    "Version 1.000, generic digital and analog controller", 50, 200
+}, memory_identity = {
+    MEMORY_FUNCTION, MEMORY_DEFINITION,
+    "Memory Unit", "katana-recomp generic memory unit",
+    "Version 1.000, storage only: 256 blocks of 512 bytes", 10, 100
+};
+
+static void write_info(kr_ctx *c, uint32_t recv, unsigned words, const struct identity *id) {
     uint8_t info[192];
     memset(info, 0, sizeof info);
 
     /* Multi-byte fields in these structures are big-endian on the wire. */
-    put_be32(info, 0x00000001u);       /* controller function mask */
-    put_be32(info + 4, 0x000F06FEu);   /* standard controller definition */
+    put_be32(info, id->functions);
+    put_be32(info + 4, id->definition);   /* of the one function */
     info[16] = 0xFFu;                  /* all regions */
     info[17] = 0;                      /* connection direction */
-    padded_text(info + 18, 30, "Dreamcast Controller");
-    padded_text(info + 48, 60, "katana-recomp generic controller");
-    put_be16(info + 108, 50);          /* standby: 5.0 mA */
-    put_be16(info + 110, 200);         /* maximum: 20.0 mA */
-    if (words == 48)
-        padded_text(info + 112, 80, "Version 1.000, generic digital and analog controller");
-
-    for (unsigned i = 0; i < words; i++) {
-        const uint8_t *p = info + 4u * i;
-        uint32_t v = (uint32_t)p[0] | (uint32_t)p[1] << 8 |
-                     (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-        kr_write32(c, recv + 4u + 4u * i, v);
-    }
+    padded_text(info + 18, 30, id->product);
+    padded_text(info + 48, 60, id->producer);
+    put_be16(info + 108, id->standby);
+    put_be16(info + 110, id->maximum);
+    if (words == 48) padded_text(info + 112, 80, id->version);
+    write_bytes(c, recv + 4u, info, words);
 }
 
 static void respond(kr_ctx *c, uint32_t recv, uint32_t request,
                     uint32_t command, uint32_t payload_words) {
     uint32_t recipient = (request >> 8) & 0xFFu;
-    uint32_t self = (request >> 16) & 0xFFu;   /* the controller answers from the address it was asked at */
+    uint32_t self = (request >> 16) & 0xFFu;   /* a unit answers from the address it was asked at, */
+    if ((self & 0x3Fu) == MAPLE_PORT_A)        /* and a controller adds a bit for each unit in it */
+        for (unsigned socket = 0; socket < MEMORY_SOCKETS; socket++)
+            if (memory[self >> 6][socket].file) self |= 1u << socket;
     uint32_t header = command << 24 | recipient << 16 |
                       self << 8 | payload_words;
     kr_write32(c, recv, bswap32(header));
+}
+
+/* ---- memory units ------------------------------------------------------------------------ */
+
+/* The layout a unit reports with Get Media Info, as 16-bit fields: its last block, the
+ * partition, the root block, the FAT and its size, the directory and its size, the icon,
+ * the save area's first block and size, and no area for programs. A new unit carries the
+ * same fields in its root block from offset 0x40. */
+static const uint16_t memory_layout[12] = {255, 0, 255, 254, 1, 253, 13, 0, 200, 31, 0, 0};
+
+static void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+/* A new unit is formatted as a Visual Memory is: root block 255, the FAT in 254, a
+ * directory of 13 blocks from 253 down to 241, and blocks 0 to 199 for files. Its 16-bit
+ * fields are little-endian. The date is fixed, so every new unit is the same: 1 January
+ * 2000, a Saturday. */
+static void format_image(uint8_t *image) {
+    static const uint8_t made[8] = {0x20, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x05};
+    memset(image, 0, MEMORY_IMAGE);
+    uint8_t *root = image + 255u * MEMORY_BLOCK;
+    memset(root, 0x55, 16);                        /* formatted */
+    memcpy(root + 0x30, made, sizeof made);
+    for (unsigned i = 0; i < 12u; i++) put_le16(root + 0x40 + 2u * i, memory_layout[i]);
+    uint8_t *fat = image + 254u * MEMORY_BLOCK;
+    for (unsigned b = 0; b < MEMORY_BLOCKS; b++) put_le16(fat + 2u * b, 0xFFFCu);   /* free */
+    for (unsigned b = 242; b <= 253; b++) put_le16(fat + 2u * b, (uint16_t)(b - 1u));
+    put_le16(fat + 2u * 241u, 0xFFFAu);            /* the directory's last block */
+    put_le16(fat + 2u * 254u, 0xFFFAu);            /* the FAT */
+    put_le16(fat + 2u * 255u, 0xFFFAu);            /* the root */
+}
+
+/* Open a unit's file, or create it formatted. A file that is not a whole image is left
+ * alone. */
+static FILE *open_image(const char *path, uint8_t *image, int *created) {
+    *created = 0;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        int whole = fread(image, 1, MEMORY_IMAGE, f) == MEMORY_IMAGE && fgetc(f) == EOF;
+        fclose(f);
+        if (!whole) {
+            fprintf(stderr, "katana-recomp: %s is not a memory unit image of %u bytes; not using it\n",
+                    path, MEMORY_IMAGE);
+            return NULL;
+        }
+        f = fopen(path, "r+b");
+        if (!f) fprintf(stderr, "katana-recomp: cannot write to the memory unit %s\n", path);
+        return f;
+    }
+    if (errno != ENOENT) {
+        fprintf(stderr, "katana-recomp: cannot open the memory unit %s\n", path);
+        return NULL;
+    }
+    format_image(image);
+    f = fopen(path, "w+b");
+    if (!f || fwrite(image, 1, MEMORY_IMAGE, f) != MEMORY_IMAGE || fflush(f)) {
+        fprintf(stderr, "katana-recomp: cannot create the memory unit %s\n", path);
+        if (f) fclose(f);
+        return NULL;
+    }
+    *created = 1;
+    return f;
+}
+
+int kr_maple_memory(unsigned port, unsigned socket, const char *path) {
+    if (port >= MAPLE_PORTS || socket < 1 || socket > MEMORY_SOCKETS) return -1;
+    struct memory_unit *m = &memory[port][socket - 1u];
+    if (m->file) fclose(m->file);
+    m->file = NULL;
+    m->from_env = m->failed = 0;
+    m->block = -1;
+    m->phases = 0;
+    m->error = 0;
+    if (!path) return 0;
+    int created;
+    m->file = open_image(path, m->image, &created);
+    if (!m->file) return -1;
+    fprintf(stderr, "katana-recomp: memory unit in port %c, socket %u: %s%s\n", 'A' + (int)port,
+            socket, path, created ? " (new)" : "");
+    return 0;
+}
+
+/* A folder of units: socket 1 of port A has one, A1.bin, made if it is missing, and so
+ * does any other socket whose file (A2.bin, B1.bin ... D2.bin) is there. */
+static int attach_folder(const char *folder, int from_env) {
+    int count = 0;
+    for (unsigned p = 0; p < MAPLE_PORTS; p++)
+        for (unsigned s = 0; s < MEMORY_SOCKETS; s++) {
+            char path[4096];
+            int n = snprintf(path, sizeof path, "%s/%c%u.bin", folder, 'A' + (int)p, s + 1u);
+            if (n < 0 || (size_t)n >= sizeof path) {
+                fprintf(stderr, "katana-recomp: the memory unit folder's name is too long\n");
+                return -1;
+            }
+            FILE *f = p || s ? fopen(path, "rb") : NULL;
+            if (f) fclose(f);
+            if (!f && (p || s)) continue;
+            if (kr_maple_memory(p, s + 1u, path) == 0) {
+                memory[p][s].from_env = from_env;
+                count++;
+            } else if (!p && !s) {
+                return -1;
+            }
+        }
+    return count;
+}
+
+int kr_maple_memory_folder(const char *folder) {
+    return folder && *folder ? attach_folder(folder, 0) : -1;
+}
+
+/* KR_MAPLE_MEMORY names such a folder. A reset reads it again; units the host plugged in
+ * stay. */
+static void memory_from_env(void) {
+    for (unsigned p = 0; p < MAPLE_PORTS; p++)
+        for (unsigned s = 0; s < MEMORY_SOCKETS; s++)
+            if (memory[p][s].from_env) kr_maple_memory(p, s + 1u, NULL);
+    const char *folder = getenv("KR_MAPLE_MEMORY");
+    if (folder && *folder) attach_folder(folder, 1);
+}
+
+/* The File Error reply: the error bits, which Get Last Error reports again. */
+static void file_error(kr_ctx *c, uint32_t recv, uint32_t request, struct memory_unit *m, uint32_t bits) {
+    m->error |= bits;
+    respond(c, recv, request, 0xFB, 1);
+    kr_write32(c, recv + 4, bswap32(bits));
+}
+
+static void memory_frame(kr_ctx *c, uint32_t desc, uint32_t recv, uint32_t request, struct memory_unit *m) {
+    uint32_t command = request >> 24, words = request & 0xFFu;
+    switch (command) {
+    case 0x01:                              /* Device Info Request */
+        respond(c, recv, request, 0x05, 28);
+        write_info(c, recv, 28, &memory_identity);
+        return;
+    case 0x02:                              /* Extended Device Info Request */
+        respond(c, recv, request, 0x06, 48);
+        write_info(c, recv, 48, &memory_identity);
+        return;
+    case 0x03:                              /* Reset */
+    case 0x04:                              /* Shutdown */
+        m->block = -1;
+        m->phases = 0;
+        respond(c, recv, request, 0x07, 0);
+        return;
+    case 0x0A:                              /* Get Media Info */
+    case 0x0B:                              /* Block Read */
+    case 0x0C:                              /* Block Write */
+    case 0x0D:                              /* Get Last Error */
+        break;
+    default:
+        respond(c, recv, request, 0xFD, 0);
+        return;
+    }
+
+    /* Each of these carries the function, then a location: partition, phase, block. */
+    if (words < 2) {
+        file_error(c, recv, request, m, FE_LENGTH);
+        return;
+    }
+    if (bswap32(kr_read32(c, desc + 12)) != MEMORY_FUNCTION) {
+        respond(c, recv, request, 0xFE, 0);
+        return;
+    }
+    uint32_t location = bswap32(kr_read32(c, desc + 16));
+    unsigned phase = location >> 16 & 0xFFu, block = location & 0xFFFFu;
+    if (words != (command == 0x0C ? 2u + MEMORY_ACCESS / 4u : 2u)) {
+        file_error(c, recv, request, m, FE_LENGTH);
+        return;
+    }
+    if (location >> 24) {
+        file_error(c, recv, request, m, FE_PARTITION);
+        return;
+    }
+    if (command != 0x0A && block >= MEMORY_BLOCKS) {
+        file_error(c, recv, request, m, FE_BLOCK);
+        return;
+    }
+
+    switch (command) {
+    case 0x0A: {
+        uint8_t info[28];
+        put_be32(info, MEMORY_FUNCTION);
+        for (unsigned i = 0; i < 12u; i++) put_le16(info + 4 + 2u * i, memory_layout[i]);
+        respond(c, recv, request, 0x08, 7);
+        write_bytes(c, recv + 4, info, 7);
+        return;
+    }
+    case 0x0B:                              /* the whole block in one access */
+        if (phase) {
+            file_error(c, recv, request, m, FE_PHASE);
+            return;
+        }
+        respond(c, recv, request, 0x08, 2u + MEMORY_BLOCK / 4u);
+        kr_write32(c, recv + 4, kr_read32(c, desc + 12));
+        kr_write32(c, recv + 8, kr_read32(c, desc + 16));
+        write_bytes(c, recv + 12, m->image + block * MEMORY_BLOCK, MEMORY_BLOCK / 4u);
+        return;
+    case 0x0C:                              /* four accesses of 128 bytes, in order */
+        if (phase == 0) {
+            m->block = (int)block;
+            m->phases = 0;
+        }
+        if ((int)block != m->block || phase != m->phases || phase >= MEMORY_WRITES) {
+            m->block = -1;                  /* the block is not written */
+            m->phases = 0;
+            file_error(c, recv, request, m, FE_PHASE);
+            return;
+        }
+        for (unsigned i = 0; i < MEMORY_ACCESS / 4u; i++) {
+            uint32_t v = kr_read32(c, desc + 20 + 4u * i);
+            uint8_t *p = m->pending + phase * MEMORY_ACCESS + 4u * i;
+            p[0] = (uint8_t)v;
+            p[1] = (uint8_t)(v >> 8);
+            p[2] = (uint8_t)(v >> 16);
+            p[3] = (uint8_t)(v >> 24);
+        }
+        m->phases = phase + 1u;
+        respond(c, recv, request, 0x07, 0);
+        return;
+    default: {                              /* Get Last Error: the access after a write stores it */
+        uint32_t bits = m->error;
+        if (m->block >= 0) {
+            if ((int)block == m->block && m->phases == MEMORY_WRITES && phase == MEMORY_WRITES) {
+                memcpy(m->image + block * MEMORY_BLOCK, m->pending, MEMORY_BLOCK);
+                if (fseek(m->file, (long)(block * MEMORY_BLOCK), SEEK_SET) ||
+                    fwrite(m->pending, 1, MEMORY_BLOCK, m->file) != MEMORY_BLOCK || fflush(m->file)) {
+                    if (!m->failed)          /* the game still sees the block written */
+                        fprintf(stderr, "katana-recomp: could not save block %u of a memory unit\n", block);
+                    m->failed = 1;
+                }
+            } else {
+                bits |= FE_PHASE;
+            }
+            m->block = -1;
+            m->phases = 0;
+        }
+        m->error = 0;
+        if (bits) {
+            respond(c, recv, request, 0xFB, 1);
+            kr_write32(c, recv + 4, bswap32(bits));
+        } else {
+            respond(c, recv, request, 0x07, 0);
+        }
+        return;
+    }
+    }
+}
+
+static void log_frame(kr_ctx *c, uint32_t desc, uint32_t recv, uint32_t request) {
+    uint32_t reply = bswap32(kr_read32(c, recv)), words = request & 0xFFu;
+    fprintf(stderr, "maple: frame %llu to %02X command %02X words %u",
+            (unsigned long long)(kr_cycles / KR_FRAME_CYCLES), (unsigned)(request >> 16 & 0xFFu),
+            (unsigned)(request >> 24), (unsigned)words);
+    for (unsigned i = 0; i < words && i < 2u; i++)
+        fprintf(stderr, " %08X", (unsigned)bswap32(kr_read32(c, desc + 12 + 4u * i)));
+    if (reply == MAPLE_NO_RESPONSE) fprintf(stderr, " -> none\n");
+    else fprintf(stderr, " -> %02X from %02X words %u\n", (unsigned)(reply >> 24),
+                 (unsigned)(reply >> 8 & 0xFFu), (unsigned)(reply & 0xFFu));
 }
 
 void kr_maple_frame(kr_ctx *c, uint32_t desc) {
@@ -325,25 +638,35 @@ void kr_maple_frame(kr_ctx *c, uint32_t desc) {
     uint32_t command = request >> 24;
     uint32_t words = request & 0xFFu;
 
-    /* Only a connected port's main unit answers. A truncated Get Condition must not take
-     * its function word from the next DMA descriptor or use up the scripted Start press. */
+    /* Only a connected port's main unit answers, and a memory unit plugged into it. A
+     * truncated Get Condition must not take its function word from the next DMA
+     * descriptor or use up the scripted Start press. */
     uint32_t address = (request >> 16) & 0xFFu;
-    unsigned port = address >> 6;
-    if ((address & 0x3Fu) != MAPLE_PORT_A || !kr_maple_connected(port) ||
+    unsigned port = address >> 6, unit = address & 0x3Fu;
+    if (unit == 0x01u || unit == 0x02u) {     /* expansion sockets 1 and 2 */
+        struct memory_unit *m = &memory[port][unit - 1u];
+        if (!kr_maple_connected(port) || !m->file || (kr_read32(c, desc) & 0xFFu) != words)
+            kr_write32(c, recv, MAPLE_NO_RESPONSE);
+        else
+            memory_frame(c, desc, recv, request, m);
+        if (log_maple) log_frame(c, desc, recv, request);
+        return;
+    }
+    if (unit != MAPLE_PORT_A || !kr_maple_connected(port) ||
         (kr_read32(c, desc) & 0xFFu) != words ||
         (command == 0x09u && words != 1u)) {
         kr_write32(c, recv, MAPLE_NO_RESPONSE);
+        if (log_maple) log_frame(c, desc, recv, request);
         return;
     }
-
     switch (command) {
     case 0x01:                              /* Device Info Request */
         respond(c, recv, request, 0x05, 28);
-        write_info(c, recv, 28);
+        write_info(c, recv, 28, &controller_identity);
         break;
     case 0x02:                              /* Extended Device Info Request */
         respond(c, recv, request, 0x06, 48);
-        write_info(c, recv, 48);
+        write_info(c, recv, 48, &controller_identity);
         break;
     case 0x03:                              /* Reset */
     case 0x04:                              /* Shutdown */
@@ -388,4 +711,7 @@ void kr_maple_frame(kr_ctx *c, uint32_t desc) {
         respond(c, recv, request, 0xFD, 0);
         break;
     }
+    /* Every frame but the controller's condition, which is asked for each frame. */
+    if (log_maple && (command != 0x09u || bswap32(kr_read32(c, recv)) >> 24 != 0x08u))
+        log_frame(c, desc, recv, request);
 }

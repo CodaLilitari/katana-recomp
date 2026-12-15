@@ -1,4 +1,4 @@
-/* Minimal generic Maple controller support.
+/* Minimal generic Maple peripherals: controllers and memory units.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -35,6 +35,18 @@ void kr_maple_set_port_analog(unsigned port, uint8_t x, uint8_t y, uint8_t left_
  * script names it (docs/maple.md). A reset keeps what the host connected. */
 void kr_maple_connect(unsigned port, int connected);
 int kr_maple_connected(unsigned port);
+
+/* Plug a memory unit into expansion socket 1 or 2 of a port's controller, kept in the file
+ * at path: a 128 KiB image, read now and written a block at a time as the game saves. A
+ * missing file is created, formatted. A NULL path pulls the unit out. Returns 0, or -1
+ * with the reason on standard error, leaving the socket empty (docs/maple.md#memory-units). */
+int kr_maple_memory(unsigned port, unsigned socket, const char *path);
+
+/* Plug in a folder of them: socket 1 of port A has a unit there, A1.bin, made if it is
+ * missing, and so does any other socket whose file (A2.bin, B1.bin ... D2.bin) is there.
+ * Returns how many, or -1 if A1.bin cannot be used. A unit in a port with no controller
+ * answers once one is plugged in. */
+int kr_maple_memory_folder(const char *folder);
 
 #ifdef __cplusplus
 }

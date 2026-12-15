@@ -1,6 +1,6 @@
-# Minimal Maple controller
+# Minimal Maple controller and memory unit
 
-The runtime models a standard controller as the main peripheral of each of the four ports, A to D (addresses `0x20`, `0x60`, `0xA0` and `0xE0`). Port A always has one. Ports B to D answer only once a controller is [plugged in there](#ports-b-to-d). Empty ports and sub-peripherals, such as a memory unit at `0x01` of a port, return `0xFFFFFFFF` (no response). `kr_dev.c` still owns descriptor-list traversal, DMA status, and the completion interrupt; `kr_maple.c` handles one request frame and writes its response to the descriptor's receive address.
+The runtime models a standard controller as the main peripheral of each of the four ports, A to D (addresses `0x20`, `0x60`, `0xA0` and `0xE0`). Port A always has one. Ports B to D answer only once a controller is [plugged in there](#ports-b-to-d). A [memory unit](#memory-units) can sit in either expansion socket of a controller, `0x01` and `0x02` of its port. Empty ports and empty sockets return `0xFFFFFFFF` (no response). `kr_dev.c` still owns descriptor-list traversal, DMA status, and the completion interrupt; `kr_maple.c` handles one request frame and writes its response to the descriptor's receive address.
 
 Maple DMA frame-header bytes are stored in command, recipient, sender, payload-length order. Consequently, an SH-4 32-bit load sees the byte-swapped value: a port-A Device Info request is `0x00002001`, and its 28-word response header is `0x1C200005`. The helper byte-swaps request and response headers, but not the separately encoded payload words. The public byte-order description and the captured-value regression in `tests/test_maple.c` establish this distinction. [Maple bus: word and frame formats](https://dreamcast.wiki/Maple_bus)
 
@@ -19,6 +19,50 @@ A controller is plugged into port B, C or D in any of three ways:
 - **A controller script names the port** (below).
 
 A Maple reset keeps what the front end plugged in. `tests/test_maple.c` (`test_ports`) checks each port's replies, that one port's state never shows on another, that sub-units of a plugged-in port stay silent, and every way of plugging in. [Controller peripheral: condition data](https://dreamcast.wiki/Controller_peripheral)
+
+## Memory units
+
+A memory unit sits in expansion socket 1 or 2 of a controller and is kept in a file: a 128 KiB image, its 256 blocks of 512 bytes in order. The file is read when the unit is plugged in, and each block goes to it as soon as the game finishes writing that block. A missing file is created, formatted. A file of any other size is left alone, and the socket stays empty. The image is an input like the disc: the same file and the same presses make the same run. If a block cannot be written to the file, that is reported once and the game still sees it written.
+
+Andrei decided on 15 December 2026 to put saves on the baseline first, as sound was. This unit is what a native save library will be checked against, file for file.
+
+- **The front end plugs one in** with `kr_maple_memory(port, socket, path)`, and pulls it out with a null path. `kr_maple_memory_folder(folder)` plugs in a folder of them. `A1.bin` is socket 1 of port A, made if it is missing; `A2.bin`, `B1.bin` … `D2.bin` are used when they are there. The [play build](play.md#saves)'s `--memory FOLDER` does this.
+- **`KR_MAPLE_MEMORY`** names such a folder for any run. A reset reads it again; units the front end plugged in stay. Unset, there are none, which is what the reference cases assume.
+- A unit answers only while its port has a controller.
+
+A controller's replies carry a bit for each socket with a unit in it. Port A's controller answers from `0x21` with a unit in socket 1, and from `0x23` with both. That is how the host learns a unit is there; it then asks the unit itself. [Maple bus: sub-peripherals](https://dreamcast.wiki/Maple_bus)
+
+The unit has the storage function only: no screen and no clock, like the memory cards other makers sold. Its function definition, `0x000F4100`, means one partition, 512-byte blocks, four accesses to write a block and one to read it. [VMU peripheral: the storage function](https://dreamcast.wiki/VMU_peripheral)
+
+| Request | Reply |
+| --- | --- |
+| Device Info, Extended Device Info | `0x05` with 28 words, `0x06` with 48: the storage function, `0x000F4100`, "Memory Unit" |
+| Get Media Info (`0x0A`) | `0x08`: the function and 24 bytes of layout (below) |
+| Block Read (`0x0B`), phase 0 | `0x08`: the function, the location as asked, and the block's 512 bytes |
+| Block Write (`0x0C`), phases 0 to 3 | `0x07`; each brings the next 128 bytes |
+| Get Last Error (`0x0D`), phase 4 | `0x07`, and the block is written: to the unit, then to the file |
+| Reset, Shutdown | `0x07`; a write in progress is dropped |
+| Anything else | `0xFD` |
+
+A location word holds the partition, the phase and the block number, most significant byte first, as the bus sends words; Demolition asks for blocks 255, 254, then 253 down to 241 this way. Block data travels in the order the unit holds it. [Maple bus: the location word](https://dreamcast.wiki/Maple_bus)
+
+A request gets a File Error (`0xFB`) with one word of error bits for the wrong length (16), a partition other than 0 (1), a block past 255 (4), or accesses out of order (2). Get Last Error reports every error since the one before, and clears them. A write that went wrong is not stored, nor is one whose Get Last Error names another block or phase. The error bits, the four accesses and the Get Last Error that completes a write are from Sega's [storage function specification](https://segaretro.org/images/5/51/Ft1_080e.pdf); a reply of one word is a reading, since no game here has been seen to get one.
+
+**The layout's 16-bit fields are little-endian.** They are the same bytes the root block holds from offset `0x40`: the last block (255), the partition (0), the root block (255), the FAT (254) and its size (1), the directory (253) and its size (13), the icon (0), the save area's first block (200) and its size (31), and no area for programs. Public descriptions give each pair as the high and low halves of a word, which on this bus would make them big-endian. Katana's save library reads them with plain 16-bit loads and rejects a unit whose last block is not 255, 511, 1023 or 2047. With big-endian fields, Demolition decided no unit was there (in its binary: the reader at `0x8C03991C`, the check at `0x8C033B8C`).
+
+A new unit is formatted as a Visual Memory is. The root block is block 255: sixteen bytes of `0x55`, a fixed date (1 January 2000), then the layout above. The FAT is block 254, the directory is 13 empty blocks from 253 down to 241, and blocks 0 to 199 are free for files. Blocks 200 to 240 are free in the FAT but outside the area for files. [VMS flash memory](http://mc.pp.se/dc/vms/flashmem.html)
+
+**Demolition with a unit plugged in** reads the root block, the FAT and the directory, and offers to create its save. It writes six blocks from 199 down, then the directory and the FAT, and reads the six back. At the next start it reads them again and says the game loaded. [OpenDemolition's saves notes](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/saves.md) have the run.
+
+`tests/test_maple.c` checks the replies, a new unit's format, writes in order and out of it, errors and how they are reported, both sockets, ports without a controller, files that are not images, the folder and the variable. `tests/test_dev_dma.c` runs a descriptor list like the game's through the DMA walk, with and without a unit. 56 deliberate faults in the unit and the walk were each caught by these tests.
+
+### The descriptor list
+
+A Maple DMA list is a run of descriptors: a control word (bit 31 marks the last; bits 17–16 the port, bits 10–8 the pattern, bits 7–0 the frame's length in words), the receive address, then the frame. Pattern 7 is a NOP, and it is one word on its own. Once a unit is plugged in, Katana's peripheral library puts five NOPs after port A's condition request, and the word after them begins the request to the unit. Read as a whole descriptor, each NOP sent the walk into the words after it: the unit's request was never answered, and the library stopped asking after ten frames. MAME's Dreamcast bus model (BSD-3-Clause) has the same bit positions, but reads a receive address and a frame after a NOP; the game's lists have none. Other patterns are handled as ordinary frames; no game here has used them.
+
+### Watching the bus
+
+`KR_LOG_MAPLE` prints every frame except a controller's condition, which is asked for every frame. `maple: frame 307 to 01 command 0B words 2 00000002 000000FF -> 08 from 01 words 130` is a read of block 255 from the unit in port A's socket 1.
 
 ## Headless input
 
@@ -61,4 +105,4 @@ A run with waits is the same run as one with the frames written out, as long as 
 
 Schedules support up to 1,024 entries, across all ports. Frames must increase strictly for each port and fit the virtual cycle counter. The runtime reports the first invalid entry on standard error and ignores the entire script. Host buttons and the one-shot Start remain available. See `test_script_transitions`, `test_script_waits`, `test_script_and_host_reset` and `test_invalid_scripts` in `tests/test_maple.c`; `tools/test_runtime.py` builds that file both ways.
 
-The protocol tests in `tests/test_maple.c` use the documented frame layout and a captured DMA header. The implementation contains no peripheral SDK code.
+The protocol tests in `tests/test_maple.c` use the documented frame layout and a captured DMA header. The implementation contains no peripheral SDK code, and no code from the emulators named in [AGENTS.md](../AGENTS.md#clean-room-no-gpl-code).

@@ -733,14 +733,20 @@ static void ch2_dma(kr_ctx *c) {
 }
 
 /* Maple: walk the descriptor list; the helper answers each frame. Descriptor: control
- * word (bit 31 last, bits 7-0 frame length in words), receive address, then the frame
- * (header word + length words). */
+ * word (bit 31 last, bits 17-16 port, bits 10-8 pattern, bits 7-0 frame length in words),
+ * receive address, then the frame (header word + length words). Pattern 7 is a NOP, one
+ * word on its own: Katana's peripheral library puts five ahead of a request to a memory
+ * unit (docs/maple.md#the-descriptor-list). */
 static void maple_dma(kr_ctx *c) {
     uint32_t desc = reg(SB_MDSTAR);
     for (int guard = 0; guard < 64; guard++) {
         uint32_t w0 = kr_read32(c, desc);
-        kr_maple_frame(c, desc);
-        desc += 12u + 4u * (w0 & 0xFFu);
+        if ((w0 >> 8 & 7u) == 7u) {
+            desc += 4u;
+        } else {
+            kr_maple_frame(c, desc);
+            desc += 12u + 4u * (w0 & 0xFFu);
+        }
         if (w0 & 0x80000000u) break;
     }
     set_reg(SB_MDST, 0);

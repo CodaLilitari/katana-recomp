@@ -32,6 +32,10 @@ PATH_TO/kr_play ../dc-work/boot/1ST_READ.BIN --disc ../dc-work/tracks
 
 That is the built-in table. `--bindings FILE` changes it and can give the mouse a part: buttons, the wheel, and steering. [Keyboard, mouse and gamepads](input.md) has the file format, how the mouse steers and how all of it is checked. A game project keeps the file that suits its game.
 
+### Saves
+
+`--memory FOLDER` plugs in [memory units](maple.md#memory-units) kept in that folder, which is made if it is missing. `A1.bin` is the unit in port A, made and formatted the first time; `A2.bin` and `B1.bin` to `D2.bin` are used if they are there, a port's once it has a controller. A game saves and loads through them as it would on the console. Without the option the game finds no unit, which is what the [checks](#checking-it) and the reference cases assume. `tools/test_play.py` checks that the folder and a formatted unit are made, and that a unit put there is used.
+
 ## How it fits the runtime
 
 A front end attaches a [`kr_host`](../runtime/src/kr_host.h) before calling the boot entry. The device layer then calls back on the guest thread:
@@ -110,5 +114,5 @@ katana-recomp: sound: started 8 times, dropped late sound 0 times, 18 to 104 ms 
 - **Sound heard on real hardware.** Effects, movie soundtracks, streams and the disc's music are [mixed natively](aica.md#the-mixer), and [the queue to the device](#sound) holds its target against SDL's dummy driver. Nobody has heard it from this build on a real device.
 - **Everything under the library boundary.** This front end runs on the baseline: recompiled libraries over device models. [The design](architecture.md#where-the-implementation-stands-and-the-decision-of-14-december-2026) replaces those family by family; the window, input, pacing and the tile-accelerator translator carry over.
 - **Presentation detail:** frames are shown when rendered rather than when the game flips the display address.
-- **Input:** vibration, memory-unit saves. [Bindings, the mouse, and up to four players with gamepads of their own](input.md) are in, tested by staged input; keys and the mouse have also driven a game on Windows through computer use. No person has played yet.
+- **Input:** vibration. [Bindings, the mouse, and up to four players with gamepads of their own](input.md) are in, tested by staged input; keys and the mouse have also driven a game on Windows through computer use. No person has played yet.
 - **A live GPU check on Windows and on hardware drivers.** The measurements above are from Mesa's software renderer.

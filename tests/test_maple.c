@@ -1,4 +1,4 @@
-/* Focused Maple controller tests; link with runtime/src/kr_maple.c. */
+/* Focused Maple controller and memory unit tests; link with runtime/src/kr_maple.c. */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -461,6 +461,311 @@ static void test_observed_dma_byte_order(kr_ctx *c) {
     assert(kr_read32(c, RECV + 12) == 0x80808080u);
 }
 
+/* ---- memory units ------------------------------------------------------------------------ */
+
+enum {
+    STORAGE = 0x00000002u,                 /* the storage function, as a wire value */
+    UNIT_A1 = 0x01u,
+    UNIT_A2 = 0x02u,
+    IMAGE = 256u * 512u
+};
+
+/* A storage request: the function, a location (partition, phase, block) and data words,
+ * whose bytes travel in the order given. */
+static uint32_t storage(kr_ctx *c, uint32_t command, uint32_t recipient, uint32_t function,
+                        unsigned partition, unsigned phase, unsigned block,
+                        const uint8_t *data, unsigned data_words) {
+    uint32_t words = 2u + data_words;
+    kr_write32(c, DESC, 0x80000000u | words);
+    kr_write32(c, DESC + 4, RECV);
+    kr_write32(c, DESC + 8, frame_word(command << 24 | recipient << 16 | words));
+    kr_write32(c, DESC + 12, frame_word(function));
+    kr_write32(c, DESC + 16, frame_word((uint32_t)partition << 24 | (uint32_t)phase << 16 | block));
+    for (unsigned i = 0; i < data_words; i++) {
+        const uint8_t *p = data + 4u * i;
+        kr_write32(c, DESC + 20 + 4u * i, (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+                                          (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24);
+    }
+    kr_write32(c, RECV, 0xA5A5A5A5u);
+    kr_maple_frame(c, DESC);
+    return kr_read32(c, RECV);
+}
+
+static void read_block(kr_ctx *c, uint32_t unit, unsigned block, uint8_t out[512]) {
+    assert(storage(c, 0x0B, unit, STORAGE, 0, 0, block, NULL, 0) == frame_word(0x08000082u | unit << 8));
+    assert(kr_read32(c, RECV + 4) == frame_word(STORAGE));
+    assert(kr_read32(c, RECV + 8) == frame_word(block));     /* the location comes back */
+    for (unsigned i = 0; i < 512u; i++) out[i] = kr_read8(c, RECV + 12 + i);
+}
+
+/* Four accesses of 128 bytes, then the Get Last Error that stores the block. */
+static void write_block(kr_ctx *c, uint32_t unit, unsigned block, const uint8_t data[512]) {
+    for (unsigned phase = 0; phase < 4u; phase++)
+        assert(storage(c, 0x0C, unit, STORAGE, 0, phase, block, data + 128u * phase, 32) ==
+               frame_word(0x07000000u | unit << 8));
+    assert(storage(c, 0x0D, unit, STORAGE, 0, 4, block, NULL, 0) == frame_word(0x07000000u | unit << 8));
+}
+
+static long file_size(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    assert(fseek(f, 0, SEEK_END) == 0);
+    long size = ftell(f);
+    fclose(f);
+    return size;
+}
+
+static void file_bytes(const char *path, long offset, uint8_t *out, size_t n) {
+    FILE *f = fopen(path, "rb");
+    assert(f && fseek(f, offset, SEEK_SET) == 0 && fread(out, 1, n, f) == n);
+    fclose(f);
+}
+
+static unsigned le16(const uint8_t *p) {
+    return p[0] | (unsigned)p[1] << 8;
+}
+
+static void test_memory_unit_format(kr_ctx *c) {
+    remove("unit-a1.bin");
+    assert(kr_maple_memory(0, 1, "unit-a1.bin") == 0);
+    assert(file_size("unit-a1.bin") == IMAGE);
+
+    /* The controller reports the unit in its sender address; the unit answers itself. */
+    assert(request(c, 0x01, PORT_A, 0, 0) == frame_word(0x0500211Cu));
+    assert(request(c, 0x09, PORT_A, 0, CONTROLLER) == frame_word(0x08002103u));
+    assert(request(c, 0x01, UNIT_A1, 0, 0) == frame_word(0x0500011Cu));
+    assert(kr_read32(c, RECV + 4) == frame_word(STORAGE));
+    assert(kr_read32(c, RECV + 8) == frame_word(0x000F4100u));   /* 1 partition, 512 bytes, 4 writes, 1 read */
+    assert(kr_read32(c, RECV + 12) == 0 && kr_read32(c, RECV + 16) == 0);
+    assert_text(c, RECV + 22, 30, "Memory Unit");
+    assert_text(c, RECV + 52, 60, "katana-recomp generic memory unit");
+    assert(request(c, 0x02, UNIT_A1, 0, 0) == frame_word(0x06000130u));
+    assert_text(c, RECV + 116, 80, "Version 1.000, storage only: 256 blocks of 512 bytes");
+    assert(request(c, 0x01, UNIT_A2, 0, 0) == 0xFFFFFFFFu);       /* socket 2 is empty */
+
+    /* Get Media Info: last block, partition, root, FAT, its size, directory, its size,
+     * icon, save area and its size, no program area; 16-bit fields, little-endian, the
+     * same bytes as the root block from 0x40. */
+    assert(storage(c, 0x0A, UNIT_A1, STORAGE, 0, 0, 0, NULL, 0) == frame_word(0x08000107u));
+    static const uint16_t layout[12] = {255, 0, 255, 254, 1, 253, 13, 0, 200, 31, 0, 0};
+    assert(kr_read32(c, RECV + 4) == frame_word(STORAGE));
+    uint8_t info[24];
+    for (unsigned i = 0; i < 24u; i++) info[i] = kr_read8(c, RECV + 8 + i);
+    for (unsigned i = 0; i < 12u; i++) assert(le16(info + 2u * i) == layout[i]);
+
+    /* A new unit is formatted: the root block, the FAT, an empty directory, free files. */
+    uint8_t block[512];
+    read_block(c, UNIT_A1, 255, block);
+    for (unsigned i = 0; i < 16u; i++) assert(block[i] == 0x55u);
+    assert(block[0x30] == 0x20 && block[0x31] == 0x00 && block[0x32] == 0x01 && block[0x33] == 0x01 &&
+           block[0x37] == 0x05);                                  /* 2000-01-01, a Saturday */
+    assert(memcmp(block + 0x40, info, sizeof info) == 0);
+    assert(le16(block + 0x46) == 254 && le16(block + 0x4A) == 253 && le16(block + 0x50) == 200);
+    read_block(c, UNIT_A1, 254, block);
+    for (unsigned b = 0; b < 241u; b++) assert(le16(block + 2u * b) == 0xFFFCu);
+    assert(le16(block + 2u * 241u) == 0xFFFAu);
+    for (unsigned b = 242; b <= 253u; b++) assert(le16(block + 2u * b) == b - 1u);
+    assert(le16(block + 2u * 254u) == 0xFFFAu && le16(block + 2u * 255u) == 0xFFFAu);
+    for (unsigned b = 241; b <= 253u; b++) {
+        read_block(c, UNIT_A1, b, block);
+        for (unsigned i = 0; i < 512u; i++) assert(block[i] == 0);
+    }
+    uint8_t saved[512];
+    file_bytes("unit-a1.bin", 255L * 512, saved, 512);           /* the file holds what the unit does */
+    read_block(c, UNIT_A1, 255, block);
+    assert(memcmp(saved, block, 512) == 0);
+}
+
+static void test_memory_unit_writes(kr_ctx *c) {
+    uint8_t data[512], block[512], saved[512];
+    for (unsigned i = 0; i < 512u; i++) data[i] = (uint8_t)(i * 7u + 3u);
+
+    /* Nothing is stored until Get Last Error follows the fourth access. */
+    for (unsigned phase = 0; phase < 4u; phase++)
+        assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, phase, 199, data + 128u * phase, 32) ==
+               frame_word(0x07000100u));
+    read_block(c, UNIT_A1, 199, block);
+    for (unsigned i = 0; i < 512u; i++) assert(block[i] == 0);
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 4, 199, NULL, 0) == frame_word(0x07000100u));
+    read_block(c, UNIT_A1, 199, block);
+    assert(memcmp(block, data, 512) == 0);
+    file_bytes("unit-a1.bin", 199L * 512, saved, 512);
+    assert(memcmp(saved, data, 512) == 0);
+    file_bytes("unit-a1.bin", 198L * 512, saved, 512);
+    for (unsigned i = 0; i < 512u; i++) assert(saved[i] == 0);
+
+    /* Accesses out of order: a File Error, Get Last Error reports it once, nothing stored. */
+    assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, 0, 198, data, 32) == frame_word(0x07000100u));
+    assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, 2, 198, data, 32) == frame_word(0xFB000101u));
+    assert(kr_read32(c, RECV + 4) == frame_word(0x00000002u));   /* phase error */
+    assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, 3, 198, data, 32) == frame_word(0xFB000101u));
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 4, 198, NULL, 0) == frame_word(0xFB000101u));
+    assert(kr_read32(c, RECV + 4) == frame_word(0x00000002u));
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 4, 198, NULL, 0) == frame_word(0x07000100u));
+    read_block(c, UNIT_A1, 198, block);
+    for (unsigned i = 0; i < 512u; i++) assert(block[i] == 0);
+
+    /* Another block, a short write, the wrong phase for Get Last Error: none of it stored. */
+    assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, 0, 197, data, 32) == frame_word(0x07000100u));
+    assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, 1, 196, data, 32) == frame_word(0xFB000101u));
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 1, 196, NULL, 0) == frame_word(0xFB000101u));
+    for (unsigned phase = 0; phase < 3u; phase++)
+        assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, phase, 197, data, 32) == frame_word(0x07000100u));
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 3, 197, NULL, 0) == frame_word(0xFB000101u));
+    for (unsigned phase = 0; phase < 3u; phase++)
+        assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, phase, 197, data, 32) == frame_word(0x07000100u));
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 4, 197, NULL, 0) == frame_word(0xFB000101u));
+    for (unsigned phase = 0; phase < 4u; phase++)
+        assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, phase, 197, data, 32) == frame_word(0x07000100u));
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 3, 197, NULL, 0) == frame_word(0xFB000101u));
+    for (unsigned phase = 0; phase < 4u; phase++)
+        assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, phase, 197, data, 32) == frame_word(0x07000100u));
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 4, 196, NULL, 0) == frame_word(0xFB000101u));
+    for (unsigned phase = 0; phase < 4u; phase++)
+        assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, phase, 197, data, 32) == frame_word(0x07000100u));
+    assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, 4, 197, data, 32) == frame_word(0xFB000101u));   /* a fifth */
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 4, 197, NULL, 0) == frame_word(0xFB000101u));
+    read_block(c, UNIT_A1, 197, block);
+    for (unsigned i = 0; i < 512u; i++) assert(block[i] == 0);
+    read_block(c, UNIT_A1, 196, block);
+    for (unsigned i = 0; i < 512u; i++) assert(block[i] == 0);
+
+    /* A reset drops a write in progress. */
+    assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, 0, 197, data, 32) == frame_word(0x07000100u));
+    assert(request(c, 0x03, UNIT_A1, 0, 0) == frame_word(0x07000100u));
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 1, 197, NULL, 0) == frame_word(0x07000100u));
+    assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, 0, 197, data, 32) == frame_word(0x07000100u));
+    assert(request(c, 0x04, UNIT_A1, 0, 0) == frame_word(0x07000100u));
+    assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, 1, 197, data, 32) == frame_word(0xFB000101u));
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 2, 197, NULL, 0) == frame_word(0xFB000101u));
+
+    /* Requests the unit refuses. */
+    assert(storage(c, 0x0B, UNIT_A1, CONTROLLER >> 24, 0, 0, 0, NULL, 0) == frame_word(0xFE000100u));
+    assert(storage(c, 0x0B, UNIT_A1, STORAGE, 1, 0, 0, NULL, 0) == frame_word(0xFB000101u));
+    assert(kr_read32(c, RECV + 4) == frame_word(0x00000001u));   /* partition */
+    assert(storage(c, 0x0B, UNIT_A1, STORAGE, 0, 0, 256, NULL, 0) == frame_word(0xFB000101u));
+    assert(kr_read32(c, RECV + 4) == frame_word(0x00000004u));   /* block */
+    assert(storage(c, 0x0B, UNIT_A1, STORAGE, 0, 1, 0, NULL, 0) == frame_word(0xFB000101u));
+    assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, 0, 0, NULL, 0) == frame_word(0xFB000101u));
+    assert(kr_read32(c, RECV + 4) == frame_word(0x00000010u));   /* length */
+    assert(storage(c, 0x0B, UNIT_A1, STORAGE, 0, 0, 0, data, 1) == frame_word(0xFB000101u));
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 0, 0, NULL, 0) == frame_word(0xFB000101u));
+    assert(kr_read32(c, RECV + 4) == frame_word(0x00000017u));   /* everything since the last one */
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 0, 0, NULL, 0) == frame_word(0x07000100u));
+    assert(request(c, 0x09, UNIT_A1, 0, frame_word(STORAGE)) == frame_word(0xFD000100u));
+    assert(storage(c, 0x0B, UNIT_A1, STORAGE, 0, 0, 0, NULL, 0) == frame_word(0x08000182u));
+    kr_write32(c, DESC, 0x80000000u | 3u);                       /* the descriptor says 3 words, the frame 2 */
+    kr_write32(c, RECV, 0xA5A5A5A5u);
+    kr_maple_frame(c, DESC);
+    assert(kr_read32(c, RECV) == 0xFFFFFFFFu);
+    assert(request(c, 0x0A, UNIT_A1, 0, 0) == frame_word(0xFB000101u));   /* no location */
+    assert(request(c, 0x0D, UNIT_A1, 0, 0) == frame_word(0xFB000101u));
+    assert(request(c, 0x0D, UNIT_A1, 0, 0) == frame_word(0xFB000101u));   /* each one reported */
+
+    /* A unit plugged in again forgets a write in progress and an error not yet reported. */
+    assert(storage(c, 0x0C, UNIT_A1, STORAGE, 0, 0, 197, data, 32) == frame_word(0x07000100u));
+    assert(storage(c, 0x0B, UNIT_A1, STORAGE, 1, 0, 0, NULL, 0) == frame_word(0xFB000101u));
+    assert(kr_maple_memory(0, 1, "unit-a1.bin") == 0);
+    assert(storage(c, 0x0D, UNIT_A1, STORAGE, 0, 1, 197, NULL, 0) == frame_word(0x07000100u));
+
+    /* A unit pulled out stops answering and leaves the controller's address; plugged in
+     * again it has what was saved. */
+    assert(kr_maple_memory(0, 1, NULL) == 0);
+    assert(request(c, 0x01, UNIT_A1, 0, 0) == 0xFFFFFFFFu);
+    assert(request(c, 0x01, PORT_A, 0, 0) == frame_word(0x0500201Cu));
+    assert(kr_maple_memory(0, 1, "unit-a1.bin") == 0);
+    read_block(c, UNIT_A1, 199, block);
+    assert(memcmp(block, data, 512) == 0);
+}
+
+static void test_memory_unit_sockets(kr_ctx *c) {
+    /* Socket 2 too, and both show in the controller's address. */
+    remove("unit-a2.bin");
+    assert(kr_maple_memory(0, 2, "unit-a2.bin") == 0);
+    assert(request(c, 0x01, PORT_A, 0, 0) == frame_word(0x0500231Cu));
+    assert(request(c, 0x01, UNIT_A2, 0, 0) == frame_word(0x0500021Cu));
+    uint8_t data[512], block[512];
+    memset(data, 0xA7, sizeof data);
+    write_block(c, UNIT_A2, 0, data);
+    read_block(c, UNIT_A2, 0, block);
+    assert(memcmp(block, data, 512) == 0);
+    read_block(c, UNIT_A1, 0, block);                             /* the other unit is untouched */
+    assert(block[0] == 0);
+
+    /* A unit in an unplugged controller does not answer. */
+    remove("unit-b1.bin");
+    assert(kr_maple_memory(1, 1, "unit-b1.bin") == 0);
+    assert(request(c, 0x01, 0x41, 0, 0) == 0xFFFFFFFFu);
+    kr_maple_connect(1, 1);
+    assert(request(c, 0x01, 0x60, 0, 0) == frame_word(0x0500611Cu));
+    assert(request(c, 0x01, 0x41, 0x40, 0) == frame_word(0x0540411Cu));
+    assert(request(c, 0x01, 0x42, 0, 0) == 0xFFFFFFFFu);
+    kr_maple_connect(1, 0);
+    assert(kr_maple_memory(1, 1, NULL) == 0);
+
+    /* Only sockets 1 and 2 of ports A to D; a file that is not an image is left alone. */
+    assert(kr_maple_memory(4, 1, "unit-x.bin") == -1);
+    assert(kr_maple_memory(0, 0, "unit-x.bin") == -1);
+    assert(kr_maple_memory(0, 3, "unit-x.bin") == -1);
+    assert(file_size("unit-x.bin") == -1);
+    FILE *f = fopen("unit-short.bin", "wb");
+    assert(f && fwrite(data, 1, 100, f) == 100);
+    fclose(f);
+    assert(kr_maple_memory(0, 2, "unit-short.bin") == -1);
+    assert(file_size("unit-short.bin") == 100);
+    assert(request(c, 0x01, UNIT_A2, 0, 0) == 0xFFFFFFFFu);      /* the socket is empty now */
+    assert(request(c, 0x01, PORT_A, 0, 0) == frame_word(0x0500211Cu));
+    f = fopen("unit-long.bin", "wb");
+    for (unsigned i = 0; i <= IMAGE / 512u; i++) assert(f && fwrite(data, 1, 512, f) == 512);
+    fclose(f);
+    assert(kr_maple_memory(0, 2, "unit-long.bin") == -1);
+    assert(file_size("unit-long.bin") == (long)IMAGE + 512);
+    assert(kr_maple_memory(0, 2, "no-such-folder/unit.bin") == -1);
+    assert(kr_maple_memory(0, 1, NULL) == 0);
+}
+
+static void test_memory_units_from_environment(kr_ctx *c) {
+    /* A folder: socket 1 of port A always, and any other socket whose file is there. */
+    remove("A1.bin");
+    remove("B2.bin");
+    remove("A2.bin");
+    assert(kr_maple_memory(1, 2, "B2.bin") == 0);
+    assert(kr_maple_memory(1, 2, NULL) == 0);
+    set_environment("KR_MAPLE_MEMORY", ".");
+    reset_input(NULL, 0);
+    assert(file_size("A1.bin") == IMAGE && file_size("A2.bin") == -1);
+    assert(request(c, 0x01, PORT_A, 0, 0) == frame_word(0x0500211Cu));
+    assert(request(c, 0x01, UNIT_A1, 0, 0) == frame_word(0x0500011Cu));
+    kr_maple_connect(1, 1);
+    assert(request(c, 0x01, 0x60, 0, 0) == frame_word(0x0500621Cu));
+    assert(request(c, 0x01, 0x42, 0, 0) == frame_word(0x0500421Cu));
+
+    /* A reset reads the variable again; a unit the host plugged in stays. */
+    assert(kr_maple_memory(0, 2, "unit-a2.bin") == 0);
+    set_environment("KR_MAPLE_MEMORY", NULL);
+    reset_input(NULL, 0);
+    assert(request(c, 0x01, UNIT_A1, 0, 0) == 0xFFFFFFFFu);
+    assert(request(c, 0x01, 0x42, 0, 0) == 0xFFFFFFFFu);
+    assert(request(c, 0x01, UNIT_A2, 0, 0) == frame_word(0x0500021Cu));
+    uint8_t block[512];
+    read_block(c, UNIT_A2, 0, block);
+    assert(block[0] == 0xA7u);
+    kr_maple_connect(1, 0);
+    assert(kr_maple_memory(0, 2, NULL) == 0);
+    assert(request(c, 0x01, PORT_A, 0, 0) == frame_word(0x0500201Cu));
+
+    /* The host can plug in a folder the same way; a reset keeps those. */
+    assert(kr_maple_memory_folder(".") == 2);                   /* A1.bin and B2.bin */
+    reset_input(NULL, 0);
+    assert(request(c, 0x01, UNIT_A1, 0, 0) == frame_word(0x0500011Cu));
+    assert(kr_maple_memory_folder("no-such-folder") == -1);
+    assert(kr_maple_memory_folder("") == -1 && kr_maple_memory_folder(NULL) == -1);
+    assert(kr_maple_memory(0, 1, NULL) == 0 && kr_maple_memory(1, 2, NULL) == 0);
+    assert(request(c, 0x01, PORT_A, 0, 0) == frame_word(0x0500201Cu));
+    remove("A1.bin");
+    remove("B2.bin");
+}
+
 int main(void) {
     kr_ctx c = {0};
     test_standalone_input(&c);
@@ -485,6 +790,10 @@ int main(void) {
     test_invalid_scripts(&c);
     test_host_buttons(&c);
     test_observed_dma_byte_order(&c);
-    puts("Maple controller tests passed");
+    test_memory_unit_format(&c);
+    test_memory_unit_writes(&c);
+    test_memory_unit_sockets(&c);
+    test_memory_units_from_environment(&c);
+    puts("Maple controller and memory unit tests passed");
     return 0;
 }

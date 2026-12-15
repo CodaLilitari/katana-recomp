@@ -17,6 +17,9 @@
  *     --bindings FILE        which key, mouse button and pad control is which controller
  *                            button, over the built-in ones (docs/input.md; repeatable)
  *     --print-bindings       print the bindings in force, in a bindings file's form, and stop
+ *     --memory FOLDER        memory units, kept in FOLDER (made if missing): A1.bin in socket 1
+ *                            of port A, made if missing, and any of A2.bin to D2.bin there
+ *                            (docs/maple.md#memory-units); without it the game finds none
  *
  * Options for tests and measurements:
  *     --no-vsync             do not wait for the display when showing a frame
@@ -533,13 +536,15 @@ static void *load_gl(const char *name) {
 static int usage(const char *program) {
     fprintf(stderr,
             "usage: %s 1ST_READ.BIN --disc TRACKS [--cdda AUDIO] [--ramp MS] [--bindings FILE]\n"
-            "       [--scale N] [--fullscreen] [--no-vsync] [--mute] [--unthrottled] [--frames N]\n"
-            "       [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
+            "       [--memory FOLDER] [--scale N] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
+            "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       %s [--bindings FILE] --print-bindings\n"
             "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
             "AUDIO holds the disc's music as written by tools/dcdisc.py audio (default: KR_CDDA,\n"
             "then TRACKS). Without it the music is silent. --ramp softens level and pan changes\n"
             "on a sounding voice over MS milliseconds (0 to 20; default 0, as the game asks).\n"
+            "--memory keeps the memory units in FOLDER, so the game can save: A1.bin is the one\n"
+            "in port A, made if missing; A2.bin to D2.bin are used if they are there.\n"
             "Without --bindings: arrows or WASD are the direction pad, J K U I = A B X Y,\n"
             "Q E = triggers, Enter = Start, Tab = fast forward, and every gamepad plays. A FILE\n"
             "changes that, can give the mouse a part and players 2 to 4 their own controllers;\n"
@@ -551,7 +556,7 @@ static int usage(const char *program) {
 }
 
 int main(int argc, char **argv) {
-    const char *boot = NULL, *disc = getenv("KR_DISC");
+    const char *boot = NULL, *disc = getenv("KR_DISC"), *memory = NULL;
     uint32_t base = 0x8C010000u;
     unsigned scale = 2;
     int print_bindings = 0;
@@ -567,6 +572,7 @@ int main(int argc, char **argv) {
             i++;
         }
         else if (!strcmp(a, "--disc") && value) { disc = value; i++; }
+        else if (!strcmp(a, "--memory") && value) { memory = value; i++; }
         else if (!strcmp(a, "--cdda") && value) { kr_disc_cdda(value); i++; }
         else if (!strcmp(a, "--ramp") && value) {
             char *end;
@@ -636,6 +642,11 @@ int main(int argc, char **argv) {
 
     kr_runtime_init();
     for (int port = 1; port < players; port++) kr_maple_connect((unsigned)port, 1);
+    if (memory) {
+        SDL_CreateDirectory(memory);            /* if it is not there yet */
+        if (kr_maple_memory_folder(memory) < 0)
+            fprintf(stderr, "katana-recomp: playing without a memory unit: %s cannot be used\n", memory);
+    }
     if (players > 1) {
         static const char *const ports[] = {"", "A and B", "A, B and C", "A to D"};
         fprintf(stderr, "katana-recomp: %d controllers, in ports %s; the keyboard and mouse drive port %c\n",

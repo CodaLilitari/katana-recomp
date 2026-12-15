@@ -130,6 +130,8 @@ Trace builds provide the following controls. They use virtual time for input and
 | `KR_WATCH_ARGS` | Decimal 0 to 64. Log the first N hits of each watched address with cycle, PR and hexadecimal R4 through R7. Zero or unset disables this output. |
 | `KR_WATCH_VEC` | At a watched entry, sample three aligned words from main RAM at an absolute address or R4 plus an offset. See below. Disabled by default. |
 | `KR_MAPLE_SCRIPT` | [Timed port A button changes](maple.md). For example, `90:0008,96:0000` holds Start on frames 90 through 95. A part can [wait for the game to enter a function](maple.md#waiting-for-the-game): `@8c061640,195:0008`. |
+| `KR_MAPLE_MEMORY` | A folder of [memory units](maple.md#memory-units): `A1.bin` in socket 1 of port A, made and formatted if missing, and any of `A2.bin` to `D2.bin` that are there. Unset, there are none, as the reference cases assume. |
+| `KR_LOG_MAPLE` | When set, print [every Maple frame](maple.md#watching-the-bus) except a controller's condition, with its reply. |
 | `KR_TEX_PROBE` | Set to `1` for [three point reads per texture reference](texture-points.md#probe-live-memory). The default `0` skips these reads. |
 | `KR_PREVIEW_REQUEST` | Select up to sixteen [render requests](preview.md#compare-several-submissions-in-one-run) by 1-based number for counters and fingerprints. Use increasing numbers separated by commas. Omitted by default. |
 | `KR_PREVIEW_RGB` | Set to 1 on a runner with a preview request to add binary P6 on stdout. Use [the capture helper](preview.md#use-your-own-trace-build) for a verified local PNG. |

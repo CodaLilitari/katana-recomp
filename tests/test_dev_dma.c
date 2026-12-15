@@ -1,7 +1,9 @@
-/* Channel-2 DMA and YUV port tests using the runtime's real memory mappings.
+/* Channel-2 DMA, YUV port and Maple descriptor list tests using the runtime's real memory
+ * mappings.
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr.h"
+#include "kr/kr_maple.h"
 #include "kr/kr_texture.h"
 
 #include <assert.h>
@@ -18,6 +20,10 @@ const uint32_t kr_fn_count = 0, kr_continuation_count = 0;
 #define SB_C2DLEN    0x005F6804u
 #define SB_C2DST     0x005F6808u
 #define SB_ISTNRM    0x005F6900u
+#define SB_MDSTAR    0x005F6C04u
+#define SB_MDEN      0x005F6C14u
+#define SB_MDST      0x005F6C18u
+#define IST_MAPLE    (1u << 12)
 #define DMAC_SAR2    0xFFA00020u
 #define DMAC_DMATCR2 0xFFA00028u
 #define DMAC_CHCR2   0xFFA0002Cu
@@ -171,6 +177,40 @@ static void test_sound_response_line(kr_ctx *c) {
     assert(!(kr_read32(c, SB_ISTNRM) & (1u << 30)));
 }
 
+/* A list as Katana's peripheral library builds it once a memory unit is in port A: the
+ * controller's condition, five NOP words (pattern 7, one word each), then requests to the
+ * unit and to port B. Words after the last descriptor are not read. */
+static void test_maple_list(kr_ctx *c) {
+    static const uint32_t list[] = {
+        0x00000001u, 0x8C002000u, 0x01002009u, 0x01000000u,   /* port A: Get Condition */
+        0x00000700u, 0x00000700u, 0x00000700u, 0x00000700u, 0x00000700u,
+        0x00000000u, 0x8C002100u, 0x00000101u,                /* 0x01: Device Info */
+        0x80010000u, 0x8C002200u, 0x00006001u,                /* port B, last */
+        0x00000000u, 0x8C002300u, 0x00002001u                 /* after the end */
+    };
+    for (unsigned pass = 0; pass < 2; pass++) {
+        for (unsigned i = 0; i < sizeof list / sizeof list[0]; i++) kr_write32(c, 0x8C001000u + 4u * i, list[i]);
+        for (uint32_t a = 0x8C002000u; a <= 0x8C002300u; a += 0x100u) kr_write32(c, a, 0xA5A5A5A5u);
+        kr_write32(c, SB_ISTNRM, 0xFFFFFFFFu);
+        kr_write32(c, SB_MDSTAR, 0x0C001000u);
+        kr_write32(c, SB_MDEN, 1);
+        kr_write32(c, SB_MDST, 1);
+        assert(kr_read32(c, SB_MDST) == 0);
+        assert(kr_read32(c, SB_ISTNRM) & IST_MAPLE);
+        assert(kr_read32(c, 0x8C002000u) == (pass ? 0x03210008u : 0x03200008u));
+        assert(kr_read32(c, 0x8C002004u) == 0x01000000u);
+        assert(kr_read32(c, 0x8C002100u) == (pass ? 0x1C010005u : 0xFFFFFFFFu));
+        assert(kr_read32(c, 0x8C002200u) == 0xFFFFFFFFu);
+        assert(kr_read32(c, 0x8C002300u) == 0xA5A5A5A5u);
+        if (!pass) {                       /* then with a memory unit in socket 1 */
+            remove("dma-unit.bin");
+            assert(kr_maple_memory(0, 1, "dma-unit.bin") == 0);
+        }
+    }
+    assert(kr_maple_memory(0, 1, NULL) == 0);
+    remove("dma-unit.bin");
+}
+
 int main(void) {
     kr_ctx c = {0};
     kr_runtime_init();
@@ -180,6 +220,7 @@ int main(void) {
     test_422_tiles_and_reset(&c);
     test_port_without_dma(&c);
     test_sound_response_line(&c);
-    puts("Channel-2 DMA and YUV conversion tests passed");
+    test_maple_list(&c);
+    puts("Channel-2 DMA, YUV conversion and Maple list tests passed");
     return 0;
 }
