@@ -45,6 +45,10 @@ A snapshot is `KRSTATE1`, a version, the number of parts, then the context (`cpu
 
 The number of a safe point is itself part of the state (the runner's HOST block), so the lines of a run that loaded a snapshot carry on from the run that saved it, and two files can be compared line by line.
 
+### When two fingerprints differ
+
+`tools/state_diff.py FIRST SECOND` compares two snapshots part by part and says which parts differ, by how many bytes and where: main, video and sound RAM as guest addresses, grouped into runs, and the context register by register. Save a snapshot at the first safe point whose fingerprints differ, on both sides, and compare them. It exits with 0 for the same, 1 for different, 2 for two snapshots that do not have the same parts.
+
 ## The play build
 
 [`kr_play.c`](../runtime/play/kr_play.c) takes a safe point every frame and does there what it was asked: F5 saves `FOLDER/quick.state` (`--states`, default `states`), F9 loads it back, `--load-state FILE` loads one at the first safe point and `--save-state N:FILE` writes one at safe point N. A file is written beside its place and renamed over it, so a state is replaced whole or not at all. `KR_STATE_HASHES` works as in the headless runner. F5 and F9 are the window's own keys, so a bindings file cannot take them ([input.md](input.md)).
@@ -72,6 +76,5 @@ Five deliberate faults in `kr_state.c` (no call-depth test, no continuation test
 
 ## Not yet
 
-- **A frame read back from the GPU** (`kr_host`'s `frame_read`) is the host's picture, written into video memory: after a load the game reads the last frame drawn before it, and it is not the same picture on every GPU. Online play needs it made the same everywhere.
-- **Every host the same.** The fingerprints are the same run after run on one machine; the same build on Linux and on Windows has not been compared yet.
+- **A frame read back from the GPU** (`kr_host`'s `frame_read`) is the host's picture, written into video memory: after a load the game reads the last frame drawn before it, and it is not the same picture on every GPU. **It is the one thing that differs between hosts:** on Demolition, a build on Linux (GCC, Mesa's software renderer) and on Windows (MinGW, an NVIDIA card) agreed at every frame on the cycle count, the context, main and sound RAM, every device and every HOST part, and on video RAM until the game first read a frame back; from a state of one, the other went on with the same fingerprints frame for frame (OpenDemolition's [state.md](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/state.md#linux-and-windows)). Online play needs those frames made the same everywhere.
 - **Cost.** A snapshot copies 27 MB. Rollback takes one every frame; it should copy only what changed.
