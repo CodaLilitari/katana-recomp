@@ -299,7 +299,16 @@ static void start(kr_ctx *c) {
     rings();
     block((uint32_t[8]){0});
     kr_write32(c, 0x005F8014u, 1);
+#ifdef AFTERGLOW_AGAIN
+    /* For tools/test_play.py: the same scene drawn again about every frame, so that a texture
+     * pack's image read in the background shows in a later one. */
+    for (unsigned n = 1;; n++) {
+        KR_POLL(1024);
+        if (n % 3256u == 0) kr_write32(c, 0x005F8014u, 1);
+    }
+#else
     for (;;) KR_POLL(1024);
+#endif
 }
 
 const kr_fn_entry kr_fn_table[] = {{0x8C010000u, start}};

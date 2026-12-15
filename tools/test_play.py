@@ -247,9 +247,21 @@ def check_textures(run, exe, boot, tmp, env, original):
         return "--dump-textures: the image written is not the scene's texture"
     if read_ppm(tmp / "dumped.ppm") != read_ppm(original):
         return "--dump-textures changed what was drawn"
+    # The list of how it is drawn: clamped both ways, filtered, on the translucent list,
+    # blended by its alpha (SRC_ALPHA, ONE), from an 8-bit palette of ARGB8888 entries.
+    listing = tmp / "dumps" / "textures.tsv"
+    lines = listing.read_text(encoding="ascii").splitlines() if listing.exists() else []
+    lens_line = f"64x64-{digest:016x}.png\t64\t64\tpal8-8888\tclamp\tclamp\ttranslucent\tseen\tbilinear"
+    header = "name\twidth\theight\tformat\twrap_u\twrap_v\tlists\talpha\tfilter"
+    if len(lines) != 3 or not lines[0].startswith("# ") or lines[1:] != [header, lens_line] \
+            or "; 1 in its list" not in log:
+        return f"--dump-textures: textures.tsv is {lines}\n{log}"
+    before = listing.read_bytes()
     status, log = draw("--dump-textures", "dumps", shot=tmp / "dumped.ppm")
     if status or "0 textures written to dumps" not in log:            # it is there already
         return f"--dump-textures again: status {status}\n{log}"
+    if listing.read_bytes() != before:
+        return "--dump-textures again changed textures.tsv"
 
     # The same image at twice the size, in a pack's subfolder: the scene looks the same.
     pack = tmp / "pack"
@@ -257,7 +269,7 @@ def check_textures(run, exe, boot, tmp, env, original):
     (pack / "notes.txt").write_text("not an image", encoding="ascii")
     write_png(pack / "lights" / f"lens-{digest:016x}.png", 128, 128,
               b"".join(rgba[(y // 2 * 64 + x // 2) * 4:(y // 2 * 64 + x // 2) * 4 + 4] for y in range(128) for x in range(128)))
-    status, log = draw("--textures", "pack", shot=tmp / "packed.ppm")
+    status, log = draw("--textures", "pack", "--wait-for-textures", shot=tmp / "packed.ppm")
     if status or "texture pack pack: 1 images\n" not in log or \
             "texture pack: 1 textures drawn from it, 1 images read (0 could not be)" not in log:
         return f"--textures: status {status}\n{log}"
@@ -265,9 +277,23 @@ def check_textures(run, exe, boot, tmp, env, original):
     if share < REQUIRED:
         return f"--textures with the lens at twice the size: {share:.4%} of pixels within {TOLERANCE}/255 (worst {worst})"
 
+    # Read in the background, as when playing: the first frame draws the lens as it was, and a
+    # later one draws the pack's (paced to real time, so the reader has had time).
+    result = subprocess.run([*run, exe, boot, "--scale", "1", "--no-vsync", "--mute", "--textures", "pack",
+                             "--shot", f"40={tmp / 'later.ppm'}"], cwd=tmp, env=dict(env, KR_TEXTURE_READ_DELAY="200"),
+                            capture_output=True, text=True, timeout=120)
+    log = result.stdout + result.stderr
+    waited = re.search(r"texture pack: (\d+) textures drawn from it \(1 first drawn as they were, until their image "
+                       r"was read\), 1 images read \(0 could not be\) in \d+ ms on \d+ threads", log)
+    if result.returncode or not waited or int(waited.group(1)) < 1:
+        return f"--textures read in the background: status {result.returncode}\n{log}"
+    share, worst = compare(read_png(REFERENCE), read_ppm(tmp / "later.ppm"))
+    if share < REQUIRED:
+        return f"--textures read in the background: {share:.4%} of pixels within {TOLERANCE}/255 (worst {worst})"
+
     # A clear image instead: the lights the lens drew are gone, and nothing else changes.
     write_png(pack / "lights" / f"lens-{digest:016x}.png", 128, 128, bytes(128 * 128 * 4))
-    status, log = draw("--textures", "pack", shot=tmp / "cleared.ppm")
+    status, log = draw("--textures", "pack", "--wait-for-textures", shot=tmp / "cleared.ppm")
     before, after = read_ppm(original)[2], read_ppm(tmp / "cleared.ppm")[2]
     darker = sum(after[i] + TOLERANCE < before[i] for i in range(0, len(before), 3))
     brighter = sum(after[i] > before[i] + TOLERANCE for i in range(len(before)))
@@ -335,7 +361,8 @@ def main(argv=None):
                    *[p for p in sorted((ROOT / "runtime/src").glob("*.c")) if p.name != "kr_headless.c"],
                    *sorted((ROOT / "runtime/lib").glob("*.c")),
                    *sorted((ROOT / "runtime/play").glob("*.c"))]
-        flags = ["-std=c11", "-O1", "-ffp-contract=off", "-fno-strict-aliasing", "-Wall", "-Wextra", "-Werror",
+        flags = ["-std=c11", "-O1", "-DAFTERGLOW_AGAIN", "-ffp-contract=off", "-fno-strict-aliasing", "-Wall",
+                 "-Wextra", "-Werror",
                  "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src", "-I", ROOT / "runtime/play", *cflags,
                  "-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE"]
         subprocess.run([cc, *flags, *sources, *libs, *([] if os.name == "nt" else ["-lm"]), "-o", exe],

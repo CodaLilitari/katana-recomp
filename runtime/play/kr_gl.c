@@ -249,11 +249,15 @@ typedef struct {
 typedef struct {
     uint64_t key, hash, checked;             /* checked: frame number + 1 of the last hash */
     uint64_t decoded;                        /* frame number + 1 of the last decode */
+    uint64_t digest;                         /* of the decoded texture, if known */
     GLuint id;
     unsigned width, height;
     float u_scale;
     int used, replaced;                      /* replaced: a pack's image, with mipmaps */
     int dump_later;                          /* decoded again soon after the last time: dump it if it stays */
+    int known, frame_copy;                   /* digest known; a copy of a frame read back */
+    int pending;                             /* a pack's image is on its way */
+    unsigned noted;                          /* use bits told to the use hook since the decode */
 } texture;
 
 static struct {
@@ -290,6 +294,8 @@ static struct {
 
     kept_frame kept[4];                      /* frames the game may read back from video memory */
     uint64_t kept_age;
+    struct { uint32_t *argb; unsigned width, height; } read_back[2];   /* the last two it did, top down */
+    unsigned read_backs;
     int probing;
     double probe_x, probe_y;
 } g;
@@ -527,9 +533,36 @@ static int decode(uint32_t tsp, uint32_t tcw, unsigned w, unsigned h) {
     return 1;
 }
 
+/* Is the texture in g.texels a copy of a frame the game read back? Such a copy is what this
+ * machine's GPU drew: no use in a pack, which another machine would never match. */
+static int frame_copy(unsigned w, unsigned h) {
+    for (unsigned i = 0; i < 2u; i++)
+        if (g.read_back[i].argb && kr_texpack_frame_copy(g.read_back[i].argb, g.read_back[i].width,
+                                                         g.read_back[i].height, g.texels, w, h))
+            return 1;
+    return 0;
+}
+
+/* Give a texture its texels: decoded from texture memory, or a pack's image with mipmaps. */
+static void upload(texture *t, const uint32_t *image, unsigned w, unsigned h, int replaced) {
+    if (t->id && t->replaced != replaced) {         /* drop the levels of the image before */
+        gl.DeleteTextures(1, &t->id);
+        t->id = 0;
+    }
+    if (!t->id) gl.GenTextures(1, &t->id);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, t->id);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_BGRA, GL_UNSIGNED_BYTE, image);
+    if (replaced) {
+        gl.GenerateMipmap(GL_TEXTURE_2D);
+        g.stats.texture_replacements++;
+    }
+    t->replaced = replaced;
+}
+
 /* Returns the texture to bind for a polygon's TSP and TCW words, decoding or
  * re-decoding it when its source bytes changed. NULL if the layout is unsupported. */
-static const texture *lookup(uint32_t tsp, uint32_t tcw) {
+static texture *lookup(uint32_t tsp, uint32_t tcw) {
     unsigned w, h;
     if (!kr_texture_extent(tsp, tcw, g.source.text_control, &w, &h)) return NULL;
     uint64_t key = (uint64_t)tcw | (uint64_t)(tsp & 0x3Fu) << 32 |
@@ -553,39 +586,44 @@ static const texture *lookup(uint32_t tsp, uint32_t tcw) {
         if (!decode(tsp, tcw, w, h)) return NULL;
         const uint32_t *image = g.texels;
         unsigned image_w = w, image_h = h;
-        int replaced = 0;
-        if (g.hooks.replace || g.hooks.dump) {
+        int replaced = 0, was_used = t->used;
+        t->known = t->frame_copy = t->pending = 0;
+        t->noted = 0;
+        t->dump_later = 0;
+        if (g.hooks.replace || g.hooks.dump || g.hooks.use) {
             uint64_t digest = kr_texpack_digest(w, h, g.texels);
             unsigned rw = 0, rh = 0;
-            const uint32_t *r = g.hooks.replace ? g.hooks.replace(g.hooks.context, digest, &rw, &rh) : NULL;
+            int later = 0;
+            const uint32_t *r = g.hooks.replace ? g.hooks.replace(g.hooks.context, digest, &rw, &rh, &later) : NULL;
+            t->digest = digest;
+            t->known = 1;
             if (r && rw && rh) {
                 image = r;
                 image_w = rw;
                 image_h = rh;
                 replaced = 1;
+            } else if (later) {                     /* drawn as it is until its image is in */
+                t->pending = 1;
+                g.stats.texture_waits++;
+            } else if ((g.hooks.dump || g.hooks.use) && frame_copy(w, h)) {
+                t->frame_copy = 1;
+                g.stats.texture_frame_copies++;
             } else if (g.hooks.dump) {
                 /* A texture decoded again within 30 render requests is a movie's or an
                  * animation's next frame, until it stays the same for a request. */
-                t->dump_later = t->used && t->decoded && t->decoded + 30u > g.stats.frames + 1;
+                t->dump_later = was_used && t->decoded && t->decoded + 30u > g.stats.frames + 1;
                 if (!t->dump_later) g.hooks.dump(g.hooks.context, digest, w, h, g.texels);
             }
         }
-        if (t->id && t->replaced != replaced) {        /* drop the levels of the image before */
-            gl.DeleteTextures(1, &t->id);
-            t->id = 0;
-        }
-        if (!t->id) gl.GenTextures(1, &t->id);
-        gl.ActiveTexture(GL_TEXTURE0);
-        gl.BindTexture(GL_TEXTURE_2D, t->id);
-        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)image_w, (GLsizei)image_h, 0, GL_BGRA, GL_UNSIGNED_BYTE,
-                      image);
-        if (replaced) {
-            gl.GenerateMipmap(GL_TEXTURE_2D);
-            g.stats.texture_replacements++;
-        }
-        t->replaced = replaced;
+        upload(t, image, image_w, image_h, replaced);
         t->decoded = g.stats.frames + 1;
         g.stats.texture_decodes++;
+    } else if (t->pending && g.hooks.replace) {
+        unsigned rw = 0, rh = 0;
+        int later = 0;
+        const uint32_t *r = g.hooks.replace(g.hooks.context, t->digest, &rw, &rh, &later);
+        if (r && rw && rh) upload(t, r, rw, rh, 1);
+        t->pending = !(r && rw && rh) && later;
     } else if (t->dump_later && g.hooks.dump) {
         t->dump_later = 0;                      /* it stayed: write it out now */
         if (decode(tsp, tcw, w, h)) g.hooks.dump(g.hooks.context, kr_texpack_digest(w, h, g.texels), w, h, g.texels);
@@ -736,7 +774,7 @@ static void probe(const kr_triangle *t, unsigned segment, int sorted) {
     if ((t->pcw & 8u) && kr_texture_extent(t->tsp, t->tcw, g.source.text_control, &tw, &th) &&
         decode(t->tsp, t->tcw, tw, th)) {
         digest = kr_texpack_digest(tw, th, g.texels);
-        if (g.hooks.dump) g.hooks.dump(g.hooks.context, digest, tw, th, g.texels);   /* whatever it is */
+        if (g.hooks.dump && !frame_copy(tw, th)) g.hooks.dump(g.hooks.context, digest, tw, th, g.texels);
     }
     fprintf(stderr, "katana-recomp: probe segment=%u list=%u%s pcw=%08x isp=%08x tsp=%08x tcw=%08x "
             "q=%.9g u=%.6f v=%.6f texture=%ux%u digest=%016llx base=%08x offset=%08x\n",
@@ -894,6 +932,38 @@ static GLenum blend_factor(unsigned mode, int source) {
     }
 }
 
+/* A texture format's name in a dump's list of uses (kr_texpack.h). */
+static void format_name(char out[KR_TEXPACK_FORMAT_MAX], uint32_t tcw) {
+    static const char *const formats[8] = {"1555", "565", "4444", "yuv422", "bump", "pal4", "pal8", "reserved"};
+    static const char *const palettes[4] = {"1555", "565", "4444", "8888"};
+    unsigned format = (tcw >> 27) & 7u;
+    const char *vq = (tcw & (1u << 30)) ? "-vq" : "";
+    if (format == 5 || format == 6)
+        snprintf(out, KR_TEXPACK_FORMAT_MAX, "%s-%s%s", formats[format], palettes[g.source.pal_ram_ctrl & 3u], vq);
+    else
+        snprintf(out, KR_TEXPACK_FORMAT_MAX, "%s%s", formats[format], vq);
+}
+
+/* Tell the use hook how a batch draws its texture, if that adds to what it was told. */
+static void note_use(texture *t, const batch *b) {
+    unsigned wrap_u = (b->tsp & (1u << 16)) ? KR_TEXPACK_CLAMP : (b->tsp & (1u << 18)) ? KR_TEXPACK_MIRROR
+                                                                                     : KR_TEXPACK_REPEAT;
+    unsigned wrap_v = (b->tsp & (1u << 15)) ? KR_TEXPACK_CLAMP : (b->tsp & (1u << 17)) ? KR_TEXPACK_MIRROR
+                                                                                     : KR_TEXPACK_REPEAT;
+    unsigned list = b->list == 4 ? KR_TEXPACK_PUNCH_THROUGH : b->list == 2 ? KR_TEXPACK_TRANSLUCENT : KR_TEXPACK_OPAQUE;
+    unsigned filter = ((b->tsp >> 13) & 3u) ? KR_TEXPACK_FILTERED : KR_TEXPACK_POINT;
+    /* Alpha is seen unless the polygon ignores it, or draws on the opaque list with an
+     * instruction other than "decal alpha" (which blends the texture by it). */
+    unsigned alpha = !(b->tsp & (1u << 19)) && (b->list != 0 || ((b->tsp >> 6) & 3u) == 2u);
+    unsigned bits = wrap_u | wrap_v << 3 | list << 6 | filter << 9 | alpha << 11;
+    if ((t->noted | bits) == t->noted) return;
+    t->noted |= bits;
+    kr_texpack_use use = {.digest = t->digest, .width = t->width, .height = t->height, .wrap_u = wrap_u,
+                          .wrap_v = wrap_v, .lists = list, .filters = filter, .alpha = alpha};
+    format_name(use.format, b->tcw);
+    g.hooks.use(g.hooks.context, &use);
+}
+
 static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1, unsigned fb_y1) {
     static const GLenum depth_func[8] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL,
                                          GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
@@ -921,7 +991,8 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
     float u_scale = 1.0f;
     GLuint id = g.white, sampler = g.samplers[0][0][2][2];
     if (b->pcw & 8u) {
-        const texture *t = lookup(b->tsp, b->tcw);
+        texture *t = lookup(b->tsp, b->tcw);
+        if (t && t->known && !t->frame_copy && !t->dump_later && g.hooks.use) note_use(t, b);   /* listed once dumped */
         if (t) {
             unsigned format = (b->tcw >> 27) & 7u, filter = (b->tsp >> 13) & 3u;
             int mip = (b->tcw >> 31) && (format == 5 || format == 6 || !(b->tcw & (1u << 26)));
@@ -1172,6 +1243,19 @@ void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
     gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
     gl.ReadPixels(0, 0, (GLsizei)k->width, (GLsizei)k->height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    unsigned slot_back = g.read_backs++ % 2u;                     /* kept to know its copies by */
+    uint32_t *copy = realloc(g.read_back[slot_back].argb, line * k->height);
+    if (copy) {
+        for (unsigned y = 0; y < k->height; y++) {
+            const uint8_t *src = rgba + (size_t)(k->height - 1 - y) * line;
+            for (unsigned x = 0; x < k->width; x++, src += 4)
+                copy[(size_t)y * k->width + x] = (uint32_t)src[3] << 24 | (uint32_t)src[0] << 16 |
+                                                 (uint32_t)src[1] << 8 | src[2];
+        }
+        g.read_back[slot_back].argb = copy;
+        g.read_back[slot_back].width = k->width;
+        g.read_back[slot_back].height = k->height;
+    }
     uint32_t mode = k->control & 7u, kval = (k->control >> 8) & 255u, threshold = (k->control >> 16) & 255u;
     unsigned bytes = frame_bytes(mode);
     uint8_t *vram = kr_vram_ptr();

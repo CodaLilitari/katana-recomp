@@ -22,8 +22,13 @@
  *                            (docs/maple.md#memory-units); without it the game finds none
  *     --textures FOLDER      a texture pack: PNG images, in FOLDER or below it, drawn in place
  *                            of the textures their names give (docs/play.md#texture-packs)
+ *     --wait-for-textures    read a pack's image when its texture is first drawn, and wait for
+ *                            it, as checks need; without it images are read in the background,
+ *                            those drawn first and then the rest of the pack while there is room,
+ *                            and a texture is drawn as it was until its image is in
  *     --dump-textures FOLDER write each texture the game draws to FOLDER (made if missing) as a
- *                            PNG named for a pack, once; a texture already there is left alone
+ *                            PNG named for a pack, once; a texture already there is left alone.
+ *                            FOLDER/textures.tsv lists how each is drawn, added to on each run
  *
  * Options for tests and measurements:
  *     --no-vsync             do not wait for the display when showing a frame
@@ -39,6 +44,8 @@
  * KR_LOG_INPUT prints each controller the game is given whenever it changes, and KR_PLAY_INPUT
  * stages key presses, mouse movement and gamepads at given frames (docs/input.md).
  * KR_LOG_SOUND adds a line a second about the queue to the sound device (docs/play.md).
+ * KR_TEXTURE_READ_DELAY=MS makes each background read of a pack image start MS milliseconds
+ * late, for tests of a texture drawn before its image is in.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -84,42 +91,212 @@ static int probe_x = -1, probe_y = -1;
 /* ---- texture packs ------------------------------------------------------------------------------------ */
 
 #define PACK_IMAGE_MAX 8192u        /* a side; larger images are refused */
+#define MAX_READERS 4
 
 static const char *texture_pack, *texture_dumps;
+static int wait_for_textures;               /* read an image when it is first drawn, and wait for it */
 static kr_texpack_index pack;
 static kr_texpack_cache pack_images = {.budget = (size_t)512 << 20};
-static struct { uint64_t reads, unreadable, read_ns, dumped, unwritten; } pack_stats;
+static struct { uint64_t reads, unreadable, read_ns, ahead, dumped, unwritten; } pack_stats;
 static struct { uint64_t *digests; size_t count, capacity; } dumps;    /* an open-addressing set */
+static kr_texpack_uses uses;                /* how each texture is drawn: FOLDER/textures.tsv */
+static int uses_changed;
 
-static const uint32_t *pack_replace(void *context, uint64_t digest, unsigned *width, unsigned *height) {
-    (void)context;
-    const kr_texpack_image *image = kr_texpack_cached(&pack_images, digest);
-    if (!image) {
-        const char *path = kr_texpack_find(&pack, digest);
-        if (!path) return NULL;
-        uint64_t start = SDL_GetTicksNS();
-        SDL_Surface *read = SDL_LoadPNG(path);
-        SDL_Surface *argb = read ? SDL_ConvertSurface(read, SDL_PIXELFORMAT_ARGB8888) : NULL;
-        uint32_t *texels = NULL;
-        unsigned w = 0, h = 0;
-        if (argb && argb->w > 0 && argb->h > 0 && (unsigned)argb->w <= PACK_IMAGE_MAX &&
-            (unsigned)argb->h <= PACK_IMAGE_MAX && (texels = malloc((size_t)argb->w * (size_t)argb->h * 4u))) {
-            w = (unsigned)argb->w;
-            h = (unsigned)argb->h;
-            for (unsigned y = 0; y < h; y++)
-                memcpy(texels + (size_t)y * w, (const uint8_t *)argb->pixels + (size_t)y * (size_t)argb->pitch,
-                       (size_t)w * 4u);
-        } else {
-            fprintf(stderr, "katana-recomp: texture pack: cannot use %s: %s\n", path,
-                    argb ? "empty, too large (8192 a side at most) or out of memory" : SDL_GetError());
-            pack_stats.unreadable++;
+/* A pack image as ARGB8888 texels (malloc'd), or NULL if it cannot be used. Any thread. */
+static uint32_t *read_image(const char *path, unsigned *width, unsigned *height) {
+    SDL_Surface *read = SDL_LoadPNG(path);
+    SDL_Surface *argb = read ? SDL_ConvertSurface(read, SDL_PIXELFORMAT_ARGB8888) : NULL;
+    uint32_t *texels = NULL;
+    *width = *height = 0;
+    if (argb && argb->w > 0 && argb->h > 0 && (unsigned)argb->w <= PACK_IMAGE_MAX &&
+        (unsigned)argb->h <= PACK_IMAGE_MAX && (texels = malloc((size_t)argb->w * (size_t)argb->h * 4u))) {
+        *width = (unsigned)argb->w;
+        *height = (unsigned)argb->h;
+        for (unsigned y = 0; y < *height; y++)
+            memcpy(texels + (size_t)y * *width, (const uint8_t *)argb->pixels + (size_t)y * (size_t)argb->pitch,
+                   (size_t)*width * 4u);
+    } else {
+        fprintf(stderr, "katana-recomp: texture pack: cannot use %s: %s\n", path,
+                argb ? "empty, too large (8192 a side at most) or out of memory" : SDL_GetError());
+    }
+    SDL_DestroySurface(argb);
+    SDL_DestroySurface(read);
+    return texels;
+}
+
+/* Images are read on threads of their own, so that a texture's first frame never waits for
+ * one: those the game draws first, then the rest of the pack, in the order of the index,
+ * while the images held stay under nine tenths of the cache's budget. The cache itself
+ * belongs to this (the game's) thread: what the readers finish waits in `done` until the next
+ * call here or vertical blank takes it in. Per index entry, `state` says: 0 not read, 1 asked
+ * for or being read or done, 2 taken in (or could not be read); the cache may have let it go
+ * since, and then it is asked for again. */
+static struct {
+    SDL_Mutex *lock;
+    SDL_Condition *work;
+    SDL_Thread *threads[MAX_READERS];
+    unsigned count;
+    int quit;
+    uint8_t *state;
+    uint64_t *wanted;                       /* digests asked for, first first */
+    size_t wanted_head, wanted_count, wanted_capacity;
+    size_t ahead;                           /* the next entry to read ahead */
+    struct { uint64_t digest; unsigned width, height; uint32_t *argb; int ahead; } *done;
+    size_t done_count, done_capacity, done_bytes, held_bytes;
+    uint64_t reads, unreadable, read_ns, read_ahead;
+    unsigned delay_ms;                      /* KR_TEXTURE_READ_DELAY */
+} readers;
+
+static int SDLCALL reader(void *unused) {
+    (void)unused;
+    SDL_LockMutex(readers.lock);
+    while (!readers.quit) {
+        size_t at = pack.count;
+        int ahead = 0;
+        while (readers.wanted_head < readers.wanted_count && at == pack.count) {
+            at = kr_texpack_position(&pack, readers.wanted[readers.wanted_head++]);
         }
-        SDL_DestroySurface(argb);
-        SDL_DestroySurface(read);
-        pack_stats.reads++;
-        pack_stats.read_ns += SDL_GetTicksNS() - start;
-        image = kr_texpack_keep(&pack_images, digest, w, h, texels);   /* a failure too: tried once */
+        if (readers.wanted_head == readers.wanted_count) readers.wanted_head = readers.wanted_count = 0;
+        if (at == pack.count && readers.done_bytes + readers.held_bytes < pack_images.budget / 10u * 9u) {
+            while (readers.ahead < pack.count && readers.state[readers.ahead]) readers.ahead++;
+            if (readers.ahead < pack.count) {
+                at = readers.ahead++;
+                readers.state[at] = 1;
+                ahead = 1;
+            }
+        }
+        if (at == pack.count) {
+            SDL_WaitCondition(readers.work, readers.lock);
+            continue;
+        }
+        SDL_UnlockMutex(readers.lock);
+        if (readers.delay_ms) SDL_Delay(readers.delay_ms);
+        uint64_t start = SDL_GetTicksNS();
+        unsigned w, h;
+        uint32_t *texels = read_image(pack.entries[at].path, &w, &h);
+        uint64_t took = SDL_GetTicksNS() - start;
+        SDL_LockMutex(readers.lock);
+        if (readers.done_count == readers.done_capacity) {
+            size_t capacity = readers.done_capacity ? 2u * readers.done_capacity : 64u;
+            void *grown = realloc(readers.done, capacity * sizeof *readers.done);
+            if (!grown) {                       /* no memory: dropped, and asked for again when drawn */
+                free(texels);
+                readers.state[at] = 2;
+                continue;
+            }
+            readers.done = grown;
+            readers.done_capacity = capacity;
+        }
+        readers.done[readers.done_count].digest = pack.entries[at].digest;
+        readers.done[readers.done_count].width = w;
+        readers.done[readers.done_count].height = h;
+        readers.done[readers.done_count].argb = texels;
+        readers.done[readers.done_count++].ahead = ahead;
+        readers.done_bytes += texels ? (size_t)w * h * 4u : 0;
+        readers.reads++;
+        readers.unreadable += !texels;
+        readers.read_ns += took;
+        readers.read_ahead += (uint64_t)ahead;
+    }
+    SDL_UnlockMutex(readers.lock);
+    return 0;
+}
+
+/* Take in what the readers finished. Called with the lock held. */
+static void take_in(void) {
+    for (size_t i = 0; i < readers.done_count; i++) {
+        size_t at = kr_texpack_position(&pack, readers.done[i].digest);
+        if (at < pack.count) readers.state[at] = 2;
+        kr_texpack_keep(&pack_images, readers.done[i].digest, readers.done[i].width, readers.done[i].height,
+                        readers.done[i].argb);       /* a failure too: tried once */
+    }
+    readers.done_count = 0;
+    readers.done_bytes = 0;
+    readers.held_bytes = pack_images.bytes;
+    if (readers.ahead < pack.count) SDL_BroadcastCondition(readers.work);  /* there may be room again */
+}
+
+static void readers_take_in(void) {
+    if (!readers.count) return;
+    SDL_LockMutex(readers.lock);
+    take_in();
+    SDL_UnlockMutex(readers.lock);
+}
+
+/* Start the readers: as many as the processor has cores to spare, from one to four. */
+static void start_readers(void) {
+    int cores = SDL_GetNumLogicalCPUCores();
+    unsigned n = cores > 2 ? (unsigned)(cores - 2) : 1u;
+    if (n > MAX_READERS) n = MAX_READERS;
+    readers.lock = SDL_CreateMutex();
+    readers.work = SDL_CreateCondition();
+    readers.state = calloc(pack.count ? pack.count : 1u, 1);
+    const char *delay = getenv("KR_TEXTURE_READ_DELAY");
+    readers.delay_ms = delay ? (unsigned)strtoul(delay, NULL, 10) : 0u;
+    if (!readers.lock || !readers.work || !readers.state) return;      /* then images are read when drawn */
+    for (unsigned i = 0; i < n; i++) {
+        readers.threads[readers.count] = SDL_CreateThread(reader, "texture pack", NULL);
+        if (readers.threads[readers.count]) readers.count++;
+    }
+}
+
+static void stop_readers(void) {
+    if (!readers.count) return;
+    SDL_LockMutex(readers.lock);
+    readers.quit = 1;
+    SDL_BroadcastCondition(readers.work);
+    SDL_UnlockMutex(readers.lock);
+    for (unsigned i = 0; i < readers.count; i++) SDL_WaitThread(readers.threads[i], NULL);
+    readers_take_in();
+    pack_stats.reads += readers.reads;
+    pack_stats.unreadable += readers.unreadable;
+    pack_stats.read_ns += readers.read_ns;
+    pack_stats.ahead += readers.read_ahead;
+    readers.count = 0;
+}
+
+static const uint32_t *pack_replace(void *context, uint64_t digest, unsigned *width, unsigned *height, int *later) {
+    (void)context;
+    const kr_texpack_image *image;
+    if (readers.count) {
+        SDL_LockMutex(readers.lock);
+        take_in();
+        image = kr_texpack_cached(&pack_images, digest);
+        size_t at = image ? pack.count : kr_texpack_position(&pack, digest);
+        if (at < pack.count) {
+            if (readers.state[at] != 1) {           /* not read yet, or let go since: ask for it */
+                if (readers.wanted_count == readers.wanted_capacity) {
+                    size_t capacity = readers.wanted_capacity ? 2u * readers.wanted_capacity : 256u;
+                    uint64_t *grown = realloc(readers.wanted, capacity * sizeof *grown);
+                    if (grown) {
+                        readers.wanted = grown;
+                        readers.wanted_capacity = capacity;
+                    }
+                }
+                if (readers.wanted_count < readers.wanted_capacity) {
+                    readers.wanted[readers.wanted_count++] = digest;
+                    readers.state[at] = 1;
+                    SDL_SignalCondition(readers.work);
+                }
+            }
+            *later = readers.state[at] == 1;
+        }
+        SDL_UnlockMutex(readers.lock);
         if (!image) return NULL;
+    } else {
+        image = kr_texpack_cached(&pack_images, digest);
+        if (!image) {
+            const char *path = kr_texpack_find(&pack, digest);
+            if (!path) return NULL;
+            uint64_t start = SDL_GetTicksNS();
+            unsigned w, h;
+            uint32_t *texels = read_image(path, &w, &h);
+            pack_stats.reads++;
+            pack_stats.unreadable += !texels;
+            pack_stats.read_ns += SDL_GetTicksNS() - start;
+            image = kr_texpack_keep(&pack_images, digest, w, h, texels);   /* a failure too: tried once */
+            if (!image) return NULL;
+        }
     }
     if (!image->argb) return NULL;
     *width = image->width;
@@ -173,6 +350,69 @@ static void pack_dump(void *context, uint64_t digest, unsigned width, unsigned h
     SDL_DestroySurface(image);
 }
 
+static void pack_use(void *context, const kr_texpack_use *use) {
+    (void)context;
+    int r = kr_texpack_note(&uses, use);
+    if (r > 0) uses_changed = 1;
+    else if (r < 0 && uses_changed >= 0) {
+        fprintf(stderr, "katana-recomp: out of memory for the list of textures; it is not written\n");
+        uses_changed = -1;
+    }
+}
+
+/* The dump folder's list of how textures are drawn: read what earlier runs wrote, so that
+ * this run adds to it. */
+static void read_uses(void) {
+    char path[4096];
+    int n = snprintf(path, sizeof path, "%s/textures.tsv", texture_dumps);
+    if (n < 0 || (size_t)n >= sizeof path) return;
+    size_t size = 0;
+    char *text = SDL_LoadFile(path, &size);
+    if (!text) return;                              /* none yet */
+    unsigned bad = 0;
+    for (char *line = text; line && *line;) {
+        char *next = strchr(line, '\n');
+        kr_texpack_use use;
+        if (kr_texpack_use_parse(line, &use)) {
+            if (kr_texpack_note(&uses, &use) < 0) break;
+        } else if (strncmp(line, KR_TEXPACK_LIST_HEADER, strlen(KR_TEXPACK_LIST_HEADER)) && *line != '#' &&
+                   *line != '\n' && *line != '\r') {
+            bad++;
+        }
+        line = next ? next + 1 : NULL;
+    }
+    SDL_free(text);
+    if (bad) {
+        fprintf(stderr, "katana-recomp: %s: %u lines are not a texture's; they are dropped from it\n", path, bad);
+        uses_changed = 1;
+    }
+}
+
+/* Write the list, all of it, in place of the one before. */
+static void write_uses(void) {
+    if (uses_changed <= 0) return;
+    char path[4096], temporary[4096];
+    int n = snprintf(path, sizeof path, "%s/textures.tsv", texture_dumps);
+    int m = snprintf(temporary, sizeof temporary, "%s/textures.tsv.new", texture_dumps);
+    if (n < 0 || (size_t)n >= sizeof path || m < 0 || (size_t)m >= sizeof temporary) return;
+    size_t count = 0;
+    kr_texpack_use *all = kr_texpack_noted_all(&uses, &count);
+    SDL_IOStream *out = all ? SDL_IOFromFile(temporary, "wb") : NULL;
+    int ok = out != NULL;
+    if (ok)
+        ok = SDL_IOprintf(out, "# How the game draws each texture: written by kr_play --dump-textures "
+                               "(docs/play.md#texture-packs)\n" KR_TEXPACK_LIST_HEADER "\n") > 0;
+    for (size_t i = 0; ok && i < count; i++) {
+        char line[KR_TEXPACK_LINE_MAX];
+        size_t length = kr_texpack_use_line(line, sizeof line, &all[i]);
+        ok = length && SDL_IOprintf(out, "%s\n", line) > 0;
+    }
+    if (out && !SDL_CloseIO(out)) ok = 0;
+    free(all);
+    if (!ok || !SDL_RenamePath(temporary, path))
+        fprintf(stderr, "katana-recomp: cannot write %s: %s\n", path, SDL_GetError());
+}
+
 /* Index the pack's images, in its folder and below. */
 static int open_pack(void) {
     int count = 0;
@@ -215,14 +455,30 @@ static void finish(int status) {
                 audio_stats.starts, audio_stats.drops,
                 audio_stats.least * 1000 / (int)KR_MIXER_RATE, audio_stats.most * 1000 / (int)KR_MIXER_RATE,
                 (double)audio_stats.slowest, (double)audio_stats.fastest);
-    if (texture_pack)
-        fprintf(stderr, "katana-recomp: texture pack: %llu textures drawn from it, %llu images read "
-                "(%llu could not be) in %llu ms\n", (unsigned long long)s->texture_replacements,
-                (unsigned long long)pack_stats.reads, (unsigned long long)pack_stats.unreadable,
-                (unsigned long long)(pack_stats.read_ns / 1000000u));
-    if (texture_dumps)
-        fprintf(stderr, "katana-recomp: %llu textures written to %s%s\n", (unsigned long long)pack_stats.dumped,
+    if (texture_pack) {
+        unsigned threads = readers.count;
+        stop_readers();
+        fprintf(stderr, "katana-recomp: texture pack: %llu textures drawn from it", (unsigned long long)s->texture_replacements);
+        if (s->texture_waits)
+            fprintf(stderr, " (%llu first drawn as they were, until their image was read)",
+                    (unsigned long long)s->texture_waits);
+        fprintf(stderr, ", %llu images read (%llu could not be) in %llu ms", (unsigned long long)pack_stats.reads,
+                (unsigned long long)pack_stats.unreadable, (unsigned long long)(pack_stats.read_ns / 1000000u));
+        if (threads)
+            fprintf(stderr, " on %u threads, %llu of them before they were drawn\n", threads,
+                    (unsigned long long)pack_stats.ahead);
+        else
+            fprintf(stderr, ", waited for\n");
+    }
+    if (texture_dumps) {
+        write_uses();
+        fprintf(stderr, "katana-recomp: %llu textures written to %s%s", (unsigned long long)pack_stats.dumped,
                 texture_dumps, pack_stats.unwritten ? " (some could not be)" : "");
+        if (s->texture_frame_copies)
+            fprintf(stderr, "; %llu copies of a frame the game read back left out",
+                    (unsigned long long)s->texture_frame_copies);
+        fprintf(stderr, "; %llu in its list\n", (unsigned long long)uses.count);
+    }
     if (shots_done < shot_count) {
         fprintf(stderr, "katana-recomp: %u requested frames were never reached\n", shot_count - shots_done);
         if (!status) status = 4;
@@ -605,6 +861,7 @@ static void on_vblank(kr_ctx *c) {
     (void)c;
     frame++;
     read_input();
+    readers_take_in();                          /* images read in the background */
 
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
@@ -668,8 +925,8 @@ static void *load_gl(const char *name) {
 static int usage(const char *program) {
     fprintf(stderr,
             "usage: %s 1ST_READ.BIN --disc TRACKS [--cdda AUDIO] [--ramp MS] [--bindings FILE]\n"
-            "       [--memory FOLDER] [--textures FOLDER] [--dump-textures FOLDER] [--scale N]\n"
-            "       [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
+            "       [--memory FOLDER] [--textures FOLDER [--wait-for-textures]] [--dump-textures FOLDER]\n"
+            "       [--scale N] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       %s [--bindings FILE] --print-bindings\n"
             "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
@@ -679,7 +936,8 @@ static int usage(const char *program) {
             "--memory keeps the memory units in FOLDER, so the game can save: A1.bin is the one\n"
             "in port A, made if missing; A2.bin to D2.bin are used if they are there.\n"
             "--textures draws a texture pack's PNG images in place of the game's textures;\n"
-            "--dump-textures writes the game's textures as PNG images named for a pack.\n"
+            "--dump-textures writes the game's textures as PNG images named for a pack;\n"
+            "--wait-for-textures reads each pack image when first drawn, and waits for it.\n"
             "Without --bindings: arrows or WASD are the direction pad, J K U I = A B X Y,\n"
             "Q E = triggers, Enter = Start, Tab = fast forward, and every gamepad plays. A FILE\n"
             "changes that, can give the mouse a part and players 2 to 4 their own controllers;\n"
@@ -710,6 +968,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--memory") && value) { memory = value; i++; }
         else if (!strcmp(a, "--textures") && value) { texture_pack = value; i++; }
         else if (!strcmp(a, "--dump-textures") && value) { texture_dumps = value; i++; }
+        else if (!strcmp(a, "--wait-for-textures")) wait_for_textures = 1;
         else if (!strcmp(a, "--cdda") && value) { kr_disc_cdda(value); i++; }
         else if (!strcmp(a, "--ramp") && value) {
             char *end;
@@ -779,9 +1038,18 @@ int main(int argc, char **argv) {
         SDL_Quit();
         return 1;
     }
+    if (texture_dumps) read_uses();
+    if (texture_pack) {
+        /* Images read are kept up to an eighth of the memory, from 512 MB to 2 GB. */
+        int ram = SDL_GetSystemRAM();
+        size_t budget = (size_t)(ram > 0 ? ram : 4096) / 8u;
+        pack_images.budget = (budget < 512u ? 512u : budget > 2048u ? 2048u : budget) << 20;
+        if (!wait_for_textures && pack.count) start_readers();
+    }
     if (texture_pack || texture_dumps)
         kr_gl_texture_hooks_set(&(kr_gl_texture_hooks){texture_pack ? pack_replace : NULL,
-                                                       texture_dumps ? pack_dump : NULL, NULL});
+                                                       texture_dumps ? pack_dump : NULL, NULL,
+                                                       texture_dumps ? pack_use : NULL});
     open_pads();
     hold_mouse(1);
 

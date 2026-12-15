@@ -94,16 +94,21 @@ void kr_texpack_sort(kr_texpack_index *index) {
     index->count = kept;
 }
 
-const char *kr_texpack_find(const kr_texpack_index *index, uint64_t digest) {
+size_t kr_texpack_position(const kr_texpack_index *index, uint64_t digest) {
     size_t low = 0, high = index->count;
     while (low < high) {
         size_t mid = low + (high - low) / 2;
         uint64_t d = index->entries[mid].digest;
-        if (d == digest) return index->entries[mid].path;
+        if (d == digest) return mid;
         if (d < digest) low = mid + 1;
         else high = mid;
     }
-    return NULL;
+    return index->count;
+}
+
+const char *kr_texpack_find(const kr_texpack_index *index, uint64_t digest) {
+    size_t at = kr_texpack_position(index, digest);
+    return at < index->count ? index->entries[at].path : NULL;
 }
 
 void kr_texpack_free(kr_texpack_index *index) {
@@ -159,4 +164,217 @@ void kr_texpack_cache_free(kr_texpack_cache *cache) {
     size_t budget = cache->budget;
     memset(cache, 0, sizeof *cache);
     cache->budget = budget;
+}
+
+/* ---- uses ---------------------------------------------------------------------------------------- */
+
+static size_t use_slot(const kr_texpack_uses *set, uint64_t digest) {
+    size_t at = (size_t)(digest * UINT64_C(0x9E3779B97F4A7C15) >> 20) & (set->capacity - 1u);
+    while (set->uses[at].width && set->uses[at].digest != digest) at = (at + 1u) & (set->capacity - 1u);
+    return at;                                  /* an empty place (width 0) or the digest's */
+}
+
+int kr_texpack_note(kr_texpack_uses *set, const kr_texpack_use *use) {
+    if (!use->width || !use->height) return 0;
+    if (2u * (set->count + 1u) > set->capacity) {
+        kr_texpack_uses grown = {NULL, set->count, set->capacity ? 2u * set->capacity : 256u};
+        if (!(grown.uses = calloc(grown.capacity, sizeof *grown.uses))) return -1;
+        for (size_t i = 0; i < set->capacity; i++)
+            if (set->uses[i].width) grown.uses[use_slot(&grown, set->uses[i].digest)] = set->uses[i];
+        free(set->uses);
+        *set = grown;
+    }
+    kr_texpack_use *u = &set->uses[use_slot(set, use->digest)];
+    if (!u->width) {
+        *u = *use;
+        u->format[KR_TEXPACK_FORMAT_MAX - 1] = 0;
+        set->count++;
+        return 1;
+    }
+    kr_texpack_use merged = *u;
+    merged.wrap_u |= use->wrap_u;
+    merged.wrap_v |= use->wrap_v;
+    merged.lists |= use->lists;
+    merged.filters |= use->filters;
+    merged.alpha |= use->alpha;
+    if (!merged.format[0]) memcpy(merged.format, use->format, sizeof merged.format);
+    merged.format[KR_TEXPACK_FORMAT_MAX - 1] = 0;
+    if (!memcmp(&merged, u, sizeof merged)) return 0;
+    *u = merged;
+    return 1;
+}
+
+const kr_texpack_use *kr_texpack_noted(const kr_texpack_uses *set, uint64_t digest) {
+    if (!set->capacity) return NULL;
+    const kr_texpack_use *u = &set->uses[use_slot(set, digest)];
+    return u->width ? u : NULL;
+}
+
+static int by_name(const void *a, const void *b) {
+    const kr_texpack_use *x = a, *y = b;
+    char nx[KR_TEXPACK_NAME_MAX], ny[KR_TEXPACK_NAME_MAX];
+    kr_texpack_name(nx, x->width, x->height, x->digest);
+    kr_texpack_name(ny, y->width, y->height, y->digest);
+    return strcmp(nx, ny);
+}
+
+kr_texpack_use *kr_texpack_noted_all(const kr_texpack_uses *set, size_t *count) {
+    *count = 0;
+    if (!set->count) return NULL;
+    kr_texpack_use *all = malloc(set->count * sizeof *all);
+    if (!all) return NULL;
+    for (size_t i = 0; i < set->capacity; i++)
+        if (set->uses[i].width) all[(*count)++] = set->uses[i];
+    qsort(all, *count, sizeof *all, by_name);
+    return all;
+}
+
+void kr_texpack_uses_free(kr_texpack_uses *set) {
+    free(set->uses);
+    memset(set, 0, sizeof *set);
+}
+
+static const char *const wrap_words[] = {"repeat", "mirror", "clamp"};
+static const char *const list_words[] = {"opaque", "translucent", "punch-through"};
+static const char *const filter_words[] = {"point", "bilinear"};
+
+/* Appends the words of a set's bits, or "-" for none; returns the new length or 0. */
+static size_t put_words(char *out, size_t size, size_t at, unsigned bits, const char *const *words, unsigned n) {
+    int any = 0;
+    for (unsigned i = 0; i < n; i++)
+        if (bits & (1u << i)) {
+            int k = snprintf(out + at, size - at, "%s%s", any ? "," : "", words[i]);
+            if (k < 0 || (size_t)k >= size - at) return 0;
+            at += (size_t)k;
+            any = 1;
+        }
+    if (!any) {
+        if (size - at < 2) return 0;
+        out[at++] = '-';
+        out[at] = 0;
+    }
+    return at;
+}
+
+size_t kr_texpack_use_line(char *out, size_t size, const kr_texpack_use *use) {
+    char name[KR_TEXPACK_NAME_MAX];
+    kr_texpack_name(name, use->width, use->height, use->digest);
+    int k = snprintf(out, size, "%s\t%u\t%u\t%s\t", name, use->width, use->height, use->format[0] ? use->format : "-");
+    if (k < 0 || (size_t)k >= size) return 0;
+    size_t at = (size_t)k;
+    if (!(at = put_words(out, size, at, use->wrap_u, wrap_words, 3))) return 0;
+    if (size - at < 2) return 0;
+    out[at++] = '\t';
+    if (!(at = put_words(out, size, at, use->wrap_v, wrap_words, 3))) return 0;
+    if (size - at < 2) return 0;
+    out[at++] = '\t';
+    if (!(at = put_words(out, size, at, use->lists, list_words, 3))) return 0;
+    k = snprintf(out + at, size - at, "\t%s\t", use->alpha ? "seen" : "unseen");
+    if (k < 0 || (size_t)k >= size - at) return 0;
+    at += (size_t)k;
+    return put_words(out, size, at, use->filters, filter_words, 2);
+}
+
+/* The field from *p to the next tab or the line's end, copied into out (size > 0). */
+static int take_field(const char **p, char *out, size_t size) {
+    size_t n = 0;
+    while (**p && **p != '\t' && **p != '\n' && **p != '\r') {
+        if (n + 1 >= size) return 0;
+        out[n++] = *(*p)++;
+    }
+    out[n] = 0;
+    if (**p == '\t') (*p)++;
+    return n > 0;
+}
+
+static int read_words(const char *field, const char *const *words, unsigned n, unsigned *bits) {
+    *bits = 0;
+    if (!strcmp(field, "-")) return 1;
+    while (*field) {
+        const char *end = strchr(field, ',');
+        size_t length = end ? (size_t)(end - field) : strlen(field);
+        unsigned i = 0;
+        while (i < n && (strlen(words[i]) != length || strncmp(words[i], field, length))) i++;
+        if (i == n) return 0;
+        *bits |= 1u << i;
+        field += length + (end ? 1 : 0);
+    }
+    return 1;
+}
+
+int kr_texpack_use_parse(const char *line, kr_texpack_use *use) {
+    char f[9][KR_TEXPACK_LINE_MAX];
+    const char *p = line;
+    for (unsigned i = 0; i < 9; i++)
+        if (!take_field(&p, f[i], sizeof f[i])) return 0;
+    if (*p && *p != '\n' && *p != '\r') return 0;                    /* a tenth field */
+    kr_texpack_use u;
+    memset(&u, 0, sizeof u);
+    char *end;
+    unsigned long w = strtoul(f[1], &end, 10);
+    if (*end || !w || w > 65535u) return 0;
+    unsigned long h = strtoul(f[2], &end, 10);
+    if (*end || !h || h > 65535u) return 0;
+    u.width = (unsigned)w;
+    u.height = (unsigned)h;
+    if (!kr_texpack_name_digest(f[0], &u.digest)) return 0;
+    char expected[KR_TEXPACK_NAME_MAX];
+    kr_texpack_name(expected, u.width, u.height, u.digest);
+    if (strcmp(expected, f[0])) return 0;                           /* the name a dump writes */
+    if (strlen(f[3]) >= KR_TEXPACK_FORMAT_MAX) return 0;
+    if (strcmp(f[3], "-")) strcpy(u.format, f[3]);
+    if (!read_words(f[4], wrap_words, 3, &u.wrap_u) || !read_words(f[5], wrap_words, 3, &u.wrap_v) ||
+        !read_words(f[6], list_words, 3, &u.lists) || !read_words(f[8], filter_words, 2, &u.filters))
+        return 0;
+    if (!strcmp(f[7], "seen")) u.alpha = 1;
+    else if (strcmp(f[7], "unseen")) return 0;
+    *use = u;
+    return 1;
+}
+
+/* ---- frames read back ------------------------------------------------------------------------------ */
+
+static int near_colour(uint32_t a, uint32_t b) {
+    for (unsigned s = 0; s < 24u; s += 8u) {
+        int d = (int)((a >> s) & 255u) - (int)((b >> s) & 255u);
+        if (d < -16 || d > 16) return 0;
+    }
+    return 1;
+}
+
+/* Row y of the texture against the frame's row y from column x: nine texels of ten near. */
+static int row_matches(const uint32_t *frame, unsigned frame_width, const uint32_t *argb, unsigned width,
+                       unsigned y, unsigned x) {
+    const uint32_t *f = frame + (size_t)y * frame_width + x, *t = argb + (size_t)y * width;
+    unsigned misses = 0, allowed = width / 10u;
+    for (unsigned i = 0; i < width; i++)
+        if (!near_colour(f[i], t[i]) && ++misses > allowed) return 0;
+    return 1;
+}
+
+int kr_texpack_frame_copy(const uint32_t *frame, unsigned frame_width, unsigned frame_height,
+                          const uint32_t *argb, unsigned width, unsigned height) {
+    if (!frame || !argb || width < 8u || height < 8u || width > frame_width || !frame_height) return 0;
+    unsigned rows = height < frame_height ? height : frame_height;
+    uint32_t seen[4];
+    unsigned kinds = 0;
+    for (unsigned y = 0; y < rows && kinds < 4u; y += 1u + rows / 32u)
+        for (unsigned x = 0; x < width && kinds < 4u; x += 1u + width / 32u) {
+            uint32_t c = argb[(size_t)y * width + x] & 0xF8F8F8u;
+            unsigned k = 0;
+            while (k < kinds && seen[k] != c) k++;
+            if (k == kinds) seen[kinds++] = c;
+        }
+    if (kinds < 4u) return 0;
+    unsigned step = rows / 16u ? rows / 16u : 1u;
+    for (unsigned x = 0; x + width <= frame_width; x++) {
+        if (!row_matches(frame, frame_width, argb, width, 0, x)) continue;
+        unsigned checked = 0, matched = 0;
+        for (unsigned y = 0; y < rows; y += step) {
+            checked++;
+            matched += (unsigned)row_matches(frame, frame_width, argb, width, y, x);
+        }
+        if (matched * 10u >= checked * 9u) return 1;
+    }
+    return 0;
 }
