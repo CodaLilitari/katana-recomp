@@ -77,8 +77,9 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 
 ## Phase 6: platform features
 
-- [x] [Keyboard, mouse and gamepads](input.md) through a table of bindings: a built-in one, a file per game, mouse buttons, wheel and steering, every gamepad on the one controller. Checked by staged input on Linux; not yet tried by a person, and not on Windows
-- [ ] More than one controller (the [controller model](maple.md) answers on port A only), vibration, changing bindings while the game runs
+- [x] [Keyboard, mouse and gamepads](input.md) through a table of bindings: a built-in one, a file per game, mouse buttons, wheel and steering, and presses shorter than a frame. Checked by staged input on Linux, and on Windows by computer use; not yet tried by a person or with a physical gamepad
+- [x] [Two to four players](input.md#two-to-four-players): the [controller model](maple.md#ports-b-to-d) answers on ports A to D, and the bindings say which port the keyboard and each gamepad play
+- [ ] Vibration, changing bindings while the game runs, two people on one keyboard
 - Texture dump and replacement by hash (HD texture packs)
 - Resolution (an internal scale factor exists; above 1, [packed sprites bleed into each other](play.md#the-gpu-renderer)), widescreen and frame-pacing hooks
 - Netcode support: GGPO integration, state hashing, a relay for players behind NAT

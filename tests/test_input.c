@@ -456,6 +456,219 @@ static void test_mouse_wheel_steering(void) {
     assert(rest(frame()));
 }
 
+static void ports(kr_input_state out[KR_INPUT_PORTS]) {
+    memset(out, 0xA5, KR_INPUT_PORTS * sizeof *out);
+    kr_input_ports(out);
+}
+
+static void test_players(void) {
+    kr_input_reset();
+    kr_input_state s[KR_INPUT_PORTS];
+    assert(kr_input_players() == 1 && kr_input_keyboard_port() == 0);
+    for (int pad = 0; pad < KR_INPUT_PADS; pad++) assert(kr_input_pad_port(pad) == 0);
+    assert(kr_input_pad_port(-1) == -1 && kr_input_pad_port(KR_INPUT_PADS) == -1);
+    char *built_in = printed();
+    assert(strstr(built_in, "\npad-deadzone = 0.150000006\nplayers = 1\nkeyboard = A\npads = auto\n"));
+    ports(s);
+    for (int p = 0; p < KR_INPUT_PORTS; p++) assert(rest(s[p]));
+
+    /* One player: the keyboard and every pad drive port A, and B to D are at rest. */
+    kr_input_key(K_J, 1);
+    kr_input_pad_button(3, KR_PAD_EAST, 1);
+    kr_input_pad_axis(7, KR_PAD_LEFT_Y, -32768);
+    ports(s);
+    assert(s[0].buttons == (A | B) && s[0].x == 128 && s[0].y == 0 && !s[0].fast);
+    for (int p = 1; p < KR_INPUT_PORTS; p++) assert(rest(s[p]));
+    kr_input_state a;
+    memset(&a, 0x5A, sizeof a);
+    kr_input_frame(&a);                                      /* port A's, as kr_input_ports gives it */
+    assert(!memcmp(&a, &s[0], sizeof a));
+    kr_input_key(K_J, 0);
+    kr_input_pad_removed(3);
+    kr_input_pad_removed(7);
+
+    /* Two: the keyboard drives A and the pads B, every one of them. */
+    assert(kr_input_parse("players = 2\n", "two"));
+    assert(kr_input_players() == 2 && kr_input_keyboard_port() == 0);
+    assert(kr_input_pad_port(0) == 1 && kr_input_pad_port(1) == 1 && kr_input_pad_port(7) == 1);
+    assert(strstr(printed(), "\nplayers = 2\nkeyboard = A\npads = auto\n"));
+    kr_input_key(K_W, 1);
+    kr_input_pad_button(0, KR_PAD_SOUTH, 1);
+    kr_input_pad_axis(1, KR_PAD_LEFT_X, 32767);
+    kr_input_pad_axis(1, KR_PAD_RIGHT_TRIGGER, 32767);
+    ports(s);
+    assert(s[0].buttons == UP && s[0].x == 128 && s[0].right == 0);
+    assert(s[1].buttons == A && s[1].x == 255 && s[1].y == 128 && s[1].right == 255 && s[1].left == 0);
+    assert(rest(s[2]) && rest(s[3]));
+    kr_input_frame(&a);
+    assert(a.buttons == UP && a.x == 128 && a.right == 0);
+
+    /* Pads listed: one each, and a pad past the list drives the last port listed. */
+    assert(kr_input_parse("pads = A b\n", "listed"));
+    assert(kr_input_pad_port(0) == 0 && kr_input_pad_port(1) == 1 && kr_input_pad_port(5) == 1);
+    assert(strstr(printed(), "\nplayers = 2\nkeyboard = A\npads = A B\n"));
+    kr_input_pad_button(5, KR_PAD_NORTH, 1);
+    ports(s);
+    assert(s[0].buttons == (UP | A) && s[0].x == 128 && s[0].right == 0);
+    assert(s[1].buttons == Y && s[1].x == 255 && s[1].right == 255);
+    assert(rest(s[2]) && rest(s[3]));
+    kr_input_pad_removed(5);
+
+    /* Three, the keyboard on B: the pads take A, then C. */
+    assert(kr_input_parse("PLAYERS = 3\nKeyboard = b\npads = auto\n", "three"));
+    assert(kr_input_players() == 3 && kr_input_keyboard_port() == 1);
+    assert(kr_input_pad_port(0) == 0 && kr_input_pad_port(1) == 2 && kr_input_pad_port(2) == 2);
+    assert(strstr(printed(), "\nplayers = 3\nkeyboard = B\npads = auto\n"));
+    ports(s);
+    assert(s[0].buttons == A && s[0].x == 128);
+    assert(s[1].buttons == UP && s[1].x == 128 && s[1].right == 0);
+    assert(s[2].buttons == 0 && s[2].x == 255 && s[2].right == 255);
+    assert(rest(s[3]));
+    kr_input_frame(&a);
+    assert(a.buttons == A && a.x == 128 && a.right == 0);
+
+    /* The mouse goes with the keyboard: its buttons, its wheel and its steering. */
+    assert(kr_input_parse("mouse-steer = turn\na = key:J mouse:left pad:south\nx = mouse:wheel-up\n"
+                          "fast = key:Tab pad:back\n", "mouse"));
+    kr_input_mouse_motion(12.0f, 0.0f);                      /* one frame of full turning */
+    kr_input_mouse_button(1, 1);
+    kr_input_mouse_wheel(1.0f);
+    ports(s);
+    assert(s[1].buttons == (UP | A | X) && s[1].x == 255);
+    assert(s[0].buttons == A && s[0].x == 128 && s[2].x == 255 && s[2].buttons == 0 && rest(s[3]));
+    kr_input_mouse_button(1, 0);
+    ports(s);
+    assert(s[1].buttons == (UP | X) && s[1].x == 128);       /* nothing more owed; the notch still pressed */
+    ports(s);
+    ports(s);
+    assert(s[1].buttons == UP && s[0].buttons == A);
+
+    /* Fast-forward from whoever holds it. */
+    kr_input_pad_button(1, KR_PAD_BACK, 1);
+    ports(s);
+    assert(s[2].fast && !s[0].fast && !s[1].fast && !s[3].fast);
+    kr_input_key(K_TAB, 1);
+    ports(s);
+    assert(s[2].fast && s[1].fast && !s[0].fast);
+    kr_input_frame(&a);
+    assert(!a.fast);
+    kr_input_key(K_TAB, 0);
+    kr_input_pad_button(1, KR_PAD_BACK, 0);
+
+    /* Four, the keyboard on D. */
+    assert(kr_input_parse("players = 4\nkeyboard = D\n", "four"));
+    assert(kr_input_pad_port(0) == 0 && kr_input_pad_port(1) == 1 && kr_input_pad_port(2) == 2 &&
+           kr_input_pad_port(7) == 2);
+    ports(s);
+    assert(s[3].buttons == UP && s[0].buttons == A && s[1].x == 255 && s[1].right == 255 && rest(s[2]));
+    assert(kr_input_parse("pads = D C B A\n", "backwards"));
+    assert(kr_input_pad_port(0) == 3 && kr_input_pad_port(3) == 0 && kr_input_pad_port(4) == 0);
+    ports(s);
+    assert(s[3].buttons == (UP | A) && s[2].x == 255 && rest(s[0]) && rest(s[1]));
+
+    /* A pad pulled out leaves its port at rest; the keyboard losing focus leaves the pads alone. */
+    kr_input_release_all();
+    ports(s);
+    assert(s[3].buttons == A && s[3].x == 128 && s[2].x == 255);
+    kr_input_pad_removed(0);
+    kr_input_pad_removed(1);
+    ports(s);
+    for (int p = 0; p < KR_INPUT_PORTS; p++) assert(rest(s[p]));
+
+    /* Wrong lines, and ports without a controller, change nothing. */
+    assert(kr_input_parse("players = 2\nkeyboard = A\npads = auto\n", "back to two"));
+    char *two = printed();
+    static const char *const wrong[] = {
+        "players = 0\n", "players = 5\n", "players = two\n", "players =\n", "players = 2 3\n", "players = 02\n",
+        "keyboard = E\n", "keyboard = AB\n", "keyboard =\n", "keyboard = 1\n", "keyboard = A B\n",
+        "pads = A E\n", "pads =\n", "pads = A B A B A B A B A\n", "pads = auto A\n", "pads = AB\n", "pads = A,B\n",
+        "keyboard = C\n", "pads = A C\n", "pads = B D\n", "players = 1\npads = A B\n", "pads = B\nplayers = 1\n",
+        "keyboard = B\nplayers = 1\n", "players = 3\nkeyboard = D\n",
+    };
+    for (size_t i = 0; i < sizeof wrong / sizeof wrong[0]; i++) {
+        assert(!kr_input_parse(wrong[i], "wrong"));
+        assert(!strcmp(printed(), two) && kr_input_players() == 2);
+    }
+    /* What is checked is where a file ends up, whatever order it says it in. */
+    assert(kr_input_parse("pads = A B C\nkeyboard = C\nplayers = 3\n", "in any order"));
+    assert(kr_input_parse("players = 1\nkeyboard = A\npads = A\n", "one, listed"));
+    assert(kr_input_pad_port(0) == 0 && kr_input_pad_port(7) == 0);
+    assert(kr_input_parse("pads = A A A A A A A A\n", "eight") && strstr(printed(), "\npads = A A A A A A A A\n"));
+    assert(kr_input_parse("players = 3\npads = c b a\n", "printed back"));
+    char *listed = printed();
+    assert(kr_input_parse(built_in, "built-in") && kr_input_players() == 1);
+    assert(kr_input_parse(listed, "listed") && !strcmp(printed(), listed));
+
+    kr_input_reset();
+    assert(kr_input_players() == 1 && kr_input_pad_port(1) == 0 && !strcmp(printed(), built_in));
+}
+
+/* A press shorter than a frame still shows, for one frame, on the port its device drives. */
+static void test_taps(void) {
+    kr_input_reset();
+    kr_input_key(K_J, 1);
+    kr_input_key(K_J, 0);
+    assert(frame().buttons == A);
+    assert(rest(frame()));
+    kr_input_key(K_J, 1);                                    /* held over a frame, then let go: up at the next */
+    assert(frame().buttons == A);
+    kr_input_key(K_J, 0);
+    assert(rest(frame()));
+    kr_input_key(K_K, 1);                                    /* two taps between frames are one press */
+    kr_input_key(K_K, 0);
+    kr_input_key(K_K, 1);
+    kr_input_key(K_K, 0);
+    assert(frame().buttons == B);
+    assert(rest(frame()));
+    kr_input_key(K_J, 0);                                    /* a let-go without a press is nothing */
+    assert(rest(frame()));
+
+    assert(kr_input_parse("right-trigger = mouse:left\n", "mouse"));
+    kr_input_mouse_button(1, 1);
+    kr_input_mouse_button(1, 0);
+    kr_input_state s = frame();
+    assert(s.right == 255 && s.buttons == 0);
+    assert(rest(frame()));
+    kr_input_pad_button(2, KR_PAD_START, 1);
+    kr_input_pad_button(2, KR_PAD_START, 0);
+    assert(frame().buttons == START);
+    assert(rest(frame()));
+
+    assert(kr_input_parse("players = 2\n", "two"));
+    kr_input_state all[KR_INPUT_PORTS];
+    kr_input_pad_button(0, KR_PAD_SOUTH, 1);
+    kr_input_pad_button(0, KR_PAD_SOUTH, 0);
+    kr_input_key(K_ENTER, 1);
+    kr_input_key(K_ENTER, 0);
+    ports(all);
+    assert(all[0].buttons == START && all[1].buttons == A && rest(all[2]) && rest(all[3]));
+    ports(all);
+    assert(rest(all[0]) && rest(all[1]));
+
+    /* Losing the keyboard, letting go of the pointer, or pulling a pad out forgets a tap not yet shown. */
+    kr_input_key(K_J, 1);
+    kr_input_key(K_J, 0);
+    kr_input_release_all();
+    ports(all);
+    assert(rest(all[0]));
+    kr_input_mouse_button(1, 1);
+    kr_input_mouse_button(1, 0);
+    kr_input_release_mouse();
+    ports(all);
+    assert(rest(all[0]));
+    kr_input_key(K_ENTER, 1);
+    kr_input_key(K_ENTER, 0);
+    kr_input_release_mouse();                                /* but a key tapped meanwhile still counts */
+    ports(all);
+    assert(all[0].buttons == START);
+    kr_input_pad_button(0, KR_PAD_SOUTH, 1);
+    kr_input_pad_button(0, KR_PAD_SOUTH, 0);
+    kr_input_pad_removed(0);
+    ports(all);
+    assert(rest(all[0]) && rest(all[1]));
+    kr_input_reset();
+}
+
 int main(void) {
     kr_input_state first;                                    /* usable without a reset: the built-in bindings */
     kr_input_key(K_J, 1);
@@ -467,6 +680,8 @@ int main(void) {
     test_wheel();
     test_mouse_turn();
     test_mouse_wheel_steering();
+    test_players();
+    test_taps();
     puts("input binding tests passed");
     return 0;
 }

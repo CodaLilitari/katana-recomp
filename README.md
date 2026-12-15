@@ -42,7 +42,7 @@ python -B tools/preview.py demo --output ../afterglow.png
 
 ### Draw it on the GPU
 
-`python -B tools/test_play.py` builds the same scene as a [play program](docs/play.md), draws it with the OpenGL renderer and compares the frame with the CPU image above. It then stages key presses, mouse movement and a gamepad on SDL's event queue and checks the controller the game would be given ([keyboard, mouse and gamepads](docs/input.md)). It needs SDL3 development files and a display (or `xvfb-run`), and reports a skip otherwise.
+`python -B tools/test_play.py` builds the same scene as a [play program](docs/play.md), draws it with the OpenGL renderer and compares the frame with the CPU image above. It then stages key presses, mouse movement and gamepads on SDL's event queue and checks each controller the game would be given, for up to three players ([keyboard, mouse and gamepads](docs/input.md)). It needs SDL3 development files and a display (or `xvfb-run`), and reports a skip otherwise.
 
 ## Analyze a local image
 

@@ -28,8 +28,9 @@ REFERENCE = ROOT / "docs/images/afterglow.png"
 TOLERANCE = 8          # per channel, out of 255
 REQUIRED = 0.995       # share of pixels within the tolerance
 
-# What is staged (KR_PLAY_INPUT), an optional bindings file, and the controller that
-# KR_LOG_INPUT must report: frame, buttons, stick X and Y, left and right trigger, fast.
+# What is staged (KR_PLAY_INPUT), an optional bindings file, the controller in port A that
+# KR_LOG_INPUT must report (frame, buttons, stick X and Y, left and right trigger, fast), and
+# what it must report for ports B to D, the port's letter first.
 INPUT_RUNS = (
     ("keys and a gamepad on the built-in bindings", None,
      "5:+W,8:-W,10:+J,10:+D,12:-J,12:-D,14:p+,18:b+0,20:b-0,22:a0=32767,24:a0=0,24:a1=-32768,26:a1=0,"
@@ -40,7 +41,7 @@ INPUT_RUNS = (
       (28, 0, 0x80, 0x80, 0, 0, 0), (30, 0x0018, 0x80, 0x80, 0, 0, 0), (31, 0, 0x80, 0x80, 0, 0, 0),
       (33, 0x0002, 0x80, 0x80, 0, 0, 0), (34, 0, 0x80, 0x80, 0, 0, 0),     # pulled out with a button held
       (36, 0, 0x80, 0x80, 0xFF, 0, 1), (38, 0, 0x80, 0x80, 0, 0, 0),        # the window lost the keyboard
-      (40, 0x0008, 0x80, 0x80, 0, 0, 0), (41, 0, 0x80, 0x80, 0, 0, 0))),
+      (40, 0x0008, 0x80, 0x80, 0, 0, 0), (41, 0, 0x80, 0x80, 0, 0, 0)), ()),
     ("the mouse on bindings that use it",
      "right-trigger = mouse:left key:E\nleft-trigger = mouse:right\nb = mouse:wheel-up\ny = mouse:wheel-down\n"
      "a = key:LShift\nmouse-steer = turn\nmouse-turn = 12\n",
@@ -58,15 +59,37 @@ INPUT_RUNS = (
       (50, 0, 0x80, 0x80, 0, 0xFF, 0), (51, 0, 0x80, 0x80, 0, 0, 0),
       (53, 0, 0xFF, 0x80, 0, 0, 0), (54, 0, 0x80, 0x80, 0, 0, 0),
       (55, 0, 0x80, 0x80, 0, 0xFF, 0), (56, 0, 0x80, 0x80, 0, 0, 0),        # the window lost the keyboard
-      (58, 0, 0x00, 0x80, 0, 0, 0), (59, 0, 0x80, 0x80, 0, 0, 0))),
+      (58, 0, 0x00, 0x80, 0, 0, 0), (59, 0, 0x80, 0x80, 0, 0, 0)), ()),
+    ("two players: the keyboard drives port A and the gamepads B", "players = 2\n",
+     "5:+W,7:-W,10:p+,12:b+0,14:b-0,16:a0=32767,18:a0=0,20:2/p+,22:2/b+1,24:2/b-1,26:+J,26:-J,"
+     "28:m+1,28:m-1,30:p-,32:2/p-",
+     ((5, 0x0010, 0x80, 0x80, 0, 0, 0), (7, 0, 0x80, 0x80, 0, 0, 0),
+      (26, 0x0004, 0x80, 0x80, 0, 0, 0), (27, 0, 0x80, 0x80, 0, 0, 0)),     # a tap shorter than a frame
+     (("B", 12, 0x0004, 0x80, 0x80, 0, 0, 0), ("B", 14, 0, 0x80, 0x80, 0, 0, 0),
+      ("B", 16, 0, 0xFF, 0x80, 0, 0, 0), ("B", 18, 0, 0x80, 0x80, 0, 0, 0),
+      ("B", 22, 0x0002, 0x80, 0x80, 0, 0, 0), ("B", 24, 0, 0x80, 0x80, 0, 0, 0))),   # the second pad: B too
+    ("two players, a gamepad each", "players = 2\npads = A B\nfast = key:Tab pad:back\n",
+     "10:p+,11:2/p+,12:b+0,12:2/b+1,14:b-0,14:2/b-1,16:2/b+4,17:2/b-4,18:p-,20:p+,22:b+3,24:b-3,26:p-,26:2/p-",
+     ((12, 0x0004, 0x80, 0x80, 0, 0, 0), (14, 0, 0x80, 0x80, 0, 0, 0),
+      (22, 0x0200, 0x80, 0x80, 0, 0, 0), (24, 0, 0x80, 0x80, 0, 0, 0)),     # plugged back in: port A again
+     (("B", 12, 0x0002, 0x80, 0x80, 0, 0, 0), ("B", 14, 0, 0x80, 0x80, 0, 0, 0),
+      ("B", 16, 0, 0x80, 0x80, 0, 0, 1), ("B", 17, 0, 0x80, 0x80, 0, 0, 0))),
+    ("three players, the keyboard on B", "players = 3\nkeyboard = B\n",
+     "4:p+,4:2/p+,4:3/p+,6:+Enter,8:-Enter,10:b+0,12:b-0,14:2/a1=-32768,16:2/a1=0,18:3/b+2,20:3/b-2",
+     ((10, 0x0004, 0x80, 0x80, 0, 0, 0), (12, 0, 0x80, 0x80, 0, 0, 0)),     # the first gamepad: port A
+     (("B", 6, 0x0008, 0x80, 0x80, 0, 0, 0), ("B", 8, 0, 0x80, 0x80, 0, 0, 0),
+      ("C", 14, 0, 0x80, 0x00, 0, 0, 0), ("C", 16, 0, 0x80, 0x80, 0, 0, 0),    # the second: C
+      ("C", 18, 0x0400, 0x80, 0x80, 0, 0, 0), ("C", 20, 0, 0x80, 0x80, 0, 0, 0))),   # and the third, past them: C
 )
 INPUT_LINE = re.compile(r"katana-recomp: input: frame (\d+) buttons ([0-9A-F]{4}) stick ([0-9A-F]{2}) ([0-9A-F]{2}) "
                         r"triggers ([0-9A-F]{2}) ([0-9A-F]{2})( fast)?$", re.M)
+PORT_LINE = re.compile(r"katana-recomp: input: frame (\d+) port ([B-D]) buttons ([0-9A-F]{4}) stick ([0-9A-F]{2}) "
+                       r"([0-9A-F]{2}) triggers ([0-9A-F]{2}) ([0-9A-F]{2})( fast)?$", re.M)
 
 
 def check_input(run, exe, boot, tmp, env):
     """Run the play build with staged input. Returns what is wrong, or None."""
-    for name, bindings, staged, expected in INPUT_RUNS:
+    for name, bindings, staged, expected, expected_ports in INPUT_RUNS:
         command = [*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "70"]
         if bindings:
             (tmp / "bindings.txt").write_text(bindings, encoding="ascii")
@@ -76,10 +99,21 @@ def check_input(run, exe, boot, tmp, env):
         log = result.stdout + result.stderr                  # xvfb-run sends both the same way
         got = tuple((int(m[1]), int(m[2], 16), int(m[3], 16), int(m[4], 16), int(m[5], 16), int(m[6], 16), int(bool(m[7])))
                     for m in INPUT_LINE.finditer(log))
-        if result.returncode or got != expected or "70 frames" not in log:
-            wrong = next((f"report {i + 1}: expected {e}, got {g}" for i, (e, g) in enumerate(zip(expected, got)) if e != g),
-                         f"{len(got)} reports, expected {len(expected)}")
-            return f"{name}: status {result.returncode}, {wrong}\n{log}"
+        got_ports = tuple((m[2], int(m[1]), int(m[3], 16), int(m[4], 16), int(m[5], 16), int(m[6], 16), int(m[7], 16),
+                           int(bool(m[8]))) for m in PORT_LINE.finditer(log))
+        for which, want, have in (("port A", expected, got), ("ports B to D", expected_ports, got_ports)):
+            if result.returncode or have != want or "70 frames" not in log:
+                wrong = next((f"report {i + 1}: expected {e}, got {g}" for i, (e, g) in enumerate(zip(want, have)) if e != g),
+                             f"{len(have)} reports, expected {len(want)}")
+                return f"{name}, {which}: status {result.returncode}, {wrong}\n{log}"
+        players = re.search(r"^players = (\d)", bindings or "", re.M)
+        if players and f"katana-recomp: {players[1]} controllers, in ports " not in log:
+            return f"{name}: the controllers are not announced\n{log}"
+    # Only a gamepad is numbered in staged input.
+    result = subprocess.run([*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "20"], cwd=tmp,
+                            env={**env, "KR_PLAY_INPUT": "5:2/+J"}, capture_output=True, text=True, timeout=120)
+    if result.returncode != 2 or 'KR_PLAY_INPUT: cannot follow "2/+J"' not in result.stdout + result.stderr:
+        return f"a numbered key: status {result.returncode}\n{result.stdout}{result.stderr}"
     # A bindings file with something wrong in it is refused before a window opens, and says where.
     (tmp / "bindings.txt").write_text("a = key:J\nb = key:Escape\n", encoding="ascii")
     result = subprocess.run([exe, boot, "--bindings", tmp / "bindings.txt"], cwd=tmp, env=env,

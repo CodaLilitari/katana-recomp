@@ -1,6 +1,6 @@
 # Keyboard, mouse and gamepads
 
-The [play build](play.md) gives the game one Dreamcast controller. What drives it is a table of bindings: which key, mouse button or gamepad control is which controller button. A built-in table works with no setup, and a game project supplies its own as a text file. The code is [`runtime/play/kr_input.c`](../runtime/play/kr_input.c), which knows nothing about SDL and is tested on its own.
+The [play build](play.md) gives the game up to four Dreamcast controllers, one per player. What drives them is a table of bindings: which key, mouse button or gamepad control is which controller button, and which player the keyboard and each gamepad play for. A built-in table works with no setup, and a game project supplies its own as a text file. The code is [`runtime/play/kr_input.c`](../runtime/play/kr_input.c), which knows nothing about SDL and is tested on its own.
 
 ## What works without a file
 
@@ -13,7 +13,7 @@ The [play build](play.md) gives the game one Dreamcast controller. What drives i
 | A gamepad | Face buttons by position (bottom is A), direction pad, left stick, triggers, Start |
 | Tab (hold) | Fast forward |
 
-**Every gamepad connected plays the one controller.** Pads can be plugged in and pulled out while the game runs, up to eight at once. Buttons held on any of them are held, and the stick pushed furthest wins. The mouse does nothing until a bindings file gives it a part.
+**Every gamepad connected plays the one controller.** Pads can be plugged in and pulled out while the game runs, up to eight at once. Buttons held on any of them are held, and the stick pushed furthest wins. The mouse does nothing until a bindings file gives it a part, and a file can [give players 2 to 4 their own controllers](#two-to-four-players).
 
 The window keeps four keys for itself, and they cannot be bound: Esc quits, F10 lets go of the mouse or takes it again, F11 switches full screen, and F12 saves the frame.
 
@@ -53,6 +53,7 @@ Keys are named by where they are on a US keyboard, so `key:W` is the same physic
 - **Anything can go on anything.** A key on a stick direction or a trigger pushes it all the way. A pad's stick or trigger on a button presses it from half way.
 - **A pad's stick has a round dead zone**, `pad-deadzone` of its travel (0.15 unless set), and the rest of the travel is stretched over the whole range. So a worn stick rests at rest and full push is still full.
 - **A wheel notch is a press three frames long**, with two frames up before the next, so a game sees each notch as its own press. At most eight wait their turn.
+- **A press shorter than a frame still counts.** The game reads its controller once a frame. A key, mouse button or gamepad button that went down and came up again between two readings shows as pressed for one frame instead of not at all.
 - **Losing the keyboard lets go of everything.** When the window stops being the one typed into, every key and mouse button counts as released, because no key-up arrives for a key let go somewhere else.
 
 ## The mouse
@@ -73,14 +74,41 @@ A file that binds a mouse button or sets `mouse-steer` makes the window hold the
 
 Keys or a pad's stick and the mouse add up, and stop at the stick's end. Only sideways movement steers.
 
+## Two to four players
+
+Three lines in a bindings file say how many controllers the game has and who plays which:
+
+| Line | Means | Unless set |
+| --- | --- | --- |
+| `players = N` | the game has controllers in ports A onwards: 1 to 4 of them | `1` |
+| `keyboard = P` | the port the keyboard and the mouse play, `A` to `D` | `A` |
+| `pads = P P …` | the port each gamepad plays, in the order the gamepads are numbered. A gamepad past the list plays the last port listed. `auto`: with one player every gamepad plays port A, as the keyboard does; with more, the gamepads take the ports the keyboard does not, in order | `auto` |
+
+```text
+players = 2        # the keyboard and mouse are player 1, and every gamepad player 2
+```
+
+```text
+players = 2
+pads = A B         # a gamepad each; the keyboard plays alongside the first
+```
+
+- **Gamepads are numbered as they are found**, from 1, and each takes the lowest number free. The window says as it finds one: `katana-recomp: gamepad 2, port B: Xbox Wireless Controller`. A gamepad pulled out and plugged back in, with the others left alone, gets its number back and plays for the same player.
+- **One table of bindings serves every port.** `a = key:J pad:south` makes J the A button of the keyboard's port, and a gamepad's south button the A button of whichever port that gamepad plays. Two people on one keyboard, each with their own keys, cannot be set up yet.
+- **The keyboard and the gamepads must play ports the game has.** A file that sends either past `players` is refused, saying which: `keyboard names port C, but players = 2 gives controllers to ports A and B only`.
+- **Any player can fast-forward**, with whatever `fast` is bound to on their keyboard or gamepad.
+- **Set it before the game starts.** A game offers a mode for two only when it finds a second controller, and the controllers are plugged in as the window opens. In Demolition, 2 PLAYER GAMES does nothing without one.
+
 ## How it is checked
 
-- **[`tests/test_input.c`](../tests/test_input.c)** runs with the other suites in `tools/test_runtime.py`. It covers every built-in binding, the dead zone, several pads at once and a pad pulled out, the file format with 35 wrong files that must change nothing, the wheel's presses, and both ways of steering with exact stick positions. 54 deliberate faults in `kr_input.c` each make it fail.
-- **[`tools/test_play.py`](../tools/test_play.py)** then checks the path through SDL. It builds the play program around the test scene and stages input on SDL's own event queue: key presses, mouse movement, buttons and wheel, losing the keyboard, and an SDL virtual gamepad that is plugged in, used and pulled out. It compares the controller the game would be given, frame by frame, with what is expected. Twelve deliberate faults in the window's side of this each make it fail, among them counting frames by the window's own calls.
+- **[`tests/test_input.c`](../tests/test_input.c)** runs with the other suites in `tools/test_runtime.py`. It covers every built-in binding, the dead zone, several pads at once and a pad pulled out, the file format with 35 wrong files that must change nothing, the wheel's presses, both ways of steering with exact stick positions, one to four players with the keyboard and the pads on every kind of port (24 more wrong files), and presses shorter than a frame. 89 deliberate faults in `kr_input.c` each make it fail.
+- **[`tools/test_play.py`](../tools/test_play.py)** then checks the path through SDL. It builds the play program around the test scene and stages input on SDL's own event queue: key presses, mouse movement, buttons and wheel, losing the keyboard, and SDL virtual gamepads that are plugged in, used and pulled out, up to three at once for three players. It compares each controller the game would be given, frame by frame, with what is expected. 19 deliberate faults in the window's side of this each make it fail, among them counting frames by the window's own calls, every port reporting as B, and a gamepad taking the highest free number.
 - **[`tools/bindings.py`](../tools/bindings.py)**, the checker that needs no play build, is tested by `tests/test_bindings.py` with the other Python tests.
 - **Stick positions do not depend on the game.** A recompiled program sets the processor's rounding as its own arithmetic needs, often towards zero, and that reaches host code called from it. `kr_input_frame` puts rounding to nearest for itself and restores what it found.
 
-Both ran on Linux with GCC 13 on 15 December 2026, the second under Xvfb with SDL 3.4. **Nobody has yet pressed a real key, moved a real mouse or held a real gamepad on this code**, and it has not run on Windows.
+Both ran on Linux with GCC 13 on 15 December 2026, the second under Xvfb with SDL 3.4.
+
+**On Windows**, the same day, OpenDemolition's build with these bindings ran on an NVIDIA GeForce RTX 5070 Ti under Windows 11, driven by Claude through computer use: keys and mouse movement went in through Windows' own input path and took the game from its intro to a battle on Hoth, where W drove, D turned and moving the mouse turned the car. That run found the short-press fault: the tool taps a key for less than a frame, and before the fix those taps never reached the game. **No person has played on this code yet, and no physical gamepad has been tried.** Nor has a gamepad tap shorter than a frame: SDL's button events carry it, and SDL's virtual gamepads cannot produce one.
 
 ### Staging input yourself
 
@@ -103,11 +131,13 @@ KR_LOG_INPUT=1 KR_PLAY_INPUT="60:+Enter,66:-Enter,120:mx40,130:m+1,140:m-1" kr_p
 | `b+N`, `b-N` | that gamepad's button N, in [SDL's numbering](https://wiki.libsdl.org/SDL3/SDL_GamepadButton) |
 | `aN=V` | its axis N at V, −32768 to 32767 |
 
+Up to eight gamepads can be staged: `P/` before `p`, `b` or `a` names gamepad P, 1 to 8 (`2/p+`, `2/b+0`), and without it the gamepad is the first. Only gamepads are numbered: `2/+J` is refused.
+
 These go through `SDL_PushEvent` and SDL's virtual joystick, so they take the same way in as real ones from the event queue on. The operating system's part, from the device to SDL, is the one thing they do not exercise.
 
 ## Not done yet
 
-- **One controller.** The [controller model](maple.md) answers on port A only. A second player needs it to answer on more ports, and then a way to say which pad is whose.
+- **Two people on one keyboard.** The keyboard plays one port; giving some of its keys to another player needs bindings per port.
 - **No vibration.** The model has no vibration pack, so a gamepad's rumble is never driven.
 - **Analog face buttons, a second stick and the controller's other buttons** (C, Z, D) are not modelled. No standard Dreamcast pad has them.
 - **Changing bindings while the game runs.** A file is read at start-up only.

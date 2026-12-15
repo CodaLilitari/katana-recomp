@@ -1,9 +1,12 @@
-/* Input: bindings from keys, mouse and gamepads to one controller (kr_input.h, docs/input.md).
+/* Input: bindings from keys, mouse and gamepads to the controllers in ports A to D
+ * (kr_input.h, docs/input.md).
  *
  * Every source has a value from 0 to 1 each frame: a key or button is 0 or 1, half a stick
- * axis or a trigger is how far it is pushed. A controller button or half-axis takes the
- * largest value among the sources bound to it, so two things bound to one button never
- * cancel, and any number of gamepads add up to one controller.
+ * axis or a trigger is how far it is pushed. The keyboard and the mouse give their values
+ * to one port, and each gamepad to the port it drives. A controller button or half-axis
+ * takes the largest value among the sources bound to it on that port, so two things bound
+ * to one button never cancel, and any number of gamepads on one port add up to one
+ * controller. One table of bindings serves every port.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -92,6 +95,10 @@ typedef struct {
     float power;                        /* mouse-power: the game turns as the stick to this power */
     float full;                         /* mouse-full: the stick position, 1 to 127, where the game turns its fastest */
     float deadzone;                     /* pad-deadzone: of a stick's travel, 0 to 0.9 */
+    uint8_t players;                    /* players: ports A onwards have a controller, 1 to 4 */
+    uint8_t keyboard;                   /* keyboard: the port the keyboard and the mouse drive */
+    uint8_t pad_count;                  /* pads: how many ports are listed; 0 is auto */
+    uint8_t pad_port[KR_INPUT_PADS];    /* the port each gamepad slot drives; past the list, the last */
 } bindings;
 
 static const struct { const char *name; size_t at; float low, high; } settings[] = {
@@ -134,7 +141,10 @@ static const char defaults[] =
     "mouse-centre = 0.05\n"
     "mouse-power = 1\n"
     "mouse-full = 127\n"
-    "pad-deadzone = 0.15\n";
+    "pad-deadzone = 0.15\n"
+    "players = 1\n"
+    "keyboard = A\n"
+    "pads = auto\n";
 
 static bindings bound;
 static int ready;
@@ -142,13 +152,14 @@ static int ready;
 /* ---- what is happening ---------------------------------------------------------------------------------- */
 
 static uint8_t key_down[256], mouse_down[5];
+static uint8_t key_tapped[256], mouse_tapped[5];  /* went down since the last frame: a tap shorter than a frame still shows */
 static float moved;                     /* mouse counts to the right since the last frame */
 static float owed;                      /* turn: frames of full turning still to give; wheel: where the wheel is */
 static float turned;                    /* of a wheel notch, since the last whole one */
 static unsigned notches[2];             /* wheel notches not yet shown to the game: up, down */
 static unsigned notch_phase[2];         /* 5 4 3: pressed; 2 1: released, so the next notch is a new press */
 static struct {
-    uint8_t present, button[KR_PAD_BUTTONS];
+    uint8_t present, button[KR_PAD_BUTTONS], tapped[KR_PAD_BUTTONS];
     int16_t axis[KR_PAD_AXES];
 } pads[KR_INPUT_PADS];
 
@@ -209,6 +220,62 @@ static int complain(const char *name, unsigned line, const char *what, const cha
 
 static int blank(char ch) { return ch == ' ' || ch == '\t' || ch == '\r'; }
 
+static int port_named(const char *s, size_t n) {            /* A to D, either case, as 0 to 3; -1 otherwise */
+    int ch = n == 1 ? toupper((unsigned char)*s) : 0;
+    return ch >= 'A' && ch <= 'D' ? ch - 'A' : -1;
+}
+
+/* Who drives which port: players, keyboard and pads. Returns 1 with the line taken, 0 with a
+ * message when it is wrong, -1 when the line is not one of these. */
+static int parse_ports(bindings *b, const char *s, size_t key, size_t v, size_t n, const char *name, unsigned line) {
+    while (v < n && blank(s[v])) v++;
+    if (same(s, "players", key)) {
+        if (n - v != 1 || s[v] < '1' || s[v] > '4')
+            return complain(name, line, "players is 1, 2, 3 or 4, not", s + v, n - v);
+        b->players = (uint8_t)(s[v] - '0');
+        return 1;
+    }
+    if (same(s, "keyboard", key)) {
+        if (port_named(s + v, n - v) < 0) return complain(name, line, "keyboard is a port, A to D, not", s + v, n - v);
+        b->keyboard = (uint8_t)port_named(s + v, n - v);
+        return 1;
+    }
+    if (!same(s, "pads", key)) return -1;
+    if (same(s + v, "auto", n - v)) {
+        b->pad_count = 0;
+        return 1;
+    }
+    uint8_t list[KR_INPUT_PADS];
+    unsigned count = 0;
+    while (v < n) {
+        size_t end = v;
+        while (end < n && !blank(s[end])) end++;
+        if (port_named(s + v, end - v) < 0) return complain(name, line, "pads is auto, or ports A to D, not", s + v, end - v);
+        if (count == KR_INPUT_PADS) return complain(name, line, "more than eight gamepads in", s, key);
+        list[count++] = (uint8_t)port_named(s + v, end - v);
+        v = end;
+        while (v < n && blank(s[v])) v++;
+    }
+    if (!count) return complain(name, line, "expected auto or ports for", s, key);
+    memcpy(b->pad_port, list, count);
+    b->pad_count = (uint8_t)count;
+    return 1;
+}
+
+/* Every port the keyboard or a gamepad is sent to has a controller. 0, with a message, if not. */
+static int check_ports(const bindings *b, const char *name) {
+    static const char *const have[KR_INPUT_PORTS] = {"port A", "ports A and B", "ports A, B and C", "ports A to D"};
+    const char *who = NULL;
+    unsigned port = 0;
+    if (b->keyboard >= b->players) who = "keyboard", port = b->keyboard;
+    for (unsigned i = 0; !who && i < b->pad_count; i++)
+        if (b->pad_port[i] >= b->players) who = "pads", port = b->pad_port[i];
+    if (!who) return 1;
+    fprintf(stderr, "katana-recomp: %s: %s names port %c, but players = %u gives controllers to %s only\n",
+            name, who, 'A' + port, (unsigned)b->players, have[b->players - 1]);
+    return 0;
+}
+
 /* One line into b. Returns 0 with a message when it is wrong. */
 static int parse_line(bindings *b, const char *s, size_t n, const char *name, unsigned line) {
     for (size_t i = 0; i < n; i++)
@@ -224,6 +291,8 @@ static int parse_line(bindings *b, const char *s, size_t n, const char *name, un
     if (v == n || s[v] != '=') return complain(name, line, "expected NAME = VALUE", NULL, 0);
     v++;
 
+    int ports = parse_ports(b, s, key, v, n, name, line);
+    if (ports >= 0) return ports;
     if (same(s, "mouse-steer", key)) {
         while (v < n && blank(s[v])) v++;
         for (int i = 0; i < 3; i++)
@@ -287,6 +356,7 @@ static int parse_into(bindings *b, const char *text, const char *name) {
 
 static void release_mouse(void) {
     memset(mouse_down, 0, sizeof mouse_down);
+    memset(mouse_tapped, 0, sizeof mouse_tapped);
     memset(notches, 0, sizeof notches);
     memset(notch_phase, 0, sizeof notch_phase);
     moved = owed = turned = 0.0f;
@@ -294,13 +364,14 @@ static void release_mouse(void) {
 
 static void release(void) {
     memset(key_down, 0, sizeof key_down);
+    memset(key_tapped, 0, sizeof key_tapped);
     release_mouse();
 }
 
 static void ensure(void) {                                   /* the built-in bindings, before the first use */
     if (ready) return;
     memset(&bound, 0, sizeof bound);
-    if (!parse_into(&bound, defaults, "built-in bindings")) abort();
+    if (!parse_into(&bound, defaults, "built-in bindings") || !check_ports(&bound, "built-in bindings")) abort();
     ready = 1;
 }
 
@@ -314,7 +385,7 @@ void kr_input_reset(void) {
 int kr_input_parse(const char *text, const char *name) {
     ensure();
     bindings next = bound;
-    if (!parse_into(&next, text, name)) return 0;
+    if (!parse_into(&next, text, name) || !check_ports(&next, name)) return 0;
     bound = next;
     owed = 0.0f;                                             /* the mouse's steering may mean something else now */
     return 1;
@@ -354,6 +425,10 @@ void kr_input_print(FILE *out) {
     for (size_t i = 0; i < SETTINGS; i++)
         fprintf(out, "%s = %.9g\n", settings[i].name,
                 (double)*(const float *)(const void *)((const char *)&bound + settings[i].at));
+    fprintf(out, "players = %u\nkeyboard = %c\npads =", (unsigned)bound.players, 'A' + bound.keyboard);
+    if (!bound.pad_count) fputs(" auto", out);
+    for (unsigned i = 0; i < bound.pad_count; i++) fprintf(out, " %c", 'A' + bound.pad_port[i]);
+    fputc('\n', out);
 }
 
 /* ---- reports from the front end ------------------------------------------------------------------------- */
@@ -362,12 +437,18 @@ static float clamp(float v, float low, float high) {
     return v < low ? low : v > high ? high : v;
 }
 
+/* A press is held until it is let go, and shows for at least the next frame: a key that went
+ * down and up again between two frames was still pressed. */
 void kr_input_key(unsigned code, int down) {
-    if (code < 256) key_down[code] = down != 0;
+    if (code >= 256) return;
+    key_down[code] = down != 0;
+    if (down) key_tapped[code] = 1;
 }
 
 void kr_input_mouse_button(unsigned button, int down) {
-    if (button >= 1 && button <= 5) mouse_down[button - 1] = down != 0;
+    if (button < 1 || button > 5) return;
+    mouse_down[button - 1] = down != 0;
+    if (down) mouse_tapped[button - 1] = 1;
 }
 
 void kr_input_mouse_motion(float dx, float dy) {
@@ -391,6 +472,7 @@ void kr_input_pad_button(int pad, unsigned button, int down) {
     if (pad < 0 || pad >= KR_INPUT_PADS || button >= KR_PAD_BUTTONS) return;
     pads[pad].present = 1;
     pads[pad].button[button] = down != 0;
+    if (down) pads[pad].tapped[button] = 1;
 }
 
 void kr_input_pad_axis(int pad, unsigned axis, int value) {
@@ -409,6 +491,32 @@ void kr_input_release_all(void) {
 
 void kr_input_release_mouse(void) {
     release_mouse();
+}
+
+int kr_input_players(void) {
+    ensure();
+    return bound.players;
+}
+
+int kr_input_keyboard_port(void) {
+    ensure();
+    return bound.keyboard;
+}
+
+/* pads = auto: with one player every gamepad drives port A with the keyboard; with more,
+ * they drive the ports the keyboard does not, in order. Past the list, the last port listed. */
+static unsigned pad_port(unsigned pad) {
+    if (bound.pad_count) return bound.pad_port[pad < bound.pad_count ? pad : bound.pad_count - 1u];
+    if (bound.players == 1) return bound.keyboard;
+    unsigned rest[KR_INPUT_PORTS], n = 0;
+    for (unsigned port = 0; port < bound.players; port++)
+        if (port != bound.keyboard) rest[n++] = port;
+    return rest[pad < n ? pad : n - 1u];
+}
+
+int kr_input_pad_port(int pad) {
+    ensure();
+    return pad >= 0 && pad < KR_INPUT_PADS ? (int)pad_port((unsigned)pad) : -1;
 }
 
 int kr_input_wants_mouse(void) {
@@ -453,30 +561,36 @@ static uint8_t stick_byte(float v) {
     return (uint8_t)(128 + (int)lrintf(clamp(v, -1.0f, 1.0f) * 127.0f));
 }
 
-void kr_input_frame(kr_input_state *out) {
+void kr_input_ports(kr_input_state out[KR_INPUT_PORTS]) {
     ensure();
-    memset(out, 0, sizeof *out);                             /* padding too, so states compare as bytes */
+    memset(out, 0, KR_INPUT_PORTS * sizeof *out);           /* padding too, so states compare as bytes */
     /* A recompiled program sets the processor's rounding as its own code needs it, often
      * towards zero. What a stick position rounds to must not depend on that. */
     int rounding = fegetround();
     fesetround(FE_TONEAREST);
-    float value[SRC_COUNT] = {0};
+    float value[KR_INPUT_PORTS][SRC_COUNT];
+    memset(value, 0, sizeof value);
+    float *mine = value[bound.keyboard];                     /* the keyboard's and the mouse's port */
 
-    for (unsigned i = 0; i < 256; i++) value[SRC_KEY + i] = key_down[i];
-    for (unsigned i = 0; i < 5; i++) value[SRC_MOUSE + i] = mouse_down[i];
+    for (unsigned i = 0; i < 256; i++) mine[SRC_KEY + i] = key_down[i] | key_tapped[i];
+    for (unsigned i = 0; i < 5; i++) mine[SRC_MOUSE + i] = mouse_down[i] | mouse_tapped[i];
+    memset(key_tapped, 0, sizeof key_tapped);
+    memset(mouse_tapped, 0, sizeof mouse_tapped);
     /* A wheel notch is a press three frames long, with two frames up before the next. */
     for (unsigned way = 0; way < 2; way++) {
         if (!notch_phase[way] && notches[way]) {
             notches[way]--;
             notch_phase[way] = 5;
         }
-        if (notch_phase[way]) value[SRC_MOUSE + 5 + way] = notch_phase[way]-- > 2;
+        if (notch_phase[way]) mine[SRC_MOUSE + 5 + way] = notch_phase[way]-- > 2;
     }
 
     for (unsigned p = 0; p < KR_INPUT_PADS; p++) {
         if (!pads[p].present) continue;
+        float *v = value[pad_port(p)];
         for (unsigned i = 0; i < KR_PAD_BUTTONS; i++)
-            if (pads[p].button[i]) value[SRC_PAD_BUTTON + i] = 1.0f;
+            if (pads[p].button[i] | pads[p].tapped[i]) v[SRC_PAD_BUTTON + i] = 1.0f;
+        memset(pads[p].tapped, 0, sizeof pads[p].tapped);
         float push[10];
         for (unsigned stick = 0; stick < 2; stick++) {
             /* A round dead zone, and the rest of the travel stretched over the whole range. */
@@ -494,25 +608,33 @@ void kr_input_frame(kr_input_state *out) {
         push[8] = clamp((float)pads[p].axis[KR_PAD_LEFT_TRIGGER] / 32767.0f, 0.0f, 1.0f);
         push[9] = clamp((float)pads[p].axis[KR_PAD_RIGHT_TRIGGER] / 32767.0f, 0.0f, 1.0f);
         for (unsigned i = 0; i < 10; i++)
-            if (push[i] > value[SRC_PAD_HALF + i]) value[SRC_PAD_HALF + i] = push[i];
+            if (push[i] > v[SRC_PAD_HALF + i]) v[SRC_PAD_HALF + i] = push[i];
     }
 
-    float held[T_COUNT];
-    for (int t = 0; t < T_COUNT; t++) {
-        held[t] = 0.0f;
-        for (unsigned i = 0; i < bound.count[t]; i++)
-            if (value[bound.source[t][i]] > held[t]) held[t] = value[bound.source[t][i]];
+    float steering = mouse_steering();                       /* once a frame, whatever the ports */
+    for (unsigned port = 0; port < KR_INPUT_PORTS; port++) {
+        float held[T_COUNT];
+        for (int t = 0; t < T_COUNT; t++) {
+            held[t] = 0.0f;
+            for (unsigned i = 0; i < bound.count[t]; i++)
+                if (value[port][bound.source[t][i]] > held[t]) held[t] = value[port][bound.source[t][i]];
+        }
+        kr_input_state *o = &out[port];
+        for (int t = 0; t < T_COUNT; t++)
+            if (targets[t].mask && held[t] >= 0.5f) o->buttons |= targets[t].mask;   /* a stick or trigger: half way */
+        o->x = stick_byte(held[T_STICK_RIGHT] - held[T_STICK_LEFT] + (port == bound.keyboard ? steering : 0.0f));
+        o->y = stick_byte(held[T_STICK_DOWN] - held[T_STICK_UP]);
+        o->left = (uint8_t)lrintf(held[T_LEFT_TRIGGER] * 255.0f);
+        o->right = (uint8_t)lrintf(held[T_RIGHT_TRIGGER] * 255.0f);
+        o->fast = held[T_FAST] >= 0.5f;
     }
-
-    out->buttons = 0;
-    for (int t = 0; t < T_COUNT; t++)
-        if (targets[t].mask && held[t] >= 0.5f) out->buttons |= targets[t].mask;   /* a stick or trigger: half way */
-    out->x = stick_byte(held[T_STICK_RIGHT] - held[T_STICK_LEFT] + mouse_steering());
-    out->y = stick_byte(held[T_STICK_DOWN] - held[T_STICK_UP]);
-    out->left = (uint8_t)lrintf(held[T_LEFT_TRIGGER] * 255.0f);
-    out->right = (uint8_t)lrintf(held[T_RIGHT_TRIGGER] * 255.0f);
-    out->fast = held[T_FAST] >= 0.5f;
     fesetround(rounding);
+}
+
+void kr_input_frame(kr_input_state *out) {
+    kr_input_state all[KR_INPUT_PORTS];
+    kr_input_ports(all);
+    memcpy(out, &all[0], sizeof *out);                       /* the bytes, padding and all */
 }
 
 /* ---- on its own: check bindings files ------------------------------------------------------------------- */

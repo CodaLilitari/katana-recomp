@@ -27,8 +27,10 @@
  *     --probe X,Y            with --shot: list the polygons covering that pixel
  *     --load-address ADDR    where the boot executable goes (default 0x8C010000)
  * KR_MAPLE_SCRIPT (docs/maple.md) still applies and is combined with live input.
- * KR_LOG_INPUT prints the controller the game is given whenever it changes, and KR_PLAY_INPUT
- * stages key presses, mouse movement and a gamepad at given frames (docs/input.md).
+ * The bindings say how many controllers the game is given (players) and which port the
+ * keyboard and each gamepad drive.
+ * KR_LOG_INPUT prints each controller the game is given whenever it changes, and KR_PLAY_INPUT
+ * stages key presses, mouse movement and gamepads at given frames (docs/input.md).
  * KR_LOG_SOUND adds a line a second about the queue to the sound device (docs/play.md).
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
@@ -126,14 +128,16 @@ _Static_assert(SAME(KR_PAD_LEFT_X, SDL_GAMEPAD_AXIS_LEFTX) && SAME(KR_PAD_RIGHT_
 static SDL_Gamepad *pads[KR_INPUT_PADS];
 static int mouse_held;                      /* the window has the pointer: its movement steers, its buttons press */
 static int log_input;
-static kr_input_state last_input = {0, 128, 128, 0, 0, 0};
+static int players = 1;                     /* ports A onwards with a controller */
+static kr_input_state last_input[KR_INPUT_PORTS];
 
 static int same_input(const kr_input_state *a, const kr_input_state *b) {
     return a->buttons == b->buttons && a->x == b->x && a->y == b->y && a->left == b->left &&
            a->right == b->right && a->fast == b->fast;
 }
 
-/* Every gamepad there is drives the one controller, so it does not matter which was found first. */
+/* A gamepad takes the lowest free slot, and the slot says which port it drives. So a pad
+ * pulled out and plugged back in, with the others left as they are, plays for the same port. */
 static void add_pad(SDL_JoystickID id) {
     int slot = -1;
     for (int i = KR_INPUT_PADS - 1; i >= 0; i--) {
@@ -142,7 +146,15 @@ static void add_pad(SDL_JoystickID id) {
     }
     if (slot < 0) return;
     pads[slot] = SDL_OpenGamepad(id);
-    if (pads[slot]) fprintf(stderr, "katana-recomp: gamepad %d: %s\n", slot + 1, SDL_GetGamepadName(pads[slot]));
+    if (pads[slot])
+        fprintf(stderr, "katana-recomp: gamepad %d, port %c: %s\n", slot + 1, 'A' + kr_input_pad_port(slot),
+                SDL_GetGamepadName(pads[slot]));
+}
+
+static int pad_slot(SDL_JoystickID id) {
+    for (int i = 0; i < KR_INPUT_PADS; i++)
+        if (pads[i] && SDL_GetGamepadID(pads[i]) == id) return i;
+    return -1;
 }
 
 static void remove_pad(SDL_JoystickID id) {
@@ -179,10 +191,11 @@ static void hold_mouse(int hold) {
  * the game on the same controller poll. WHAT is +KEY or -KEY (a key by its bindings-file name), m+N or m-N
  * (mouse button N), mxN (the mouse moved N counts right), wN (N wheel notches), f- (the
  * window lost the keyboard), p+ or p- (a gamepad plugged in or pulled out), b+N or b-N
- * (its button N) and aN=V (its axis N at V). */
+ * (its button N) and aN=V (its axis N at V). Up to eight staged gamepads: P/ before p, b
+ * or a names gamepad P, 1 to 8 (2/b+0); without it, gamepad 1. */
 static const char *staged;                  /* what is left of the script */
-static SDL_JoystickID staged_pad;
-static SDL_Joystick *staged_joystick;
+static SDL_JoystickID staged_pad[KR_INPUT_PADS];
+static SDL_Joystick *staged_joystick[KR_INPUT_PADS];
 
 static void staged_error(const char *what) {
     fprintf(stderr, "katana-recomp: KR_PLAY_INPUT: cannot follow \"%s\"\n", what);
@@ -211,6 +224,15 @@ static void play_staged(void) {
         SDL_Event e;
         SDL_zero(e);
         int ok = 1, push = 1;
+        const char *op = what;                  /* a gamepad's part, after any P/ */
+        unsigned p = 0;
+        if (what[0] >= '1' && what[0] <= '0' + KR_INPUT_PADS && what[1] == '/') {
+            p = (unsigned)(what[0] - '1');
+            op = what + 2;
+        }
+        SDL_Joystick **joystick = &staged_joystick[p];
+        /* Keys and the mouse are matched on the whole of what, which cannot begin with a
+         * number, so only a gamepad can be numbered. */
         if ((what[0] == '+' || what[0] == '-') && kr_input_key_named(what + 1) >= 0) {
             e.type = what[0] == '+' ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
             e.key.scancode = (SDL_Scancode)kr_input_key_named(what + 1);
@@ -227,30 +249,30 @@ static void play_staged(void) {
             e.wheel.y = (float)atof(what + 1);
         } else if (!strcmp(what, "f-")) {
             e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
-        } else if (!strcmp(what, "p+") && !staged_joystick) {
+        } else if (!strcmp(op, "p+") && !*joystick) {
             SDL_VirtualJoystickDesc desc;
             SDL_INIT_INTERFACE(&desc);
             desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
             desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
             desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
             desc.name = "katana-recomp staged gamepad";
-            staged_pad = SDL_AttachVirtualJoystick(&desc);
-            staged_joystick = staged_pad ? SDL_OpenJoystick(staged_pad) : NULL;
+            staged_pad[p] = SDL_AttachVirtualJoystick(&desc);
+            *joystick = staged_pad[p] ? SDL_OpenJoystick(staged_pad[p]) : NULL;
             /* Triggers rest at the bottom of their axis, as a real pad's do. */
-            ok = staged_joystick &&
-                 SDL_SetJoystickVirtualAxis(staged_joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_JOYSTICK_AXIS_MIN) &&
-                 SDL_SetJoystickVirtualAxis(staged_joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
+            ok = *joystick &&
+                 SDL_SetJoystickVirtualAxis(*joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_JOYSTICK_AXIS_MIN) &&
+                 SDL_SetJoystickVirtualAxis(*joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
             push = 0;
-        } else if (!strcmp(what, "p-") && staged_joystick) {
-            SDL_CloseJoystick(staged_joystick);
-            ok = SDL_DetachVirtualJoystick(staged_pad);
-            staged_joystick = NULL;
+        } else if (!strcmp(op, "p-") && *joystick) {
+            SDL_CloseJoystick(*joystick);
+            ok = SDL_DetachVirtualJoystick(staged_pad[p]);
+            *joystick = NULL;
             push = 0;
-        } else if (what[0] == 'b' && (what[1] == '+' || what[1] == '-') && staged_joystick) {
-            ok = SDL_SetJoystickVirtualButton(staged_joystick, atoi(what + 2), what[1] == '+');
+        } else if (op[0] == 'b' && (op[1] == '+' || op[1] == '-') && *joystick) {
+            ok = SDL_SetJoystickVirtualButton(*joystick, atoi(op + 2), op[1] == '+');
             push = 0;
-        } else if (what[0] == 'a' && strchr(what, '=') && staged_joystick) {
-            ok = SDL_SetJoystickVirtualAxis(staged_joystick, atoi(what + 1), (Sint16)atoi(strchr(what, '=') + 1));
+        } else if (op[0] == 'a' && strchr(op, '=') && *joystick) {
+            ok = SDL_SetJoystickVirtualAxis(*joystick, atoi(op + 1), (Sint16)atoi(strchr(op, '=') + 1));
             push = 0;
         } else {
             ok = 0;
@@ -317,6 +339,11 @@ static void read_input(void) {
         case SDL_EVENT_GAMEPAD_REMOVED:
             remove_pad(e.gdevice.which);
             break;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            /* Polling below sees only where a button is now; the event keeps a press that
+             * was already over. */
+            if (pad_slot(e.gbutton.which) >= 0) kr_input_pad_button(pad_slot(e.gbutton.which), e.gbutton.button, 1);
+            break;
         }
     }
 
@@ -328,17 +355,24 @@ static void read_input(void) {
             kr_input_pad_axis(i, (unsigned)a, SDL_GetGamepadAxis(pads[i], (SDL_GamepadAxis)a));
     }
 
-    kr_input_state now;
-    kr_input_frame(&now);
-    kr_maple_set_buttons(now.buttons);
-    kr_maple_set_analog(now.x, now.y, now.left, now.right);
-    if (log_input && !same_input(&now, &last_input))
-        fprintf(stderr, "katana-recomp: input: frame %llu buttons %04X stick %02X %02X triggers %02X %02X%s\n",
-                (unsigned long long)virtual_frame(), (unsigned)now.buttons, (unsigned)now.x, (unsigned)now.y,
-                (unsigned)now.left, (unsigned)now.right, now.fast ? " fast" : "");
-    last_input = now;
-    if (now.fast) deadline = 0;                       /* fast-forward held: skip the wait this frame */
-    pace_audio(now.fast);
+    kr_input_state now[KR_INPUT_PORTS];
+    kr_input_ports(now);
+    int fast = 0;
+    for (int port = 0; port < players; port++) {
+        const kr_input_state *s = &now[port];
+        kr_maple_set_port((unsigned)port, s->buttons, s->x, s->y, s->left, s->right);
+        if (log_input && !same_input(s, &last_input[port])) {
+            char which[8] = "";                       /* port A's lines read as they always have */
+            if (port) snprintf(which, sizeof which, " port %c", 'A' + port);
+            fprintf(stderr, "katana-recomp: input: frame %llu%s buttons %04X stick %02X %02X triggers %02X %02X%s\n",
+                    (unsigned long long)virtual_frame(), which, (unsigned)s->buttons, (unsigned)s->x, (unsigned)s->y,
+                    (unsigned)s->left, (unsigned)s->right, s->fast ? " fast" : "");
+        }
+        last_input[port] = *s;
+        fast |= s->fast;                              /* anyone may fast-forward */
+    }
+    if (fast) deadline = 0;                           /* fast-forward held: skip the wait this frame */
+    pace_audio(fast);
 }
 
 /* ---- sound ------------------------------------------------------------------------------------------ */
@@ -507,7 +541,8 @@ static int usage(const char *program) {
             "on a sounding voice over MS milliseconds (0 to 20; default 0, as the game asks).\n"
             "Without --bindings: arrows or WASD are the direction pad, J K U I = A B X Y,\n"
             "Q E = triggers, Enter = Start, Tab = fast forward, and every gamepad plays. A FILE\n"
-            "changes that and can give the mouse a part; --print-bindings shows its form.\n"
+            "changes that, can give the mouse a part and players 2 to 4 their own controllers;\n"
+            "--print-bindings shows its form.\n"
             "Always: F10 = let go of or take the mouse, F11 = full screen, F12 = save the frame,\n"
             "Esc = quit.\n",
             program, program);
@@ -564,6 +599,9 @@ int main(int argc, char **argv) {
     if (!boot || scale < 1 || scale > 8) return usage(argv[0]);
     log_input = getenv("KR_LOG_INPUT") != NULL;
     staged = getenv("KR_PLAY_INPUT");
+    players = kr_input_players();
+    for (int port = 0; port < KR_INPUT_PORTS; port++)
+        last_input[port] = (kr_input_state){0, 128, 128, 0, 0, 0};
 
     SDL_SetMainReady();
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
@@ -596,6 +634,12 @@ int main(int argc, char **argv) {
     hold_mouse(1);
 
     kr_runtime_init();
+    for (int port = 1; port < players; port++) kr_maple_connect((unsigned)port, 1);
+    if (players > 1) {
+        static const char *const ports[] = {"", "A and B", "A, B and C", "A to D"};
+        fprintf(stderr, "katana-recomp: %d controllers, in ports %s; the keyboard and mouse drive port %c\n",
+                players, ports[players - 1], 'A' + kr_input_keyboard_port());
+    }
     FILE *f = fopen(boot, "rb");
     if (!f) { perror(boot); SDL_Quit(); return 1; }
     size_t n = fread(kr_ram + (base & 0x00FFFFFFu), 1, (16u << 20) - (base & 0x00FFFFFFu), f);
