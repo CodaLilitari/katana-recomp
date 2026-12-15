@@ -1,0 +1,78 @@
+/* Input: what the keyboard, the mouse and the gamepads do, as one controller's state.
+ *
+ * Nothing here knows SDL. A front end reports what happened (a key went down, the mouse
+ * moved, a pad's stick is here) and asks once a frame for the controller the game should
+ * see. Which key, mouse button or pad button is which controller button is a table of
+ * bindings: built in, or read from a text file (docs/input.md).
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#ifndef KR_INPUT_H
+#define KR_INPUT_H
+
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct {
+    uint16_t buttons;                 /* Maple mask, active high (docs/maple.md) */
+    uint8_t x, y;                     /* the stick, 128 at rest: 0 is full left or full up */
+    uint8_t left, right;              /* the triggers, 0 released */
+    int fast;                         /* the fast-forward binding is held */
+} kr_input_state;
+
+enum { KR_INPUT_PADS = 8 };           /* gamepads taken at once; all of them drive the one controller */
+
+/* Gamepad buttons and axes, numbered as SDL numbers them. */
+enum {
+    KR_PAD_SOUTH, KR_PAD_EAST, KR_PAD_WEST, KR_PAD_NORTH, KR_PAD_BACK, KR_PAD_GUIDE, KR_PAD_START,
+    KR_PAD_LEFT_STICK, KR_PAD_RIGHT_STICK, KR_PAD_LEFT_SHOULDER, KR_PAD_RIGHT_SHOULDER,
+    KR_PAD_DPAD_UP, KR_PAD_DPAD_DOWN, KR_PAD_DPAD_LEFT, KR_PAD_DPAD_RIGHT, KR_PAD_BUTTONS
+};
+enum {
+    KR_PAD_LEFT_X, KR_PAD_LEFT_Y, KR_PAD_RIGHT_X, KR_PAD_RIGHT_Y,
+    KR_PAD_LEFT_TRIGGER, KR_PAD_RIGHT_TRIGGER, KR_PAD_AXES
+};
+
+/* The play window's own keys, as keyboard usage numbers. They cannot be bound. */
+enum { KR_KEY_ESCAPE = 41, KR_KEY_F10 = 67, KR_KEY_F11 = 68, KR_KEY_F12 = 69 };
+
+/* The built-in bindings, with everything released. */
+void kr_input_reset(void);
+
+/* A bindings file, or the same text from memory, over the bindings in force. A line that
+ * names a button replaces what was bound to it. Returns 0, with a message on stderr that
+ * names the line, and changes nothing, when anything in it is wrong. */
+int kr_input_load(const char *path);
+int kr_input_parse(const char *text, const char *name);
+
+/* The bindings in force, as a file kr_input_load reads back to the same bindings. */
+void kr_input_print(FILE *out);
+
+/* A key's number by the name bindings files use for it, the window's own keys included; -1 if there is none. */
+int kr_input_key_named(const char *name);
+
+/* What happened. A key is its USB keyboard usage number, which is SDL's scancode. A mouse
+ * button is 1 left, 2 middle, 3 right, 4 and 5 the side buttons. Mouse movement is in
+ * counts, right and down positive; a wheel notch is 1 away from the user, -1 towards.
+ * A pad is a slot, 0 to KR_INPUT_PADS - 1; an axis runs -32768 to 32767, a trigger 0 to 32767. */
+void kr_input_key(unsigned code, int down);
+void kr_input_mouse_button(unsigned button, int down);
+void kr_input_mouse_motion(float dx, float dy);
+void kr_input_mouse_wheel(float notches);
+void kr_input_pad_button(int pad, unsigned button, int down);
+void kr_input_pad_axis(int pad, unsigned axis, int value);
+void kr_input_pad_removed(int pad);
+
+/* The window lost the keyboard: every key and mouse button is up, and the mouse's steering is at rest. */
+void kr_input_release_all(void);
+
+/* The window let go of the pointer: the mouse's buttons are up and its steering is at rest; keys stay as they are. */
+void kr_input_release_mouse(void);
+
+/* Once a frame: the controller as it is now. Mouse movement since the last call is used up. */
+void kr_input_frame(kr_input_state *out);
+
+/* Whether the bindings use the mouse at all, so the window should hold the pointer. */
+int kr_input_wants_mouse(void);
+
+#endif

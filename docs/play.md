@@ -1,6 +1,6 @@
 # The play front end
 
-`runtime/play` turns a recompiled program into a window you can play in: frames drawn on the GPU as the game requests them, keyboard and controller input, and the virtual 60 Hz held against the host clock, with the runtime's [mixed sound](#sound) on the default playback device. The headless runner and its traces are unchanged; this is a second front end on the same runtime.
+`runtime/play` turns a recompiled program into a window you can play in: frames drawn on the GPU as the game requests them, [keyboard, mouse and gamepad input](input.md), and the virtual 60 Hz held against the host clock, with the runtime's [mixed sound](#sound) on the default playback device. The headless runner and its traces are unchanged; this is a second front end on the same runtime.
 
 It needs [SDL3](https://www.libsdl.org) (zlib licence) and an OpenGL 3.3 driver. Nothing from SDL or OpenGL is vendored here. SDL3 is the current SDL line; its audio streams and GPU API are what the sound work and a later renderer will build on.
 
@@ -26,11 +26,11 @@ PATH_TO/kr_play ../dc-work/boot/1ST_READ.BIN --disc ../dc-work/tracks
 | J (or Space), K, U, I | A, B, X, Y |
 | Q, E | Left and right triggers |
 | Enter | Start |
-| A game controller, if connected | Buttons, D-pad, left stick and triggers as labelled |
+| Every gamepad connected | Buttons, D-pad, left stick and triggers as labelled |
 | Tab (hold) | Fast forward |
-| F11, F12, Esc | Full screen, save the frame as `katana-frame-NNN.ppm`, quit |
+| F10, F11, F12, Esc | Let go of or take the mouse, full screen, save the frame as `katana-frame-NNN.ppm`, quit |
 
-The bindings are fixed for now. Rebinding and mouse input belong to the game repositories' quality-of-life work.
+That is the built-in table. `--bindings FILE` changes it and can give the mouse a part: buttons, the wheel, and steering. [Keyboard, mouse and gamepads](input.md) has the file format, how the mouse steers and how all of it is checked. A game project keeps the file that suits its game.
 
 ## How it fits the runtime
 
@@ -104,5 +104,5 @@ katana-recomp: sound: started 8 times, dropped late sound 0 times, 18 to 104 ms 
 - **Sound heard on real hardware.** Effects, movie soundtracks, streams and the disc's music are [mixed natively](aica.md#the-mixer), and [the queue to the device](#sound) holds its target against SDL's dummy driver. Nobody has heard it from this build on a real device.
 - **Everything under the library boundary.** This front end runs on the baseline: recompiled libraries over device models. [The design](architecture.md#where-the-implementation-stands-and-the-decision-of-14-december-2026) replaces those family by family; the window, input, pacing and the tile-accelerator translator carry over.
 - **Presentation detail:** frames are shown when rendered rather than when the game flips the display address.
-- **Input:** rebinding, more than one controller, memory-unit saves.
+- **Input:** more than one controller, vibration, memory-unit saves. [Bindings, the mouse and several gamepads on one controller](input.md) are in, tested by staged input, and not yet tried by a person.
 - **A live GPU check on Windows and on hardware drivers.** The measurements above are from Mesa's software renderer.

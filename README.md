@@ -42,7 +42,7 @@ python -B tools/preview.py demo --output ../afterglow.png
 
 ### Draw it on the GPU
 
-`python -B tools/test_play.py` builds the same scene as a [play program](docs/play.md), draws it with the OpenGL renderer and compares the frame with the CPU image above. It needs SDL3 development files and a display (or `xvfb-run`), and reports a skip otherwise.
+`python -B tools/test_play.py` builds the same scene as a [play program](docs/play.md), draws it with the OpenGL renderer and compares the frame with the CPU image above. It then stages key presses, mouse movement and a gamepad on SDL's event queue and checks the controller the game would be given ([keyboard, mouse and gamepads](docs/input.md)). It needs SDL3 development files and a display (or `xvfb-run`), and reports a skip otherwise.
 
 ## Analyze a local image
 
@@ -75,7 +75,7 @@ Use [the headless build guide](docs/headless.md) to build outside a checkout, re
 
 See [graphics tracing](docs/graphics-trace.md) for the SH-4 operand cache RAM map, store-queue destinations and polygon parameter checks. The [texture point reader](docs/texture-points.md) reads direct color, palette, YUV422 and square RGB VQ data from the runtime's VRAM layout. The [preview](docs/preview.md) uses those reads to shade fragments at render time.
 
-Run `python -B tools/test_runtime.py` for nineteen C11 suites, the [Afterglow scene](docs/preview.md#try-it-without-a-disc) and a [disc-free translation and execution test](docs/headless.md#check-the-toolchain-without-a-disc). Use `--cc` to select GCC or Clang by name or full path. The runner builds in a temporary directory. The tests cover [11,464 integer instruction cases](docs/integer-tests.md), [FSCA rounding](docs/fsca.md), the [Maple controller](docs/maple.md), [AICA requests and interrupts](docs/aica.md), [YUV converter and DMA](docs/yuv.md), clock, [GD-ROM command ownership and CD audio timing](docs/gdrom.md), the [native file library and its checker](docs/files.md), interrupt returns and reproducible trace stops. Rebuild generated code after updating the runtime because dispatch now includes a continuation table.
+Run `python -B tools/test_runtime.py` for twenty-one C11 suites, the [Afterglow scene](docs/preview.md#try-it-without-a-disc) and a [disc-free translation and execution test](docs/headless.md#check-the-toolchain-without-a-disc). Use `--cc` to select GCC or Clang by name or full path. The runner builds in a temporary directory. The tests cover [11,464 integer instruction cases](docs/integer-tests.md), [FSCA rounding](docs/fsca.md), the [Maple controller](docs/maple.md), [AICA requests and interrupts](docs/aica.md), [YUV converter and DMA](docs/yuv.md), clock, [GD-ROM command ownership and CD audio timing](docs/gdrom.md), the [native file library and its checker](docs/files.md), interrupt returns and reproducible trace stops. Rebuild generated code after updating the runtime because dispatch now includes a continuation table.
 
 ## No game data, no SDK code
 

@@ -35,8 +35,10 @@ SUITES = {
     "raster": (*CORE, "texture", "sample", "geometry", "material", "raster"),
     "trace": (*CORE, *PREVIEW, "boundary", "calls", "headless"),
     "files": ("disc", "mixer"),
+    "input": (),
 }
 LIBRARIES = {"files": ("files",), "trace": ("files",)}           # from runtime/lib
+PLAY = {"input": ("input",)}                                     # from runtime/play: the parts that need no SDL
 
 
 def check_trace(exe, tmp, env):
@@ -345,7 +347,7 @@ def main():
     parser.add_argument("--cc", default=os.environ.get("CC", "clang" if os.name == "nt" else "cc"))
     args = parser.parse_args()
     flags = ["-std=c11", "-O1", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
-             "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src"]
+             "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src", "-I", ROOT / "runtime/play"]
     if os.name == "nt":
         flags.append("-D_CRT_SECURE_NO_WARNINGS")
     with tempfile.TemporaryDirectory(prefix="kr-tests-") as tmp:
@@ -355,6 +357,7 @@ def main():
             sources = [ROOT / "tests" / f"test_{name.removesuffix('_trace')}.c"]
             sources += [ROOT / "runtime/src" / f"kr_{m}.c" for m in modules]
             sources += [ROOT / "runtime/lib" / f"kr_{m}.c" for m in LIBRARIES.get(name, ())]
+            sources += [ROOT / "runtime/play" / f"kr_{m}.c" for m in PLAY.get(name, ())]
             libs = [] if os.name == "nt" else ["-lm"]
             extra = ["-DKR_TRACE"] if name in ("trace", "maple_trace") else []
             if name == "integer":

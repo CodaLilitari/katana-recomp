@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Check the live renderer without a disc: draw the Afterglow test scene on the GPU and
-compare it with the CPU preview's image (docs/images/afterglow.png).
+compare it with the CPU preview's image (docs/images/afterglow.png). Then check live
+input: stage key presses, mouse movement and a gamepad on SDL's event queue and compare
+the controller the game would be given, frame by frame (docs/input.md).
 
 Needs SDL3 development files, an OpenGL 3.3 driver and a display. On Linux without a
 display it uses xvfb-run when that is installed (Mesa's software renderer is enough).
@@ -10,6 +12,7 @@ SDL3 or a display is missing.
 
 import argparse
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -24,6 +27,76 @@ ROOT = play.ROOT
 REFERENCE = ROOT / "docs/images/afterglow.png"
 TOLERANCE = 8          # per channel, out of 255
 REQUIRED = 0.995       # share of pixels within the tolerance
+
+# What is staged (KR_PLAY_INPUT), an optional bindings file, and the controller that
+# KR_LOG_INPUT must report: frame, buttons, stick X and Y, left and right trigger, fast.
+INPUT_RUNS = (
+    ("keys and a gamepad on the built-in bindings", None,
+     "5:+W,8:-W,10:+J,10:+D,12:-J,12:-D,14:p+,18:b+0,20:b-0,22:a0=32767,24:a0=0,24:a1=-32768,26:a1=0,"
+     "26:a5=32767,28:a5=-32768,30:b+11,30:b+6,31:b-11,31:b-6,33:b+1,34:p-,36:+Q,36:+Tab,38:f-,40:+Enter,41:-Enter",
+     ((5, 0x0010, 0x80, 0x80, 0, 0, 0), (8, 0, 0x80, 0x80, 0, 0, 0), (10, 0x0084, 0x80, 0x80, 0, 0, 0),
+      (12, 0, 0x80, 0x80, 0, 0, 0), (18, 0x0004, 0x80, 0x80, 0, 0, 0), (20, 0, 0x80, 0x80, 0, 0, 0),
+      (22, 0, 0xFF, 0x80, 0, 0, 0), (24, 0, 0x80, 0x00, 0, 0, 0), (26, 0, 0x80, 0x80, 0, 0xFF, 0),
+      (28, 0, 0x80, 0x80, 0, 0, 0), (30, 0x0018, 0x80, 0x80, 0, 0, 0), (31, 0, 0x80, 0x80, 0, 0, 0),
+      (33, 0x0002, 0x80, 0x80, 0, 0, 0), (34, 0, 0x80, 0x80, 0, 0, 0),     # pulled out with a button held
+      (36, 0, 0x80, 0x80, 0xFF, 0, 1), (38, 0, 0x80, 0x80, 0, 0, 0),        # the window lost the keyboard
+      (40, 0x0008, 0x80, 0x80, 0, 0, 0), (41, 0, 0x80, 0x80, 0, 0, 0))),
+    ("the mouse on bindings that use it",
+     "right-trigger = mouse:left key:E\nleft-trigger = mouse:right\nb = mouse:wheel-up\ny = mouse:wheel-down\n"
+     "a = key:LShift\nmouse-steer = turn\nmouse-turn = 12\n",
+     "5:mx6,8:mx-30,14:m+1,16:m-1,18:m+3,18:+LShift,19:m-3,19:-LShift,19:+J,21:w1,30:w-2,"
+     "44:+W,45:+F10,46:-W,47:mx6,47:m+1,48:m-1,50:m+1,51:m-1,53:mx12,55:m+1,56:f-,58:mx-12,60:m-1",
+     ((5, 0, 0xC0, 0x80, 0, 0, 0), (6, 0, 0x80, 0x80, 0, 0, 0),
+      (8, 0, 0x00, 0x80, 0, 0, 0), (10, 0, 0x40, 0x80, 0, 0, 0), (11, 0, 0x80, 0x80, 0, 0, 0),   # owed over three frames
+      (14, 0, 0x80, 0x80, 0, 0xFF, 0), (16, 0, 0x80, 0x80, 0, 0, 0),
+      (18, 0x0004, 0x80, 0x80, 0xFF, 0, 0), (19, 0, 0x80, 0x80, 0, 0, 0),   # J is no longer A
+      (21, 0x0002, 0x80, 0x80, 0, 0, 0), (24, 0, 0x80, 0x80, 0, 0, 0),      # a notch: three frames
+      (30, 0x0200, 0x80, 0x80, 0, 0, 0), (33, 0, 0x80, 0x80, 0, 0, 0),
+      (35, 0x0200, 0x80, 0x80, 0, 0, 0), (38, 0, 0x80, 0x80, 0, 0, 0),
+      (44, 0x0010, 0x80, 0x80, 0, 0, 0), (46, 0, 0x80, 0x80, 0, 0, 0),      # a key held over F10 stays held
+      # F10 lets the pointer go: movement is not steering, and the click that takes it back is not a press.
+      (50, 0, 0x80, 0x80, 0, 0xFF, 0), (51, 0, 0x80, 0x80, 0, 0, 0),
+      (53, 0, 0xFF, 0x80, 0, 0, 0), (54, 0, 0x80, 0x80, 0, 0, 0),
+      (55, 0, 0x80, 0x80, 0, 0xFF, 0), (56, 0, 0x80, 0x80, 0, 0, 0),        # the window lost the keyboard
+      (58, 0, 0x00, 0x80, 0, 0, 0), (59, 0, 0x80, 0x80, 0, 0, 0))),
+)
+INPUT_LINE = re.compile(r"katana-recomp: input: frame (\d+) buttons ([0-9A-F]{4}) stick ([0-9A-F]{2}) ([0-9A-F]{2}) "
+                        r"triggers ([0-9A-F]{2}) ([0-9A-F]{2})( fast)?$", re.M)
+
+
+def check_input(run, exe, boot, tmp, env):
+    """Run the play build with staged input. Returns what is wrong, or None."""
+    for name, bindings, staged, expected in INPUT_RUNS:
+        command = [*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "70"]
+        if bindings:
+            (tmp / "bindings.txt").write_text(bindings, encoding="ascii")
+            command += ["--bindings", tmp / "bindings.txt"]
+        result = subprocess.run(command, cwd=tmp, env={**env, "KR_LOG_INPUT": "1", "KR_PLAY_INPUT": staged},
+                                capture_output=True, text=True, timeout=120)
+        log = result.stdout + result.stderr                  # xvfb-run sends both the same way
+        got = tuple((int(m[1]), int(m[2], 16), int(m[3], 16), int(m[4], 16), int(m[5], 16), int(m[6], 16), int(bool(m[7])))
+                    for m in INPUT_LINE.finditer(log))
+        if result.returncode or got != expected or "70 frames" not in log:
+            wrong = next((f"report {i + 1}: expected {e}, got {g}" for i, (e, g) in enumerate(zip(expected, got)) if e != g),
+                         f"{len(got)} reports, expected {len(expected)}")
+            return f"{name}: status {result.returncode}, {wrong}\n{log}"
+    # A bindings file with something wrong in it is refused before a window opens, and says where.
+    (tmp / "bindings.txt").write_text("a = key:J\nb = key:Escape\n", encoding="ascii")
+    result = subprocess.run([exe, boot, "--bindings", tmp / "bindings.txt"], cwd=tmp, env=env,
+                            capture_output=True, text=True, timeout=60)
+    if result.returncode != 2 or "bindings.txt:2: the window keeps this key for itself" not in result.stderr:
+        return f"a wrong bindings file: status {result.returncode}\n{result.stderr}"
+    # --print-bindings needs no window either, and what it prints reads back to itself.
+    (tmp / "bindings.txt").write_text("a = key:LShift\nmouse-steer = wheel\n", encoding="ascii")
+    first = subprocess.run([exe, "--bindings", tmp / "bindings.txt", "--print-bindings"], cwd=tmp, env=env,
+                           capture_output=True, text=True, timeout=60)
+    (tmp / "printed.txt").write_text(first.stdout, encoding="ascii")
+    again = subprocess.run([exe, "--bindings", tmp / "printed.txt", "--print-bindings"], cwd=tmp, env=env,
+                           capture_output=True, text=True, timeout=60)
+    if (first.returncode or again.returncode or first.stdout != again.stdout
+            or "a = key:LShift\n" not in first.stdout or "mouse-steer = wheel\n" not in first.stdout):
+        return f"--print-bindings: status {first.returncode} and {again.returncode}\n{first.stdout}{first.stderr}"
+    return None
 
 
 def read_png(path):
@@ -140,11 +213,16 @@ def main(argv=None):
         share, worst = compare(read_png(REFERENCE), read_ppm(frame))
         if args.keep:
             shutil.copy2(frame, args.keep / "frame.ppm")
+        wrong_input = check_input(wrapper, exe, boot, tmp, env)
     print(f"{share:.4%} of pixels within {TOLERANCE}/255 of the CPU preview (largest difference {worst})")
     if share < REQUIRED:
         print(f"expected at least {REQUIRED:.1%}", file=sys.stderr)
         return 1
     print("Live renderer test passed")
+    if wrong_input:
+        print(wrong_input, file=sys.stderr)
+        return 1
+    print(f"Live input test passed ({len(INPUT_RUNS)} staged runs)")
     return 0
 
 

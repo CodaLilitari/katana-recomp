@@ -77,7 +77,8 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 
 ## Phase 6: platform features
 
-- Keyboard and mouse as first-class input, with rebinding (fixed keyboard and controller bindings exist in the [play front end](play.md))
+- [x] [Keyboard, mouse and gamepads](input.md) through a table of bindings: a built-in one, a file per game, mouse buttons, wheel and steering, every gamepad on the one controller. Checked by staged input on Linux; not yet tried by a person, and not on Windows
+- [ ] More than one controller (the [controller model](maple.md) answers on port A only), vibration, changing bindings while the game runs
 - Texture dump and replacement by hash (HD texture packs)
 - Resolution (an internal scale factor exists), widescreen and frame-pacing hooks
 - Netcode support: GGPO integration, state hashing, a relay for players behind NAT

@@ -1,6 +1,6 @@
-/* Play: a window with live frames, keyboard and controller input, paced to real time.
+/* Play: a window with live frames, keyboard, mouse and gamepad input, paced to real time.
  *
- *     kr_play 1ST_READ.BIN --disc TRACKS [--scale N] [--fullscreen]
+ *     kr_play 1ST_READ.BIN --disc TRACKS [--bindings FILE] [--scale N] [--fullscreen]
  *
  * The recompiled program runs on this thread. The runtime calls back at every vertical
  * blank (read input, show the frame, wait for the next 1/60 s) and at every render
@@ -14,6 +14,9 @@
  *                            the music is silent
  *     --ramp MS              level and pan changes on a sounding voice arrive over MS
  *                            milliseconds (0 to 20, default 0: at once, as the game asks)
+ *     --bindings FILE        which key, mouse button and pad control is which controller
+ *                            button, over the built-in ones (docs/input.md; repeatable)
+ *     --print-bindings       print the bindings in force, in a bindings file's form, and stop
  *
  * Options for tests and measurements:
  *     --no-vsync             do not wait for the display when showing a frame
@@ -24,6 +27,8 @@
  *     --probe X,Y            with --shot: list the polygons covering that pixel
  *     --load-address ADDR    where the boot executable goes (default 0x8C010000)
  * KR_MAPLE_SCRIPT (docs/maple.md) still applies and is combined with live input.
+ * KR_LOG_INPUT prints the controller the game is given whenever it changes, and KR_PLAY_INPUT
+ * stages key presses, mouse movement and a gamepad at given frames (docs/input.md).
  * KR_LOG_SOUND adds a line a second about the queue to the sound device (docs/play.md).
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
@@ -36,6 +41,7 @@
 #include "kr/kr_maple.h"
 #include "kr/kr_mixer.h"
 #include "kr_gl.h"
+#include "kr_input.h"
 #include "kr_host.h"
 
 #include <stdio.h>
@@ -49,17 +55,10 @@ void kr_disc_cdda(const char *dir);
 uint32_t kr_disc_read(uint32_t lba, uint32_t count, uint8_t *dst);
 void kr_call(kr_ctx *c, uint32_t target);
 
-/* Maple controller buttons, active high (docs/maple.md). */
-enum {
-    BTN_B = 0x0002, BTN_A = 0x0004, BTN_START = 0x0008, BTN_UP = 0x0010, BTN_DOWN = 0x0020,
-    BTN_LEFT = 0x0040, BTN_RIGHT = 0x0080, BTN_Y = 0x0200, BTN_X = 0x0400
-};
-
 #define MAX_SHOTS 32
 
 static kr_ctx ctx;
 static SDL_Window *window;
-static SDL_Gamepad *pad;
 static int unthrottled, fullscreen, vsync = 1, mute;
 static unsigned ramp_frames;
 static SDL_AudioStream *audio;
@@ -110,25 +109,165 @@ static int save_ppm(const char *path) {
 
 /* ---- input -------------------------------------------------------------------------------------------- */
 
-static uint8_t axis_byte(int value) {       /* -32768..32767 to 0..255 with 128 at rest */
-    int v = (value + 32768) >> 8;
-    return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+/* kr_input.h numbers keys, pad buttons and pad axes as SDL does, so they pass straight through. */
+#define SAME(ours, sdl) ((int)(ours) == (int)(sdl))
+_Static_assert(SAME(KR_KEY_ESCAPE, SDL_SCANCODE_ESCAPE) && SAME(KR_KEY_F10, SDL_SCANCODE_F10) &&
+               SAME(KR_KEY_F11, SDL_SCANCODE_F11) && SAME(KR_KEY_F12, SDL_SCANCODE_F12), "key numbers");
+_Static_assert(SAME(KR_PAD_SOUTH, SDL_GAMEPAD_BUTTON_SOUTH) && SAME(KR_PAD_NORTH, SDL_GAMEPAD_BUTTON_NORTH) &&
+               SAME(KR_PAD_START, SDL_GAMEPAD_BUTTON_START) &&
+               SAME(KR_PAD_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) &&
+               SAME(KR_PAD_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_UP) &&
+               SAME(KR_PAD_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT), "pad button numbers");
+_Static_assert(SAME(KR_PAD_LEFT_X, SDL_GAMEPAD_AXIS_LEFTX) && SAME(KR_PAD_RIGHT_Y, SDL_GAMEPAD_AXIS_RIGHTY) &&
+               SAME(KR_PAD_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) &&
+               SAME(KR_PAD_RIGHT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), "pad axis numbers");
+#undef SAME
+
+static SDL_Gamepad *pads[KR_INPUT_PADS];
+static int mouse_held;                      /* the window has the pointer: its movement steers, its buttons press */
+static int log_input;
+static kr_input_state last_input = {0, 128, 128, 0, 0, 0};
+
+static int same_input(const kr_input_state *a, const kr_input_state *b) {
+    return a->buttons == b->buttons && a->x == b->x && a->y == b->y && a->left == b->left &&
+           a->right == b->right && a->fast == b->fast;
 }
 
-static void open_pad(void) {
-    if (pad) return;
+/* Every gamepad there is drives the one controller, so it does not matter which was found first. */
+static void add_pad(SDL_JoystickID id) {
+    int slot = -1;
+    for (int i = KR_INPUT_PADS - 1; i >= 0; i--) {
+        if (pads[i] && SDL_GetGamepadID(pads[i]) == id) return;
+        if (!pads[i]) slot = i;
+    }
+    if (slot < 0) return;
+    pads[slot] = SDL_OpenGamepad(id);
+    if (pads[slot]) fprintf(stderr, "katana-recomp: gamepad %d: %s\n", slot + 1, SDL_GetGamepadName(pads[slot]));
+}
+
+static void remove_pad(SDL_JoystickID id) {
+    for (int i = 0; i < KR_INPUT_PADS; i++)
+        if (pads[i] && SDL_GetGamepadID(pads[i]) == id) {
+            fprintf(stderr, "katana-recomp: gamepad %d removed\n", i + 1);
+            SDL_CloseGamepad(pads[i]);
+            pads[i] = NULL;
+            kr_input_pad_removed(i);
+        }
+}
+
+static void open_pads(void) {
     int count = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&count);
-    for (int i = 0; ids && !pad && i < count; i++) pad = SDL_OpenGamepad(ids[i]);
+    for (int i = 0; ids && i < count; i++) add_pad(ids[i]);
     SDL_free(ids);
-    if (pad) fprintf(stderr, "katana-recomp: controller: %s\n", SDL_GetGamepadName(pad));
+}
+
+/* Take or let go of the pointer. Only bindings that use the mouse take it at all. */
+static void hold_mouse(int hold) {
+    hold = hold && kr_input_wants_mouse();
+    if (hold == mouse_held) return;
+    mouse_held = hold;
+    if (!SDL_SetWindowRelativeMouseMode(window, hold) && hold)
+        fprintf(stderr, "katana-recomp: the pointer cannot be held in the window: %s\n", SDL_GetError());
+    if (!hold) kr_input_release_mouse();       /* keys held meanwhile stay held */
+}
+
+/* KR_PLAY_INPUT: things a person would do, at given frames, put on SDL's own queue so that
+ * they take the same way in as the real ones (docs/input.md). FRAME:WHAT, comma-separated,
+ * frames not decreasing. A frame is numbered as KR_MAPLE_SCRIPT numbers it, the virtual
+ * clock over the frame length, so an event and a script entry with the same number reach
+ * the game on the same controller poll. WHAT is +KEY or -KEY (a key by its bindings-file name), m+N or m-N
+ * (mouse button N), mxN (the mouse moved N counts right), wN (N wheel notches), f- (the
+ * window lost the keyboard), p+ or p- (a gamepad plugged in or pulled out), b+N or b-N
+ * (its button N) and aN=V (its axis N at V). */
+static const char *staged;                  /* what is left of the script */
+static SDL_JoystickID staged_pad;
+static SDL_Joystick *staged_joystick;
+
+static void staged_error(const char *what) {
+    fprintf(stderr, "katana-recomp: KR_PLAY_INPUT: cannot follow \"%s\"\n", what);
+    finish(2);
+}
+
+/* The frame the game's next controller poll counts as: the runtime calls the vertical-blank
+ * hook at line 480 of a frame, just before that frame's poll. */
+static uint64_t virtual_frame(void) {
+    return kr_cycles / KR_FRAME_CYCLES;
+}
+
+static void play_staged(void) {
+    while (staged && *staged) {
+        char *end;
+        unsigned long long at = strtoull(staged, &end, 10);
+        if (end == staged || *end != ':') staged_error(staged);
+        if (at > virtual_frame()) return;
+        char what[40];
+        size_t n = strcspn(end + 1, ",");
+        if (!n || n >= sizeof what) staged_error(staged);
+        memcpy(what, end + 1, n);
+        what[n] = 0;
+        staged = end + 1 + n + (end[1 + n] == ',');
+
+        SDL_Event e;
+        SDL_zero(e);
+        int ok = 1, push = 1;
+        if ((what[0] == '+' || what[0] == '-') && kr_input_key_named(what + 1) >= 0) {
+            e.type = what[0] == '+' ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+            e.key.scancode = (SDL_Scancode)kr_input_key_named(what + 1);
+            e.key.down = what[0] == '+';
+        } else if (what[0] == 'm' && (what[1] == '+' || what[1] == '-')) {
+            e.type = what[1] == '+' ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+            e.button.button = (Uint8)atoi(what + 2);
+            e.button.down = what[1] == '+';
+        } else if (what[0] == 'm' && what[1] == 'x') {
+            e.type = SDL_EVENT_MOUSE_MOTION;
+            e.motion.xrel = (float)atof(what + 2);
+        } else if (what[0] == 'w') {
+            e.type = SDL_EVENT_MOUSE_WHEEL;
+            e.wheel.y = (float)atof(what + 1);
+        } else if (!strcmp(what, "f-")) {
+            e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+        } else if (!strcmp(what, "p+") && !staged_joystick) {
+            SDL_VirtualJoystickDesc desc;
+            SDL_INIT_INTERFACE(&desc);
+            desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+            desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+            desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+            desc.name = "katana-recomp staged gamepad";
+            staged_pad = SDL_AttachVirtualJoystick(&desc);
+            staged_joystick = staged_pad ? SDL_OpenJoystick(staged_pad) : NULL;
+            /* Triggers rest at the bottom of their axis, as a real pad's do. */
+            ok = staged_joystick &&
+                 SDL_SetJoystickVirtualAxis(staged_joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_JOYSTICK_AXIS_MIN) &&
+                 SDL_SetJoystickVirtualAxis(staged_joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
+            push = 0;
+        } else if (!strcmp(what, "p-") && staged_joystick) {
+            SDL_CloseJoystick(staged_joystick);
+            ok = SDL_DetachVirtualJoystick(staged_pad);
+            staged_joystick = NULL;
+            push = 0;
+        } else if (what[0] == 'b' && (what[1] == '+' || what[1] == '-') && staged_joystick) {
+            ok = SDL_SetJoystickVirtualButton(staged_joystick, atoi(what + 2), what[1] == '+');
+            push = 0;
+        } else if (what[0] == 'a' && strchr(what, '=') && staged_joystick) {
+            ok = SDL_SetJoystickVirtualAxis(staged_joystick, atoi(what + 1), (Sint16)atoi(strchr(what, '=') + 1));
+            push = 0;
+        } else {
+            ok = 0;
+        }
+        if (ok && push) {
+            e.common.timestamp = SDL_GetTicksNS();
+            ok = SDL_PushEvent(&e);
+        }
+        if (!ok) staged_error(what);
+    }
 }
 
 static void pace_audio(int fast);
 
 static void read_input(void) {
     SDL_Event e;
-    int fast = 0;
+    play_staged();
     while (SDL_PollEvent(&e)) {
         switch (e.type) {
         case SDL_EVENT_QUIT:
@@ -136,75 +275,70 @@ static void read_input(void) {
             break;
         case SDL_EVENT_KEY_DOWN:
             if (e.key.repeat) break;
-            if (e.key.key == SDLK_ESCAPE) finish(0);
-            if (e.key.key == SDLK_F11) {
+            if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
+                finish(0);
+            } else if (e.key.scancode == SDL_SCANCODE_F10) {
+                hold_mouse(!mouse_held);
+            } else if (e.key.scancode == SDL_SCANCODE_F11) {
                 fullscreen = !fullscreen;
                 SDL_SetWindowFullscreen(window, fullscreen);
-            }
-            if (e.key.key == SDLK_F12) {
+            } else if (e.key.scancode == SDL_SCANCODE_F12) {
                 char name[64];
                 snprintf(name, sizeof name, "katana-frame-%03u.ppm", ++manual_shots);
                 if (save_ppm(name)) fprintf(stderr, "katana-recomp: saved %s\n", name);
+            } else {
+                kr_input_key((unsigned)e.key.scancode, 1);
             }
+            break;
+        case SDL_EVENT_KEY_UP:
+            kr_input_key((unsigned)e.key.scancode, 0);
+            break;
+        case SDL_EVENT_MOUSE_MOTION:
+            if (mouse_held) kr_input_mouse_motion(e.motion.xrel, e.motion.yrel);
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            /* A click on a window that let the pointer go takes it back, and is not a press. */
+            if (mouse_held) kr_input_mouse_button(e.button.button, 1);
+            else hold_mouse(1);
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            kr_input_mouse_button(e.button.button, 0);
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            if (mouse_held)
+                kr_input_mouse_wheel(e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y);
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            kr_input_release_all();                   /* no key-up comes for a key let go elsewhere */
             break;
         case SDL_EVENT_GAMEPAD_ADDED:
-            open_pad();
+            add_pad(e.gdevice.which);
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
-            if (pad && e.gdevice.which == SDL_GetGamepadID(pad)) {
-                SDL_CloseGamepad(pad);
-                pad = NULL;
-                open_pad();
-            }
+            remove_pad(e.gdevice.which);
             break;
         }
     }
 
-    /* Keyboard: arrows or WASD steer, J K U I are A B X Y, Q and E the triggers. */
-    const bool *key = SDL_GetKeyboardState(NULL);
-    unsigned buttons = 0;
-    int left = 0, right = 0;
-    if (key[SDL_SCANCODE_UP] || key[SDL_SCANCODE_W]) buttons |= BTN_UP;
-    if (key[SDL_SCANCODE_DOWN] || key[SDL_SCANCODE_S]) buttons |= BTN_DOWN;
-    if (key[SDL_SCANCODE_LEFT] || key[SDL_SCANCODE_A]) buttons |= BTN_LEFT;
-    if (key[SDL_SCANCODE_RIGHT] || key[SDL_SCANCODE_D]) buttons |= BTN_RIGHT;
-    if (key[SDL_SCANCODE_J] || key[SDL_SCANCODE_SPACE]) buttons |= BTN_A;
-    if (key[SDL_SCANCODE_K]) buttons |= BTN_B;
-    if (key[SDL_SCANCODE_U]) buttons |= BTN_X;
-    if (key[SDL_SCANCODE_I]) buttons |= BTN_Y;
-    if (key[SDL_SCANCODE_RETURN]) buttons |= BTN_START;
-    if (key[SDL_SCANCODE_Q]) left = 255;
-    if (key[SDL_SCANCODE_E]) right = 255;
-    if (key[SDL_SCANCODE_TAB]) fast = 1;
-
-    uint8_t x = 128, y = 128;
-    if (pad) {
-        /* SDL names face buttons by position. The Dreamcast pad has A at the bottom,
-         * B on the right, X on the left and Y at the top. */
-        static const struct { SDL_GamepadButton from; unsigned to; } map[] = {
-            {SDL_GAMEPAD_BUTTON_SOUTH, BTN_A}, {SDL_GAMEPAD_BUTTON_EAST, BTN_B},
-            {SDL_GAMEPAD_BUTTON_WEST, BTN_X}, {SDL_GAMEPAD_BUTTON_NORTH, BTN_Y},
-            {SDL_GAMEPAD_BUTTON_START, BTN_START},
-            {SDL_GAMEPAD_BUTTON_DPAD_UP, BTN_UP}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, BTN_DOWN},
-            {SDL_GAMEPAD_BUTTON_DPAD_LEFT, BTN_LEFT}, {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, BTN_RIGHT},
-        };
-        for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++)
-            if (SDL_GetGamepadButton(pad, map[i].from)) buttons |= map[i].to;
-        int sx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
-        int sy = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
-        if (sx > -6000 && sx < 6000) sx = 0;          /* dead zone */
-        if (sy > -6000 && sy < 6000) sy = 0;
-        x = axis_byte(sx);
-        y = axis_byte(sy);
-        int lt = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) >> 7;
-        int rt = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) >> 7;
-        if (lt > left) left = lt > 255 ? 255 : lt;
-        if (rt > right) right = rt > 255 ? 255 : rt;
+    for (int i = 0; i < KR_INPUT_PADS; i++) {
+        if (!pads[i]) continue;
+        for (int b = 0; b < KR_PAD_BUTTONS; b++)
+            kr_input_pad_button(i, (unsigned)b, SDL_GetGamepadButton(pads[i], (SDL_GamepadButton)b));
+        for (int a = 0; a < KR_PAD_AXES; a++)
+            kr_input_pad_axis(i, (unsigned)a, SDL_GetGamepadAxis(pads[i], (SDL_GamepadAxis)a));
     }
-    kr_maple_set_buttons((uint16_t)buttons);
-    kr_maple_set_analog(x, y, (uint8_t)left, (uint8_t)right);
-    if (fast) deadline = 0;                           /* Tab held: skip the wait this frame */
-    pace_audio(fast);
+
+    kr_input_state now;
+    kr_input_frame(&now);
+    kr_maple_set_buttons(now.buttons);
+    kr_maple_set_analog(now.x, now.y, now.left, now.right);
+    if (log_input && !same_input(&now, &last_input))
+        fprintf(stderr, "katana-recomp: input: frame %llu buttons %04X stick %02X %02X triggers %02X %02X%s\n",
+                (unsigned long long)virtual_frame(), (unsigned)now.buttons, (unsigned)now.x, (unsigned)now.y,
+                (unsigned)now.left, (unsigned)now.right, now.fast ? " fast" : "");
+    last_input = now;
+    if (now.fast) deadline = 0;                       /* fast-forward held: skip the wait this frame */
+    pace_audio(now.fast);
 }
 
 /* ---- sound ------------------------------------------------------------------------------------------ */
@@ -363,16 +497,20 @@ static void *load_gl(const char *name) {
 
 static int usage(const char *program) {
     fprintf(stderr,
-            "usage: %s 1ST_READ.BIN --disc TRACKS [--cdda AUDIO] [--ramp MS] [--scale N]\n"
-            "       [--fullscreen] [--no-vsync] [--mute] [--unthrottled] [--frames N]\n"
+            "usage: %s 1ST_READ.BIN --disc TRACKS [--cdda AUDIO] [--ramp MS] [--bindings FILE]\n"
+            "       [--scale N] [--fullscreen] [--no-vsync] [--mute] [--unthrottled] [--frames N]\n"
             "       [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
+            "       %s [--bindings FILE] --print-bindings\n"
             "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
             "AUDIO holds the disc's music as written by tools/dcdisc.py audio (default: KR_CDDA,\n"
             "then TRACKS). Without it the music is silent. --ramp softens level and pan changes\n"
             "on a sounding voice over MS milliseconds (0 to 20; default 0, as the game asks).\n"
-            "Keys: arrows or WASD steer, J K U I = A B X Y, Q E = triggers, Enter = Start,\n"
-            "      Tab = fast forward, F11 = full screen, F12 = save the frame, Esc = quit.\n",
-            program);
+            "Without --bindings: arrows or WASD are the direction pad, J K U I = A B X Y,\n"
+            "Q E = triggers, Enter = Start, Tab = fast forward, and every gamepad plays. A FILE\n"
+            "changes that and can give the mouse a part; --print-bindings shows its form.\n"
+            "Always: F10 = let go of or take the mouse, F11 = full screen, F12 = save the frame,\n"
+            "Esc = quit.\n",
+            program, program);
     return 2;
 }
 
@@ -380,12 +518,18 @@ int main(int argc, char **argv) {
     const char *boot = NULL, *disc = getenv("KR_DISC");
     uint32_t base = 0x8C010000u;
     unsigned scale = 2;
+    int print_bindings = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--fullscreen")) fullscreen = 1;
         else if (!strcmp(a, "--unthrottled")) unthrottled = 1;
         else if (!strcmp(a, "--no-vsync")) vsync = 0;
         else if (!strcmp(a, "--mute")) mute = 1;
+        else if (!strcmp(a, "--print-bindings")) print_bindings = 1;
+        else if (!strcmp(a, "--bindings") && value) {
+            if (!kr_input_load(value)) return 2;         /* it has said what is wrong, and where */
+            i++;
+        }
         else if (!strcmp(a, "--disc") && value) { disc = value; i++; }
         else if (!strcmp(a, "--cdda") && value) { kr_disc_cdda(value); i++; }
         else if (!strcmp(a, "--ramp") && value) {
@@ -413,7 +557,13 @@ int main(int argc, char **argv) {
         else if (a[0] == '-' || boot) return usage(argv[0]);
         else boot = a;
     }
+    if (print_bindings) {
+        kr_input_print(stdout);
+        return 0;
+    }
     if (!boot || scale < 1 || scale > 8) return usage(argv[0]);
+    log_input = getenv("KR_LOG_INPUT") != NULL;
+    staged = getenv("KR_PLAY_INPUT");
 
     SDL_SetMainReady();
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
@@ -442,7 +592,8 @@ int main(int argc, char **argv) {
         SDL_Quit();
         return 1;
     }
-    open_pad();
+    open_pads();
+    hold_mouse(1);
 
     kr_runtime_init();
     FILE *f = fopen(boot, "rb");
