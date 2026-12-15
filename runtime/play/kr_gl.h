@@ -38,6 +38,11 @@ void kr_gl_present(int window_width, int window_height);
 void kr_gl_size(unsigned *width, unsigned *height);
 int kr_gl_read_rgb(uint8_t *rgb);
 
+/* The kr_host frame_read hook: the game is about to read video memory from lo to hi, where a
+ * render was drawn. Writes the frame drawn there, at the tile grid's size and in the frame
+ * buffer's write format, as the console's renderer would have. */
+void kr_gl_frame_read(uint32_t lo, uint32_t hi);
+
 /* Diagnostic: while set, every render request lists on standard error the polygons that
  * cover internal-frame pixel (x, y) at scale 1, in drawing order, with their state
  * words. Negative coordinates turn it off. */

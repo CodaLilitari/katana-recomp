@@ -34,6 +34,34 @@ uint64_t kr_next_event;
 static const kr_host *host;
 void kr_host_attach(const kr_host *h) { host = h; }
 
+/* Video memory the front end wants to hear about before the game reads it (kr_host.h). */
+static struct { uint32_t lo, hi; } watched[4];
+static unsigned watch_count;
+
+void kr_host_watch_vram(uint32_t lo, uint32_t hi) {
+    if (lo >= hi) return;
+    unsigned n = 0;
+    for (unsigned i = 0; i < watch_count; i++)
+        if (watched[i].hi <= lo || watched[i].lo >= hi) watched[n++] = watched[i];
+    if (n == 4) {
+        memmove(watched, watched + 1, 3 * sizeof *watched);
+        n = 3;
+    }
+    watched[n].lo = lo;
+    watched[n].hi = hi;
+    watch_count = n + 1;
+}
+
+void kr_host_vram_read(uint32_t offset, uint32_t size) {
+    for (unsigned i = 0; i < watch_count;) {
+        if (offset >= watched[i].hi || offset + size <= watched[i].lo) { i++; continue; }
+        uint32_t lo = watched[i].lo, hi = watched[i].hi;
+        memmove(watched + i, watched + i + 1, (watch_count - i - 1) * sizeof *watched);
+        watch_count--;
+        if (host && host->frame_read) host->frame_read(lo, hi);
+    }
+}
+
 #ifdef KR_TRACE
 static uint64_t yuv_textures, ta_blocks, render_requests;
 static void trace_ta_summary(void);

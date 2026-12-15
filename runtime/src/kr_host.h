@@ -3,8 +3,9 @@
  * The headless runner attaches nothing, and every hook below is then skipped. A front
  * end (runtime/play) attaches one kr_host before calling the boot entry. Hooks run on
  * the guest thread at device events, so they may read guest memory but must not change
- * anything the game can observe except through the controller interface (kr_maple.h).
- * That keeps a run a pure function of the disc and the input stream.
+ * anything the game can observe except through the controller interface (kr_maple.h),
+ * and frame_read below. That keeps a run a pure function of the disc and the input
+ * stream, apart from the pixels of a frame the game reads back.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -30,9 +31,23 @@ typedef struct {
      * (0 opaque ... 4 punch-through). data is NULL when a parameter or list was cut
      * short by a reset. The words are valid only during the call. */
     void (*ta_parameter)(const uint32_t *data, unsigned count, unsigned list);
+    /* The game is about to read video memory that kr_host_watch_vram named: offsets lo up
+     * to hi on the 32-bit path. Called once, after which the range is forgotten. This hook
+     * may write guest memory: a front end that drew the frame the game reads back writes
+     * it there, as the console's renderer would have. */
+    void (*frame_read)(uint32_t lo, uint32_t hi);
 } kr_host;
 
 /* The structure must outlive the run. Pass NULL to detach. */
 void kr_host_attach(const kr_host *host);
+
+/* Have frame_read called before the game next reads video memory from lo up to hi,
+ * offsets on the 32-bit path. A range overlapping one already named replaces it; at most
+ * four are kept, the oldest giving way. */
+void kr_host_watch_vram(uint32_t lo, uint32_t hi);
+
+/* For the runtime's reads: the game reads size bytes of video memory at this offset on
+ * the 32-bit path. Calls frame_read for each named range it touches. */
+void kr_host_vram_read(uint32_t offset, uint32_t size);
 
 #endif

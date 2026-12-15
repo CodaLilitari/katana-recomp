@@ -8,6 +8,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr.h"
+#include "kr_host.h"
 #include "kr/kr_aica.h"
 #include "kr/kr_maple.h"
 
@@ -145,9 +146,18 @@ static uint8_t *backing(uint32_t a, uint32_t size) {
 
 static uint32_t sq_index(uint32_t a) { return ((a >> 5) & 1u) * 8u + ((a >> 2) & 7u); }
 
+/* A read of video memory, as an offset on the 32-bit path, goes past the front end first:
+ * it may have a frame the game is about to read back (kr_host.h). */
+static void vram_read(uint32_t a, uint32_t size) {
+    uint32_t p = a & 0x1FFFFFFFu;
+    if (a >= 0xE0000000u || p < 0x04000000u || p >= 0x08000000u) return;
+    kr_host_vram_read((p & 0x01000000u) ? (p & 0x007FFFFFu) : kr_vram64_to_32(p & 0x007FFFFFu), size);
+}
+
 uint8_t kr_read8_slow(kr_ctx *c, uint32_t a) {
     uint32_t v;
     if (kr_dev_read(c, a, 1, &v)) return (uint8_t)v;
+    vram_read(a, 1);
     uint8_t *p = backing(a, 1);
     if (p) return *p;
     warn_once("read8", a);
@@ -157,6 +167,7 @@ uint8_t kr_read8_slow(kr_ctx *c, uint32_t a) {
 uint16_t kr_read16_slow(kr_ctx *c, uint32_t a) {
     uint32_t v;
     if (kr_dev_read(c, a, 2, &v)) return (uint16_t)v;
+    vram_read(a, 2);
     uint8_t *p = backing(a, 2);
     if (p) { uint16_t v; memcpy(&v, p, 2); return v; }
     warn_once("read16", a);
@@ -167,6 +178,7 @@ uint32_t kr_read32_slow(kr_ctx *c, uint32_t a) {
     if (a >= 0xE0000000u && a < 0xE4000000u) return c->sq[sq_index(a)];
     uint32_t v;
     if (kr_dev_read(c, a, 4, &v)) return v;
+    vram_read(a, 4);
     uint8_t *p = backing(a, 4);
     if (p) { memcpy(&v, p, 4); return v; }
     warn_once("read32", a);

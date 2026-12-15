@@ -32,6 +32,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr_gl.h"
+#include "kr_host.h"
 
 #include "kr/kr.h"
 #include "kr/kr_texture.h"
@@ -236,6 +237,13 @@ typedef struct {
 } batch;
 
 typedef struct {
+    uint32_t lo, hi, stride, control;        /* where in video memory (32-bit path), FB_W_LINESTRIDE, FB_W_CTRL */
+    unsigned width, height;
+    GLuint fbo, color;
+    uint64_t age;                            /* zero: unused */
+} kept_frame;
+
+typedef struct {
     uint64_t key, hash, checked;             /* checked: frame number + 1 of the last hash */
     GLuint id;
     unsigned width, height;
@@ -273,6 +281,9 @@ static struct {
     size_t texel_capacity;
 
     kr_gl_stats stats;
+
+    kept_frame kept[4];                      /* frames the game may read back from video memory */
+    uint64_t kept_age;
     int probing;
     double probe_x, probe_y;
 } g;
@@ -535,6 +546,8 @@ static const texture *lookup(uint32_t tsp, uint32_t tcw) {
     t->u_scale = (float)(8u << ((tsp >> 3) & 7u)) / (float)w;   /* a stride narrower than the nominal width */
     return t;
 }
+
+static void keep_frame(void);
 
 /* ---- triangles ------------------------------------------------------------------------------------- */
 
@@ -1033,6 +1046,95 @@ void kr_gl_render(int incomplete) {
     gl.BindSampler(0, 0);
     g.stats.triangles += g.count;
     g.stats.frames++;
+    keep_frame();
+}
+
+/* ---- frames the game reads back ------------------------------------------------------------------- */
+
+/* Bytes per pixel of the frame buffer's write formats (FB_W_CTRL's pack mode). */
+static unsigned frame_bytes(uint32_t mode) {
+    return mode == 4 ? 3u : mode >= 5 ? 4u : 2u;
+}
+
+/* The console's renderer writes each frame into video memory, and a game can read it back:
+ * Demolition copies the last frame into a texture to show while a level starts. Frames here
+ * are drawn on the GPU and never reach video memory, so the copy came out black. After each
+ * render a copy of the frame at the tile grid's size is kept for the render target's address,
+ * and the runtime is asked to say when the game reads that memory (kr_host.h); only then is the
+ * frame read from the GPU and written there, in the frame buffer's format. */
+static void keep_frame(void) {
+    uint32_t control = reg(0x48), mode = control & 7u;
+    if (mode == 7) return;                                  /* reserved */
+    uint32_t lo = reg(0x60) & 0x007FFFFFu, stride = (reg(0x4C) & 0x1FFu) * 8u;
+    uint32_t row = g.grid_width * frame_bytes(mode);
+    if (stride < row) stride = row;
+    uint32_t hi = lo + stride * (g.grid_height - 1) + row;
+    if (hi > (8u << 20)) return;
+    unsigned slot = 4;
+    for (unsigned i = 0; i < 4 && slot == 4; i++)
+        if (g.kept[i].age && g.kept[i].lo == lo) slot = i;
+    if (slot == 4) {
+        slot = 0;
+        for (unsigned i = 1; i < 4; i++)
+            if (g.kept[i].age < g.kept[slot].age) slot = i;
+    }
+    kept_frame *k = &g.kept[slot];
+    if (!k->fbo) gl.GenFramebuffers(1, &k->fbo);
+    if (!k->color || k->width != g.grid_width || k->height != g.grid_height) {
+        k->color = target(k->color, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, g.grid_width, g.grid_height);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, k->fbo);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, k->color, 0);
+        k->width = g.grid_width;
+        k->height = g.grid_height;
+    }
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.fbo);
+    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, k->fbo);
+    gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, 0, 0, (GLint)k->width, (GLint)k->height,
+                       GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    k->lo = lo;
+    k->hi = hi;
+    k->stride = stride;
+    k->control = control;
+    k->age = ++g.kept_age;
+    kr_host_watch_vram(lo, hi);
+}
+
+void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
+    (void)hi;
+    unsigned slot = 4;
+    for (unsigned i = 0; i < 4 && slot == 4; i++)
+        if (g.kept[i].age && g.kept[i].lo == lo) slot = i;
+    if (!g.ready || slot == 4) return;
+    kept_frame *k = &g.kept[slot];
+    size_t line = (size_t)k->width * 4u;
+    uint8_t *rgba = malloc(line * k->height);
+    if (!rgba) return;
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, k->fbo);
+    gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
+    gl.ReadPixels(0, 0, (GLsizei)k->width, (GLsizei)k->height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    uint32_t mode = k->control & 7u, kval = (k->control >> 8) & 255u, threshold = (k->control >> 16) & 255u;
+    unsigned bytes = frame_bytes(mode);
+    uint8_t *vram = kr_vram_ptr();
+    for (unsigned y = 0; y < k->height; y++) {
+        const uint8_t *src = rgba + (size_t)(k->height - 1 - y) * line;     /* OpenGL rows run bottom-up */
+        uint8_t *dst = vram + k->lo + (size_t)y * k->stride;
+        for (unsigned x = 0; x < k->width; x++, src += 4, dst += bytes) {
+            uint32_t r = src[0], gr = src[1], b = src[2], a = src[3], v;
+            switch (mode) {
+            case 0: v = (kval & 0x80u) << 8 | (r >> 3) << 10 | (gr >> 3) << 5 | b >> 3; break;         /* 0555 KRGB */
+            case 1: v = (r >> 3) << 11 | (gr >> 2) << 5 | b >> 3; break;                               /* 565 RGB */
+            case 2: v = (a >> 4) << 12 | (r >> 4) << 8 | (gr >> 4) << 4 | b >> 4; break;               /* 4444 ARGB */
+            case 3: v = (a >= threshold ? 0x8000u : 0u) | (r >> 3) << 10 | (gr >> 3) << 5 | b >> 3; break; /* 1555 */
+            case 4: v = r << 16 | gr << 8 | b; break;                                                  /* 888 RGB */
+            case 5: v = kval << 24 | r << 16 | gr << 8 | b; break;                                     /* 0888 KRGB */
+            default: v = a << 24 | r << 16 | gr << 8 | b; break;                                       /* 8888 ARGB */
+            }
+            for (unsigned i = 0; i < bytes; i++) dst[i] = (uint8_t)(v >> (8 * i));
+        }
+    }
+    free(rgba);
 }
 
 void kr_gl_present(int window_width, int window_height) {

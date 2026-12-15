@@ -521,7 +521,8 @@ static void on_render(int incomplete) {
     if (shot_count && shots_done == shot_count && !frame_limit) finish(0);
 }
 
-static const kr_host host = {on_vblank, on_render, kr_gl_pvr_write, kr_gl_ta_begin, kr_gl_ta_parameter};
+static const kr_host host = {on_vblank, on_render, kr_gl_pvr_write, kr_gl_ta_begin, kr_gl_ta_parameter,
+                             kr_gl_frame_read};
 
 static void *load_gl(const char *name) {
     return (void *)SDL_GL_GetProcAddress(name);

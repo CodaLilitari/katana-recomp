@@ -78,6 +78,7 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 ## Phase 6: platform features
 
 - [x] [Keyboard, mouse and gamepads](input.md) through a table of bindings: a built-in one, a file per game, mouse buttons, wheel and steering, and presses shorter than a frame. Checked by staged input on Linux, and on Windows by computer use; not yet tried by a person or with a physical gamepad
+- [x] [Frames a game reads back](play.md#the-gpu-renderer) from video memory: the GPU's frame is written there when the game reads it
 - [x] [Two to four players](input.md#two-to-four-players): the [controller model](maple.md#ports-b-to-d) answers on ports A to D, and the bindings say which port the keyboard and each gamepad play
 - [ ] Vibration, changing bindings while the game runs, two people on one keyboard
 - Texture dump and replacement by hash (HD texture packs)

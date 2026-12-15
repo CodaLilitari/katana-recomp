@@ -37,6 +37,7 @@ SUITES = {
     "files": ("disc", "mixer"),
     "input": (),
     "sprite": (),
+    "host": CORE,
 }
 LIBRARIES = {"files": ("files",), "trace": ("files",)}           # from runtime/lib
 PLAY = {"input": ("input",), "sprite": ("sprite",)}              # from runtime/play: the parts that need no SDL
