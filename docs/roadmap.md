@@ -39,7 +39,9 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 - [x] [Host hooks](play.md#how-it-fits-the-runtime) for a front end: vertical blank, tile-accelerator parameters, render requests; analog stick and triggers on the controller
 - [ ] Frame timing owned by the runtime; vsync and the interrupts that libraries hook
 - [ ] Headless mode with tracing, frame stepping and state queries, for tests and agents (cycle stops, entry counts, device counters and timed input now work, see [headless builds](headless.md))
-- [ ] Save states at frame boundaries; determinism checks
+- [x] [Save states](state.md) at a safe point after each vertical blank, a fingerprint of the machine every frame, and the headless runner's options to save, load, compare and rewind
+- [ ] Save states in the play build: quick save and load, and the front end's own state
+- [ ] The same fingerprints on every host: the same build compared on Linux and Windows, and a frame read back from the GPU made the same everywhere
 
 ## Phase 4: library replacements (the active phase since 14 December 2026)
 

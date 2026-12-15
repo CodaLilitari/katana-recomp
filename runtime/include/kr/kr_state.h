@@ -1,0 +1,73 @@
+/* Save states and safe points (docs/state.md).
+ *
+ * Generated code keeps every guest register in kr_ctx and nothing of the guest's in its
+ * own C frames across a call: after an interrupt the runtime already unwinds the host's
+ * stack to the outermost kr_call and goes on from c->resume, the guest's return
+ * addresses on the guest's stack carrying it back up. A safe point is such a moment:
+ * nothing generated is on the host's stack, and the guest is wholly described by its
+ * context, its memories and its devices. A snapshot taken there can be restored at any
+ * other safe point of the same build, in this process or a later one.
+ *
+ * With safe points on, the runtime takes one after each vertical blank: the first time
+ * an event falls at a poll it can resume (the generated continuation of a loop's back
+ * edge, or where an interrupt returns) while only the outermost kr_call is open, so not
+ * in an interrupt handler or in a native library's call into the game. Resuming there is
+ * exactly what the poll would have done, so turning safe points on does not change a run.
+ *
+ * The state is made of parts, each registered by the module that owns it: a block is
+ * copied as it is, and a part with code saves and loads itself. Parts marked GAME are
+ * what the game can observe, and are what kr_state_hash covers; HOST parts (the mixer's
+ * voices, a front end's counters) are restored too but not hashed.
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#ifndef KR_STATE_H
+#define KR_STATE_H
+
+#include "kr/kr.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum { KR_STATE_GAME = 1u, KR_STATE_HOST = 2u };
+
+/* A block: size bytes at data, fixed for the run. Registering a name again replaces it. */
+void kr_state_block(const char *name, void *data, size_t size, unsigned flags);
+
+/* A part with code: its size may change, and it may hold what cannot be copied as it is
+ * (a pointer: save writes none, and load keeps its own). load gets exactly what save wrote,
+ * first with apply 0, to say whether it can take it (1) or not (0), then, if every part
+ * can, with apply 1 to take it. */
+typedef struct {
+    size_t (*size)(void *user);
+    void (*save)(void *user, uint8_t *out);
+    int (*load)(void *user, const uint8_t *in, size_t size, int apply);
+    void *user;
+} kr_state_code;
+void kr_state_part(const char *name, const kr_state_code *code, unsigned flags);
+
+/* Call fn at every safe point from now on (one after each vertical blank), or none with
+ * NULL. It runs with nothing generated on the host's stack and may save, load or hash. */
+typedef void (*kr_safe_point_fn)(kr_ctx *c, void *user);
+void kr_safe_points(kr_safe_point_fn fn, void *user);
+
+/* At a safe point only. A snapshot is the context and every part, with their names; the
+ * order parts were registered in does not matter. */
+size_t kr_state_size(void);
+size_t kr_state_save(const kr_ctx *c, uint8_t *out, size_t size);   /* bytes written; 0 if size is short */
+/* 1 if loaded. 0 if it is not a snapshot of the parts registered now (another build or
+ * other options) or not of a safe point: then nothing has changed. */
+int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size);
+/* A 64-bit fingerprint of the context and the parts with any of flags set. */
+uint64_t kr_state_hash(const kr_ctx *c, unsigned flags);
+
+/* For the runtime. The core says how to tell a place to stop: whether a continuation
+ * resumes exactly at a guest address, and how many kr_calls are open. A vertical blank
+ * asks for a safe point; an event at a poll at pc may give one; the outermost kr_call
+ * reports reaching it before it goes on. */
+void kr_safe_point_core(int (*resumable)(uint32_t pc), const unsigned *open_calls);
+extern int kr_safe_point_due;
+void kr_safe_point_offer(kr_ctx *c, uint32_t pc);
+void kr_safe_point_reached(kr_ctx *c);
+
+#endif

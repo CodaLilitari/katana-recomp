@@ -12,16 +12,16 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE = ("core", "dev", "bios", "disc", "aica", "mixer", "maple")
+CORE = ("core", "dev", "bios", "disc", "aica", "mixer", "maple", "state")
 PREVIEW = ("texture", "sample", "geometry", "material", "scene", "raster", "capture")
 SUITES = {
-    "aica": ("aica", "mixer"),
-    "mixer": ("mixer",),
-    "maple": ("maple",),
-    "maple_trace": ("maple",),          # the same test built as a trace build: scripts that wait for a function
-    "backup": ("maple",),
-    "dev_rtc": ("dev", "aica", "mixer", "maple"),
-    "gdrom_getscd": ("disc", "mixer"),
+    "aica": ("aica", "mixer", "state"),
+    "mixer": ("mixer", "state"),
+    "maple": ("maple", "state"),
+    "maple_trace": ("maple", "state"),  # the same test built as a trace build: scripts that wait for a function
+    "backup": ("maple", "state"),
+    "dev_rtc": ("dev", "aica", "mixer", "maple", "state"),
+    "gdrom_getscd": ("disc", "mixer", "state"),
     "dev_dma": (*CORE, "texture"),
     "ocram": CORE,
     "texture": (*CORE, "texture"),
@@ -35,13 +35,14 @@ SUITES = {
     "material": ("material",),
     "raster": (*CORE, "texture", "sample", "geometry", "material", "raster"),
     "trace": (*CORE, *PREVIEW, "boundary", "calls", "headless"),
-    "files": ("disc", "mixer"),
+    "files": ("disc", "mixer", "state"),
     "input": (),
     "sprite": (),
     "texpack": (),
     "host": CORE,
+    "state": CORE,
 }
-LIBRARIES = {"files": ("files",), "trace": ("files",), "backup": ("backup",)}   # from runtime/lib
+LIBRARIES = {"files": ("files",), "trace": ("files", "backup"), "backup": ("backup",)}   # from runtime/lib
 PLAY = {"input": ("input",), "sprite": ("sprite",), "texpack": ("texpack",)}   # from runtime/play: no SDL
 
 

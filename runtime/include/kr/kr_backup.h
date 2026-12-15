@@ -49,6 +49,10 @@ void kr_backup_start(uint32_t drives, int mount_on_insert);   /* drives: bit d f
 int kr_backup_busy(void);                                     /* an operation is outstanding */
 void kr_backup_finish(void);
 
+/* Make the library's state part of save states (kr_state.h): a front end calls this once,
+ * after kr_runtime_init. */
+void kr_backup_register_state(void);
+
 /* The once-a-frame service: operations asked for since the last one are carried out and
  * reported, in drive order; then units put in are sized (or mounted, if asked for at
  * start) and units taken out reported. */

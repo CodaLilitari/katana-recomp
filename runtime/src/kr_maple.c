@@ -7,6 +7,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "kr/kr_maple.h"
+#include "kr/kr_state.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -224,6 +225,8 @@ void kr_maple_reached(void) {
     kr_maple_wait = waits_met < wait_count ? wait_for[waits_met] : 0;
 }
 
+static unsigned scripted_change;     /* the change in force at the last poll: its place in the script, or 0 */
+
 void kr_maple_reset(void) {
     for (unsigned p = 0; p < MAPLE_PORTS; p++) {
         host[p].buttons = 0;
@@ -231,9 +234,15 @@ void kr_maple_reset(void) {
         host[p].left = host[p].right = 0;
     }
     load_inputs();                          /* which ports the host connected is kept */
+    /* What the controllers are doing is the game's; how far a script has got is the host's.
+     * Memory units are outside the console: a save state leaves them as they are. */
+    kr_state_block("controllers", host, sizeof host, KR_STATE_GAME);
+    kr_state_block("script-parts", part_begins, sizeof part_begins, KR_STATE_HOST);
+    kr_state_block("script-waits", &waits_met, sizeof waits_met, KR_STATE_HOST);
+    kr_state_block("script-wait-for", &kr_maple_wait, sizeof kr_maple_wait, KR_STATE_HOST);
+    kr_state_block("script-change", &scripted_change, sizeof scripted_change, KR_STATE_HOST);
+    kr_state_block("script-start", &start_once, sizeof start_once, KR_STATE_HOST);
 }
-
-static unsigned scripted_change;     /* the change in force at the last poll: its place in the script, or 0 */
 
 /* Find the port's last change at or before this frame, independent of poll order. Parts
  * can overlap in time; of two changes on one frame the later in the script holds. */

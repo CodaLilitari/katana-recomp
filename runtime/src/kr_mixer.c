@@ -13,6 +13,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr_mixer.h"
+#include "kr/kr_state.h"
 
 #include <string.h>
 
@@ -135,7 +136,12 @@ void kr_mixer_reset(const uint8_t *memory, uint32_t size) {
     cd_pans[0] = 0x1F;               /* the disc's left to the left, its right to the right */
     cd_pans[1] = 0x0F;
     set_cd_gain();
+    /* What is sounding is restored with a save state, so that sound goes on from there; the
+     * game cannot observe it. */
+    kr_state_block("mixer-voices", voices, sizeof voices, KR_STATE_HOST);
+    kr_state_block("mixer-rendered", &rendered, sizeof rendered, KR_STATE_HOST);
 }
+
 
 void kr_mixer_cd(kr_mixer_cd_source source, void *user) {
     cd_source = source;

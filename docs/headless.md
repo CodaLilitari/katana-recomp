@@ -146,6 +146,9 @@ Trace builds provide the following controls. They use virtual time for input and
 | `KR_CALLS` | Up to 32 function entry addresses, comma-separated. [Logs every call](#logging-calls-to-chosen-functions) of each with its arguments, and what it returned. `KR_CALLS_LIMIT` (default 2000) bounds the lines per address. |
 | `KR_BOUNDARY` | A game's code range as `LOW:HIGH` in hexadecimal, to [profile the library boundary](#profiling-the-library-boundary). |
 | `KR_ABORT_ON_MENU` | When set, stop on a request to return to the console system menu or reset. This is separate from entering a game's menu. |
+| `KR_STATE_HASHES` | A file to write a line to at every [safe point](state.md#the-headless-runner) (one after each vertical blank): its number, the cycle, and fingerprints of the game's state and the host's. |
+| `KR_STATE_SAVE`, `KR_STATE_LOAD` | `N:FILE` writes a [save state](state.md) at safe point N; `FILE` loads one at the first safe point and goes on from there. |
+| `KR_STATE_TEST`, `KR_STATE_STOP` | `N:M` saves at safe point N, runs to M, loads, runs to M again and compares the fingerprints; `M` stops at safe point M. |
 
 A watch counts `KR_ENTER` before the entry's cycle increment. A continuation that bypasses the prologue does not count again. Equal bucket indices never combine two addresses. A count of zero means no entry was observed. The trace also counts completed YUV textures, 32-byte TA FIFO writes and render-start requests. See [the graphics counter reference](graphics-trace.md) for polygon, vertex, strip, list and error counts. None of these counters indicates that an image was displayed.
 

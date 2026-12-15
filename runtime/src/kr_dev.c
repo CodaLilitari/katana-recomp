@@ -20,6 +20,7 @@
 #include "kr/kr.h"
 #include "kr/kr_aica.h"
 #include "kr/kr_maple.h"
+#include "kr/kr_state.h"
 #include "kr/kr_texture.h"
 #include "kr_capture.h"
 #include "kr_host.h"
@@ -262,6 +263,7 @@ void kr_event_at(kr_ctx *c, uint32_t pc) {
     if (kr_cycles >= next_vblank_in) {
         next_vblank_in += CYCLES_PER_FRAME;
         if (host && host->vblank) host->vblank(c);   /* host input for this frame, then pacing */
+        kr_safe_point_due = 1;                       /* the first chance after this, if wanted */
         kr_holly_raise(IST_VBLANK_IN);
         if ((reg(SB_MDEN) & 1u) && (reg(SB_MDTSEL) & 1u)) maple_dma(c);   /* vblank-triggered Maple */
     }
@@ -275,11 +277,13 @@ void kr_event_at(kr_ctx *c, uint32_t pc) {
     if (next > kr_cycles + CYCLES_PER_LINE) next = kr_cycles + CYCLES_PER_LINE;   /* keep timers fresh */
     kr_next_event = next;
     deliver(c, pc);
+    kr_safe_point_offer(c, pc);
 }
 
 void kr_event(kr_ctx *c) {
     kr_event_at(c, 0);
 }
+
 
 void kr_sleep(kr_ctx *c, uint32_t pc) {
     if (kr_next_event > kr_cycles) kr_cycles = kr_next_event;
@@ -891,4 +895,21 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
         return 1;
     }
     return 0;
+}
+
+/* The devices' part of a save state (kr_state.h). */
+void kr_dev_register_state(void) {
+    kr_state_block("clock", &kr_cycles, sizeof kr_cycles, KR_STATE_GAME);
+    kr_state_block("next-event", &kr_next_event, sizeof kr_next_event, KR_STATE_GAME);
+    kr_state_block("vblank-in", &next_vblank_in, sizeof next_vblank_in, KR_STATE_GAME);
+    kr_state_block("vblank-out", &next_vblank_out, sizeof next_vblank_out, KR_STATE_GAME);
+    kr_state_block("render-done", &render_done_at, sizeof render_done_at, KR_STATE_GAME);
+    kr_state_block("timer-last", &tmu_last, sizeof tmu_last, KR_STATE_GAME);
+    kr_state_block("timer-fraction", tmu_frac, sizeof tmu_frac, KR_STATE_GAME);
+    kr_state_block("ta", &ta, sizeof ta, KR_STATE_GAME);
+    kr_state_block("yuv", &yuv, sizeof yuv, KR_STATE_GAME);
+    kr_state_block("ta-packet", packet, sizeof packet, KR_STATE_HOST);
+    kr_state_block("ta-packet-words", &packet_words, sizeof packet_words, KR_STATE_HOST);
+    kr_state_block("vram-watch", watched, sizeof watched, KR_STATE_HOST);
+    kr_state_block("vram-watch-count", &watch_count, sizeof watch_count, KR_STATE_HOST);
 }

@@ -21,6 +21,10 @@ extern "C" {
  * timing either way. Set it before the game starts the library. */
 void kr_files_instant(int on);
 
+/* Make the library's state part of save states (kr_state.h): a front end calls this once,
+ * after kr_runtime_init. */
+void kr_files_register_state(void);
+
 /* Starting and stopping. */
 void kr_files_start(kr_ctx *c);           /* R4 files, R5 work area, R6 entries, R7 directory buffer */
 void kr_files_finish(kr_ctx *c);

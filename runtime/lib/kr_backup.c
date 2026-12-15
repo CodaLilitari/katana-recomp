@@ -10,6 +10,7 @@
 #include "kr/kr_backup.h"
 #include "kr/kr_lib.h"
 #include "kr/kr_maple.h"
+#include "kr/kr_state.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -560,4 +561,11 @@ void kr_backup_find_first(kr_ctx *c) {
 void kr_backup_find_next(kr_ctx *c) {
     struct drive *v = idle_drive(c);
     if (v) find_from(c, v, v->cursor);
+}
+
+/* The library's part of a save state. The units themselves are the Maple model's, and
+ * outside the console: a save state leaves what is on them as it is. */
+void kr_backup_register_state(void) {
+    kr_state_block("backup", &lib, sizeof lib, KR_STATE_GAME);
+    kr_state_block("backup-drives", drive, sizeof drive, KR_STATE_GAME);
 }

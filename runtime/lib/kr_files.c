@@ -30,6 +30,7 @@
 #include "kr/kr_files.h"
 #include "kr/kr_disc.h"
 #include "kr/kr_lib.h"
+#include "kr/kr_state.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -777,4 +778,10 @@ void kr_files_check(kr_ctx *c, kr_fn original, kr_fn native, const char *name) {
         uint32_t file = arg[0], got = peek(real, file + F_TRANSFERRED, 4);
         if (got <= arg[1] * SECTOR) check_bytes(name, arg, "sectors", arg[2], got, real);
     }
+}
+
+/* The library's part of a save state: what it was asked to do and how far it has got. */
+void kr_files_register_state(void) {
+    kr_state_block("files", &lib, sizeof lib, KR_STATE_GAME);
+    kr_state_block("files-instant", &instant, sizeof instant, KR_STATE_GAME);
 }

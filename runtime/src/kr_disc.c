@@ -23,6 +23,7 @@
 #include "kr/kr.h"
 #include "kr/kr_disc.h"
 #include "kr/kr_mixer.h"
+#include "kr/kr_state.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,7 +82,7 @@ static uint32_t sector_mode[4] = {0, 0x2000, 0x400, 2048};
  * fractional sectors never depend on the polling frequency. */
 enum { AUDIO_PLAYING = KR_DISC_AUDIO_PLAYING, AUDIO_PAUSED = KR_DISC_AUDIO_PAUSED,
        AUDIO_ENDED = KR_DISC_AUDIO_ENDED };
-static struct {
+static struct drive_audio {
     uint32_t first, sectors, repeat, state;
     uint64_t origin, elapsed;
     uint32_t start, pass;            /* first LBA of the range; repeats already played */
@@ -504,4 +505,38 @@ int kr_gdrom_call(kr_ctx *c) {
         return 1;
     }
     return 0;
+}
+
+/* The drive's part of a save state. How far the mixer has read a track, and how many of
+ * its repeats, is the host's: the game sees the drive by virtual time alone. */
+static size_t audio_size(void *user) { (void)user; return sizeof audio; }
+
+static void audio_save(void *user, uint8_t *out) {
+    (void)user;
+    struct drive_audio copy = audio;
+    copy.pass = 0;
+    copy.cursor = 0;
+    memcpy(out, &copy, sizeof copy);
+}
+
+static int audio_load(void *user, const uint8_t *in, size_t size, int apply) {
+    (void)user;
+    if (size != sizeof audio) return 0;
+    if (apply) {
+        uint32_t pass = audio.pass;
+        uint64_t cursor = audio.cursor;
+        memcpy(&audio, in, sizeof audio);
+        audio.pass = pass;
+        audio.cursor = cursor;
+    }
+    return 1;
+}
+
+void kr_disc_register_state(void) {
+    kr_state_block("disc-request", &active, sizeof active, KR_STATE_GAME);
+    kr_state_block("disc-next-id", &next_id, sizeof next_id, KR_STATE_GAME);
+    kr_state_block("disc-sector-mode", sector_mode, sizeof sector_mode, KR_STATE_GAME);
+    kr_state_part("disc-audio", &(kr_state_code){audio_size, audio_save, audio_load, NULL}, KR_STATE_GAME);
+    kr_state_block("disc-audio-pass", &audio.pass, sizeof audio.pass, KR_STATE_HOST);
+    kr_state_block("disc-audio-cursor", &audio.cursor, sizeof audio.cursor, KR_STATE_HOST);
 }

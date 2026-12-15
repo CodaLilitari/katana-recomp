@@ -54,6 +54,8 @@
 #include <SDL3/SDL_main.h>
 
 #include "kr/kr.h"
+#include "kr/kr_backup.h"
+#include "kr/kr_files.h"
 #include "kr/kr_maple.h"
 #include "kr/kr_mixer.h"
 #include "kr_gl.h"
@@ -1054,6 +1056,8 @@ int main(int argc, char **argv) {
     hold_mouse(1);
 
     kr_runtime_init();
+    kr_files_register_state();
+    kr_backup_register_state();
     for (int port = 1; port < players; port++) kr_maple_connect((unsigned)port, 1);
     if (memory) {
         SDL_CreateDirectory(memory);            /* if it is not there yet */

@@ -11,6 +11,7 @@
 #include "kr_host.h"
 #include "kr/kr_aica.h"
 #include "kr/kr_maple.h"
+#include "kr/kr_state.h"
 
 #include <fenv.h>
 #include <stdio.h>
@@ -78,6 +79,83 @@ void kr_trace_sq_summary(void) {
 }
 #endif
 
+/* Storage that is mostly zero (area 0, the on-chip registers): a snapshot holds the pages
+ * that are not, with their numbers. */
+typedef struct { uint8_t **base; size_t size; } sparse;
+#define SPARSE_PAGE 4096u
+
+static int zero_page(const uint8_t *p) {
+    const uint64_t *w = (const uint64_t *)(const void *)p;
+    for (unsigned i = 0; i < SPARSE_PAGE / 8u; i++)
+        if (w[i]) return 0;
+    return 1;
+}
+
+static size_t sparse_size(void *user) {
+    const sparse *s = user;
+    size_t n = 4;
+    for (size_t at = 0; at < s->size; at += SPARSE_PAGE)
+        if (!zero_page(*s->base + at)) n += 4u + SPARSE_PAGE;
+    return n;
+}
+
+static void sparse_save(void *user, uint8_t *out) {
+    const sparse *s = user;
+    uint32_t count = 0;
+    uint8_t *at = out + 4;
+    for (size_t page = 0; page * SPARSE_PAGE < s->size; page++) {
+        const uint8_t *p = *s->base + page * SPARSE_PAGE;
+        if (zero_page(p)) continue;
+        uint32_t n = (uint32_t)page;
+        memcpy(at, &n, 4);
+        memcpy(at + 4, p, SPARSE_PAGE);
+        at += 4u + SPARSE_PAGE;
+        count++;
+    }
+    memcpy(out, &count, 4);
+}
+
+static int sparse_load(void *user, const uint8_t *in, size_t size, int apply) {
+    const sparse *s = user;
+    uint32_t count;
+    if (size < 4) return 0;
+    memcpy(&count, in, 4);
+    if (size != 4u + (size_t)count * (4u + SPARSE_PAGE)) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t page;
+        memcpy(&page, in + 4u + (size_t)i * (4u + SPARSE_PAGE), 4);
+        if ((size_t)page * SPARSE_PAGE >= s->size) return 0;
+    }
+    if (!apply) return 1;
+    memset(*s->base, 0, s->size);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *entry = in + 4u + (size_t)i * (4u + SPARSE_PAGE);
+        uint32_t page;
+        memcpy(&page, entry, 4);
+        memcpy(*s->base + (size_t)page * SPARSE_PAGE, entry + 4, SPARSE_PAGE);
+    }
+    return 1;
+}
+
+static sparse area0 = {&kr_rom, (2u << 20) + (128u << 10)}, p4 = {&kr_p4, 16u << 20};
+
+void kr_dev_register_state(void);
+void kr_disc_register_state(void);
+void kr_core_register_state(void);
+
+static void register_state(void) {
+    kr_core_register_state();
+    kr_dev_register_state();
+    kr_disc_register_state();
+    kr_state_block("ram", kr_ram, 16u << 20, KR_STATE_GAME);
+    kr_state_block("video-ram", kr_vram, 8u << 20, KR_STATE_GAME);
+    kr_state_block("sound-ram", kr_aica_ram, 2u << 20, KR_STATE_GAME);
+    kr_state_block("operand-cache", kr_ocram, sizeof kr_ocram, KR_STATE_GAME);
+    kr_state_block("holly", kr_holly, sizeof kr_holly, KR_STATE_GAME);
+    kr_state_part("area-0", &(kr_state_code){sparse_size, sparse_save, sparse_load, &area0}, KR_STATE_GAME);
+    kr_state_part("on-chip", &(kr_state_code){sparse_size, sparse_save, sparse_load, &p4}, KR_STATE_GAME);
+}
+
 void kr_runtime_init(void) {
 #ifdef KR_TRACE
     log_sq = getenv("KR_LOG_SQ") != NULL;
@@ -94,6 +172,7 @@ void kr_runtime_init(void) {
         fprintf(stderr, "katana-recomp: out of memory\n");
         exit(1);
     }
+    register_state();
     kr_aica_reset(kr_aica_ram);
     kr_maple_reset();
 }
@@ -291,6 +370,54 @@ static kr_fn lookup_continuation(uint32_t target) {
            kr_continuation_table[lo].fn : NULL;
 }
 
+static int resumable(uint32_t pc) {
+    if (kr_is_ram(pc)) pc = 0x8C000000u | (pc & 0x00FFFFFFu);
+    return lookup_continuation(pc) != NULL;
+}
+
+/* The copies found so far, in a save state: by the address of the function each one is,
+ * since a function's place in this build is not its place in another. */
+static size_t copies_size(void *user) { (void)user; return 4u + 8u * n_copies; }
+
+static void copies_save(void *user, uint8_t *out) {
+    (void)user;
+    uint32_t n = n_copies;
+    memcpy(out, &n, 4);
+    for (unsigned i = 0; i < n_copies; i++) {
+        uint32_t entry = 0;
+        for (uint32_t k = 0; k < kr_fn_count; k++)
+            if (kr_fn_table[k].fn == copies[i].fn) { entry = kr_fn_table[k].addr; break; }
+        memcpy(out + 4u + 8u * i, &copies[i].addr, 4);
+        memcpy(out + 8u + 8u * i, &entry, 4);
+    }
+}
+
+static int copies_load(void *user, const uint8_t *in, size_t size, int apply) {
+    (void)user;
+    uint32_t n;
+    if (size < 4u) return 0;
+    memcpy(&n, in, 4);
+    if (n > 32u || size != 4u + 8u * n) return 0;
+    kr_fn fns[32];
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t entry;
+        memcpy(&entry, in + 8u + 8u * i, 4);
+        if (!(fns[i] = lookup(entry))) return 0;
+    }
+    if (!apply) return 1;
+    n_copies = n;
+    for (uint32_t i = 0; i < n; i++) {
+        memcpy(&copies[i].addr, in + 4u + 8u * i, 4);
+        copies[i].fn = fns[i];
+    }
+    return 1;
+}
+
+void kr_core_register_state(void) {
+    kr_safe_point_core(resumable, &kr_call_depth);
+    kr_state_part("code-copies", &(kr_state_code){copies_size, copies_save, copies_load, NULL}, KR_STATE_GAME);
+}
+
 static void kr_call_once(kr_ctx *c, uint32_t target) {
     /* code in RAM is called through any mirror (P2 uncached aliases are common in start-up
      * and cache-control code); the dispatch table is keyed by the P1 (0x8C......) address */
@@ -321,6 +448,7 @@ void kr_call(kr_ctx *c, uint32_t target) {
      * trampoline transfer control to the pending interior label. */
     if (depth == 0) {
         while (c->resume != 0) {
+            kr_safe_point_reached(c);           /* nothing generated is on the stack here */
             target = c->resume;
             if (kr_is_ram(target)) target = 0x8C000000u | (target & 0x00FFFFFFu);
 #ifdef KR_TRACE

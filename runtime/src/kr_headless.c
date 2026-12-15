@@ -12,6 +12,8 @@
 #endif
 #include "kr/kr.h"
 #include "kr/kr_files.h"
+#include "kr/kr_backup.h"
+#include "kr/kr_state.h"
 #include "kr/kr_aica.h"
 #include "kr/kr_mixer.h"
 #include "kr_capture.h"
@@ -33,6 +35,172 @@ int kr_disc_open(const char *dir);
 uint32_t kr_disc_read(uint32_t lba, uint32_t count, uint8_t *dst);
 
 static kr_ctx ctx;
+
+/* ---- save states (docs/state.md) --------------------------------------------------------------
+ * KR_STATE_HASHES=FILE   a line at every safe point: its number, the virtual cycle, and two
+ *                        fingerprints: of what the game can observe, and of the host's part
+ * KR_STATE_SAVE=N:FILE   write a snapshot at safe point N
+ * KR_STATE_LOAD=FILE     load one at the first safe point and go on from there
+ * KR_STATE_TEST=N:M      save at N, run to M, load, run to M again, and compare every safe
+ *                        point's fingerprints between the two passes; then stop
+ * KR_STATE_STOP=M        stop at safe point M
+ * The number of a safe point is restored with a snapshot, so the lines of a run that loaded
+ * one carry on from the run that saved it. */
+static struct {
+    uint64_t at;                     /* safe points reached: part of the state, as the host's */
+    FILE *hashes;
+    uint64_t save_at, stop_at, test_from, test_to;
+    const char *save_file, *load_file;
+    uint8_t *snapshot;               /* KR_STATE_TEST's */
+    size_t snapshot_size;
+    uint64_t (*first)[2];            /* the first pass's fingerprints, from test_from to test_to */
+    int pass;                        /* 0 before test_from, then 1, then 2 */
+} state;
+
+static int state_count(const char *p, uint64_t *value) {
+    char *end;
+    if (!p || *p < '0' || *p > '9') return 0;
+    unsigned long long v = strtoull(p, &end, 10);
+    if (*end && *end != ':') return 0;
+    *value = v;
+    return 1;
+}
+
+static void state_stop(const char *why, int status) {
+    if (state.hashes) fclose(state.hashes);
+    fprintf(stderr, "katana-recomp: state: %s\n", why);
+    fflush(stderr);
+    exit(status);
+}
+
+static int state_write(kr_ctx *c, const char *path) {
+    size_t size = kr_state_size();
+    uint8_t *buffer = malloc(size);
+    int ok = buffer && kr_state_save(c, buffer, size) == size;
+    FILE *f = ok ? fopen(path, "wb") : NULL;
+    ok = f && fwrite(buffer, 1, size, f) == size;
+    if (f && fclose(f)) ok = 0;
+    free(buffer);
+    return ok;
+}
+
+static int state_read(kr_ctx *c, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t *buffer = NULL;
+    size_t size = 0, cap = 0, n;
+    do {
+        if (size == cap) {
+            uint8_t *grown = realloc(buffer, cap = cap ? 2 * cap : 64u << 20);
+            if (!grown) { free(buffer); fclose(f); return 0; }
+            buffer = grown;
+        }
+        n = fread(buffer + size, 1, cap - size, f);
+        size += n;
+    } while (n);
+    int ok = !ferror(f) && kr_state_load(c, buffer, size);
+    fclose(f);
+    free(buffer);
+    return ok;
+}
+
+static void state_safe_point(kr_ctx *c, void *user) {
+    (void)user;
+    state.at++;
+    if (state.load_file) {
+        if (!state_read(c, state.load_file)) {
+            fprintf(stderr, "katana-recomp: state: %s is not a snapshot this build can load\n", state.load_file);
+            exit(1);
+        }
+        fprintf(stderr, "katana-recomp: state: loaded %s at safe point %llu, cycle %llu\n", state.load_file,
+                (unsigned long long)state.at, (unsigned long long)kr_cycles);
+        state.load_file = NULL;
+    }
+    uint64_t game = kr_state_hash(c, KR_STATE_GAME), host = kr_state_hash(c, KR_STATE_HOST);
+    if (state.hashes) {                     /* whole lines, even if a trace stop ends the run with _Exit */
+        fprintf(state.hashes, "%llu %llu %016llx %016llx\n", (unsigned long long)state.at,
+                (unsigned long long)kr_cycles, (unsigned long long)game, (unsigned long long)host);
+        fflush(state.hashes);
+    }
+    if (state.save_file && state.at == state.save_at) {
+        if (!state_write(c, state.save_file)) {
+            fprintf(stderr, "katana-recomp: state: could not write %s\n", state.save_file);
+            exit(1);
+        }
+        fprintf(stderr, "katana-recomp: state: saved %s at safe point %llu, cycle %llu (%zu bytes)\n",
+                state.save_file, (unsigned long long)state.at, (unsigned long long)kr_cycles, kr_state_size());
+    }
+    if (state.test_to) {
+        if (state.pass == 0 && state.at == state.test_from) {
+            state.snapshot_size = kr_state_size();
+            state.snapshot = malloc(state.snapshot_size);
+            if (!state.snapshot || kr_state_save(c, state.snapshot, state.snapshot_size) != state.snapshot_size)
+                state_stop("test: could not make a snapshot", 1);
+            state.pass = 1;
+        }
+        if (state.pass && state.at >= state.test_from && state.at <= state.test_to) {
+            uint64_t *slot = state.first[state.at - state.test_from];
+            if (state.pass == 1) {
+                slot[0] = game;
+                slot[1] = host;
+            } else if (slot[0] != game || slot[1] != host) {
+                char why[160];
+                snprintf(why, sizeof why, "test: safe point %llu differs after loading the snapshot of %llu (%s)",
+                         (unsigned long long)state.at, (unsigned long long)state.test_from,
+                         slot[0] != game ? "what the game observes" : "the host's part only");
+                state_stop(why, 1);
+            }
+        }
+        if (state.at == state.test_to) {
+            if (state.pass == 2) {
+                char why[160];
+                snprintf(why, sizeof why, "test: safe points %llu to %llu the same after loading the snapshot of %llu",
+                         (unsigned long long)state.test_from, (unsigned long long)state.test_to,
+                         (unsigned long long)state.test_from);
+                state_stop(why, 0);
+            }
+            if (!kr_state_load(c, state.snapshot, state.snapshot_size))
+                state_stop("test: could not load the snapshot", 1);
+            if (state.at != state.test_from || kr_state_hash(c, KR_STATE_GAME) != state.first[0][0] ||
+                    kr_state_hash(c, KR_STATE_HOST) != state.first[0][1])
+                state_stop("test: the loaded state is not the one saved", 1);
+            state.pass = 2;
+        }
+    }
+    if (state.stop_at && state.at >= state.stop_at) {
+        char why[64];
+        snprintf(why, sizeof why, "stopped at safe point %llu", (unsigned long long)state.at);
+        state_stop(why, 0);
+    }
+}
+
+/* Read the KR_STATE_* variables; 0 if one is malformed. */
+static int state_configure(void) {
+    const char *hashes = getenv("KR_STATE_HASHES"), *save = getenv("KR_STATE_SAVE");
+    const char *load = getenv("KR_STATE_LOAD"), *test = getenv("KR_STATE_TEST"), *stop = getenv("KR_STATE_STOP");
+    if (save) {
+        const char *colon = strchr(save, ':');
+        if (!state_count(save, &state.save_at) || !state.save_at || !colon || !colon[1]) return 0;
+        state.save_file = colon + 1;
+    }
+    if (load) {
+        if (!*load) return 0;
+        state.load_file = load;
+    }
+    if (test) {
+        const char *colon = strchr(test, ':');
+        if (!state_count(test, &state.test_from) || !colon || !state_count(colon + 1, &state.test_to) ||
+                !state.test_from || state.test_to <= state.test_from || state.test_to - state.test_from > 100000u)
+            return 0;
+        state.first = calloc(state.test_to - state.test_from + 1u, sizeof *state.first);
+        if (!state.first) return 0;
+    }
+    if (stop && (!state_count(stop, &state.stop_at) || !state.stop_at || strchr(stop, ':'))) return 0;
+    if (hashes && !(state.hashes = fopen(hashes, "w"))) return 0;
+    kr_state_block("headless-safe-points", &state.at, sizeof state.at, KR_STATE_HOST);
+    if (hashes || save || load || test || stop) kr_safe_points(state_safe_point, NULL);
+    return 1;
+}
 
 #ifdef KR_TRACE
 uint32_t kr_trace_ring[256];
@@ -332,6 +500,13 @@ int main(int argc, char **argv) {
     }
     uint32_t base = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 0) : 0x8C010000u;
     kr_runtime_init();
+    kr_files_register_state();
+    kr_backup_register_state();
+    if (!state_configure()) {
+        fprintf(stderr, "katana-recomp: invalid KR_STATE_HASHES (a file to write), KR_STATE_SAVE (N:FILE), "
+                        "KR_STATE_LOAD (FILE), KR_STATE_TEST (N:M, M after N) or KR_STATE_STOP (N)\n");
+        return 2;
+    }
 #ifdef KR_TRACE
     signal(SIGABRT, dump_trace);
     uint64_t seconds = 20;

@@ -6,6 +6,7 @@
 #include "kr/kr_aica.h"
 #include "kr/kr.h"
 #include "kr/kr_mixer.h"
+#include "kr/kr_state.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +35,7 @@ typedef struct {
     int loop, playing;
 } voice;
 
-static struct {
+static struct sound_interface {
     uint8_t *ram;
     uint32_t doorbell;
     uint32_t ring;
@@ -460,6 +461,25 @@ static void consume_requests(void) {
     }
 }
 
+/* The sound interface's part of a save state: all of it but the pointer to sound memory. */
+static size_t state_size(void *user) { (void)user; return sizeof aica; }
+static void state_save(void *user, uint8_t *out) {
+    (void)user;
+    struct sound_interface copy = aica;
+    copy.ram = NULL;
+    memcpy(out, &copy, sizeof copy);
+}
+static int state_load(void *user, const uint8_t *in, size_t size, int apply) {
+    (void)user;
+    if (size != sizeof aica) return 0;
+    if (apply) {
+        uint8_t *ram = aica.ram;
+        memcpy(&aica, in, sizeof aica);
+        aica.ram = ram;
+    }
+    return 1;
+}
+
 void kr_aica_reset(uint8_t *ram) {
     log_requests = getenv("KR_LOG_AICA") != NULL;    /* every request the driver is sent, as four words */
     memset(&aica, 0, sizeof aica);
@@ -467,6 +487,7 @@ void kr_aica_reset(uint8_t *ram) {
     mix_cd_defaults();
     aica.ram = ram;
     aica.clear_on_doorbell = 1;
+    kr_state_part("aica", &(kr_state_code){state_size, state_save, state_load, NULL}, KR_STATE_GAME);
 }
 
 int kr_aica_write(uint32_t off, uint32_t size, uint32_t v) {
