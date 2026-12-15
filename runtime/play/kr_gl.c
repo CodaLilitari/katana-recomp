@@ -92,15 +92,19 @@ uint8_t *kr_vram_ptr(void);
     X(void, GenSamplers, (GLsizei, GLuint *)) \
     X(void, GenTextures, (GLsizei, GLuint *)) \
     X(void, GenVertexArrays, (GLsizei, GLuint *)) \
+    X(void, GetFloatv, (GLenum, GLfloat *)) \
+    X(void, GetIntegerv, (GLenum, GLint *)) \
     X(void, GetProgramInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *)) \
     X(void, GetProgramiv, (GLuint, GLenum, GLint *)) \
     X(void, GetShaderInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *)) \
     X(void, GetShaderiv, (GLuint, GLenum, GLint *)) \
     X(const GLubyte *, GetString, (GLenum)) \
+    X(const GLubyte *, GetStringi, (GLenum, GLuint)) \
     X(GLint, GetUniformLocation, (GLuint, const GLchar *)) \
     X(void, LinkProgram, (GLuint)) \
     X(void, PixelStorei, (GLenum, GLint)) \
     X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)) \
+    X(void, SamplerParameterf, (GLuint, GLenum, GLfloat)) \
     X(void, SamplerParameteri, (GLuint, GLenum, GLint)) \
     X(void, Scissor, (GLint, GLint, GLsizei, GLsizei)) \
     X(void, ShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *)) \
@@ -269,6 +273,7 @@ static struct {
 
     GLuint program, vao, vbo, fbo, color, depth, fog_table, white;
     GLuint samplers[2][2][3][3];             /* [mipmaps][linear][wrap s][wrap t] */
+    float anisotropy;                        /* for the mipmapped ones: 1 is none */
     GLint u_view, u_uv_scale, u_flags, u_shading, u_fog, u_alpha_ref;
     GLint u_fog_ram, u_fog_vert, u_fog_density, u_clamp_min, u_clamp_max;
 
@@ -442,7 +447,23 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     g.white = target(0, GL_RGBA8, GL_BGRA, GL_UNSIGNED_BYTE, 1, 1);
     gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_BGRA, GL_UNSIGNED_BYTE, &white);
 
-    /* A pack's images have mipmaps: shrunk on screen they are filtered between levels. */
+    /* A pack's images have mipmaps: shrunk on screen they are filtered between levels. Seen at a
+     * glancing angle (the ground ahead), filtering between levels alone blurs them far more
+     * than the console's single level looked, so they are also filtered anisotropically, up
+     * to 16 samples, where the driver can (GL 4.6, and an extension everywhere before it). */
+    float anisotropy = 0;
+    GLint extensions = 0;
+    gl.GetIntegerv(0x821D /* GL_NUM_EXTENSIONS */, &extensions);
+    for (GLint i = 0; i < extensions; i++) {
+        const char *name = (const char *)gl.GetStringi(0x1F03 /* GL_EXTENSIONS */, (GLuint)i);
+        if (name && (!strcmp(name, "GL_ARB_texture_filter_anisotropic") ||
+                     !strcmp(name, "GL_EXT_texture_filter_anisotropic"))) {
+            gl.GetFloatv(0x84FF /* GL_MAX_TEXTURE_MAX_ANISOTROPY */, &anisotropy);
+            break;
+        }
+    }
+    if (anisotropy > 16.0f) anisotropy = 16.0f;
+    g.anisotropy = anisotropy > 1.0f ? anisotropy : 1.0f;
     static const GLint wraps[3] = {GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE};
     static const GLint shrink[2][2] = {{GL_NEAREST, GL_LINEAR}, {GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_LINEAR}};
     for (unsigned m = 0; m < 2; m++)
@@ -455,6 +476,8 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
                     gl.SamplerParameteri(id, GL_TEXTURE_MAG_FILTER, f ? GL_LINEAR : GL_NEAREST);
                     gl.SamplerParameteri(id, GL_TEXTURE_WRAP_S, wraps[s]);
                     gl.SamplerParameteri(id, GL_TEXTURE_WRAP_T, wraps[t]);
+                    if (m && f && g.anisotropy > 1.0f)
+                        gl.SamplerParameterf(id, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, g.anisotropy);
                     g.samplers[m][f][s][t] = id;
                 }
 
@@ -466,8 +489,9 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     g.alpha_ref = 255;
     g.half_offset = 7;
     g.ready = 1;
-    fprintf(stderr, "katana-recomp: OpenGL %s on %s, %u x %u\n", (const char *)gl.GetString(GL_VERSION),
-            (const char *)gl.GetString(GL_RENDERER), g.width, g.height);
+    fprintf(stderr, "katana-recomp: OpenGL %s on %s, %u x %u, %s %gx\n", (const char *)gl.GetString(GL_VERSION),
+            (const char *)gl.GetString(GL_RENDERER), g.width, g.height, "anisotropic filtering of pack images",
+            (double)g.anisotropy);
     return 1;
 }
 
