@@ -90,7 +90,7 @@ Two variables make a run reproducible without a person:
 KR_LOG_INPUT=1 KR_PLAY_INPUT="60:+Enter,66:-Enter,120:mx40,130:m+1,140:m-1" kr_play 1ST_READ.BIN --disc TRACKS --bindings controls.txt
 ```
 
-`KR_LOG_INPUT` prints the controller whenever it changes: `katana-recomp: input: frame 60 buttons 0008 stick 80 80 triggers 00 00`. `KR_PLAY_INPUT` is a comma-separated list of `FRAME:WHAT`, frames not decreasing. Both number frames as [controller scripts](maple.md#headless-input) do, by the virtual clock, so an event staged at frame 90 and a script entry at frame 90 reach the game on the same controller poll. (The runtime calls the window at line 480 of each frame, just before that frame's poll; counting those calls instead would put every event a frame early.)
+`KR_LOG_INPUT` prints the controller whenever it changes: `katana-recomp: input: frame 60 buttons 0008 stick 80 80 triggers 00 00`. `KR_PLAY_INPUT` is a comma-separated list of `FRAME:WHAT`, frames not decreasing. Both number frames as [controller scripts](maple.md#headless-input) do, by the virtual clock, so an event staged at frame 90 and a script entry at frame 90 reach the game on the same controller poll. (The runtime calls the window at line 480 of each frame, just before that frame's poll; counting those calls instead would put every event a frame early. In OpenDemolition that made the whole game run a frame ahead of its script, so every numbered render request showed another moment.)
 
 | `WHAT` | Stages |
 | --- | --- |
