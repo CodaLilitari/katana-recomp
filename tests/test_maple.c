@@ -144,6 +144,33 @@ static uint16_t pressed_at(kr_ctx *c, uint64_t cycles) {
     return (uint16_t)~kr_read32(c, RECV + 8);
 }
 
+/* The stick and triggers: from the host, and from a script change that names them. */
+static void test_analog(kr_ctx *c) {
+    reset_input(NULL, 0);
+    kr_maple_set_analog(0x10, 0xF0, 0x33, 0xCC);                  /* X, Y, left trigger, right trigger */
+    assert(pressed_at(c, 0) == 0);
+    assert(kr_read32(c, RECV + 8) == 0x33CCFFFFu);                /* buttons, then right, then left */
+    assert(kr_read32(c, RECV + 12) == 0x8080F010u);               /* X, Y, and the second stick at rest */
+    reset_input("2:0010:ff80a055,4:0000,6:0004:00000000", 0);
+    assert(pressed_at(c, 0) == 0 && kr_read32(c, RECV + 8) == 0x0000FFFFu);   /* a reset centres and releases */
+    kr_maple_set_analog(0x10, 0xF0, 0x33, 0xCC);
+    assert(pressed_at(c, FRAME_CYCLES) == 0);
+    assert(kr_read32(c, RECV + 8) == 0x33CCFFFFu);                /* the host's, until a change names them */
+    assert(pressed_at(c, 2 * FRAME_CYCLES) == 0x0010u);
+    assert(kr_read32(c, RECV + 8) == 0xA055FFEFu && kr_read32(c, RECV + 12) == 0x808080FFu);
+    assert(pressed_at(c, 4 * FRAME_CYCLES) == 0);                 /* a change that does not name them: the host's */
+    assert(kr_read32(c, RECV + 8) == 0x33CCFFFFu && kr_read32(c, RECV + 12) == 0x8080F010u);
+    assert(pressed_at(c, 6 * FRAME_CYCLES) == 0x0004u);           /* all zero is a setting too */
+    assert(kr_read32(c, RECV + 8) == 0x0000FFFBu && kr_read32(c, RECV + 12) == 0x80800000u);
+    kr_maple_set_analog(0x80, 0x80, 0, 0);
+    static const char *const bad[] = {"1:8:", "1:8:8080", "1:8:808000000", "1:8:8080g000", "1:8:80800000:1", "1::80800000"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        reset_input(bad[i], 0);
+        assert(pressed_at(c, UINT64_MAX) == 0);
+    }
+    reset_input(NULL, 0);
+}
+
 /* Must run before the first runtime reset. */
 static void test_standalone_input(kr_ctx *c) {
     set_environment("KR_MAPLE_SCRIPT", "0:2");
@@ -354,6 +381,7 @@ int main(void) {
     test_response_recipient(&c);
     test_scripted_start_is_one_poll(&c);
     test_script_transitions(&c);
+    test_analog(&c);
 #ifdef KR_TRACE
     test_script_waits(&c);
 #else

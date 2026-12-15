@@ -30,6 +30,8 @@ static struct {
     uint64_t frame;                 /* counted from where its part begins */
     uint16_t pressed;
     uint8_t part;
+    uint8_t analog;                 /* the change also sets the stick and triggers */
+    uint8_t x, y, left, right;
 } script[MAPLE_MAX_CHANGES];
 static unsigned script_count;
 static uint32_t wait_for[MAPLE_MAX_WAITS];
@@ -94,7 +96,7 @@ static unsigned parse_script(const char *p) {
         p++;
 
         unsigned mask = 0, digits = 0;
-        while (*p && *p != ',') {
+        while (*p && *p != ',' && *p != ':') {
             unsigned digit;
             if (*p >= '0' && *p <= '9') digit = (unsigned)(*p - '0');
             else if (*p >= 'a' && *p <= 'f') digit = (unsigned)(*p - 'a') + 10u;
@@ -105,6 +107,25 @@ static unsigned parse_script(const char *p) {
             p++;
         }
         if (!digits) return script_error(entry, "missing button mask");
+        /* Optionally the stick and the triggers: eight hex digits, X Y left right. */
+        uint32_t analog = 0;
+        script[count].analog = *p == ':';
+        if (*p == ':') {
+            for (digits = 0, p++; *p && *p != ','; p++) {
+                unsigned digit;
+                if (*p >= '0' && *p <= '9') digit = (unsigned)(*p - '0');
+                else if (*p >= 'a' && *p <= 'f') digit = (unsigned)(*p - 'a') + 10u;
+                else if (*p >= 'A' && *p <= 'F') digit = (unsigned)(*p - 'A') + 10u;
+                else return script_error(entry, "expected hexadecimal stick and triggers");
+                if (++digits > 8) return script_error(entry, "stick and triggers exceed eight hex digits");
+                analog = analog << 4 | digit;
+            }
+            if (digits != 8) return script_error(entry, "stick and triggers need eight hex digits");
+        }
+        script[count].x = (uint8_t)(analog >> 24);
+        script[count].y = (uint8_t)(analog >> 16);
+        script[count].left = (uint8_t)(analog >> 8);
+        script[count].right = (uint8_t)analog;
         script[count].frame = frame;
         script[count].pressed = (uint16_t)mask;
         script[count].part = (uint8_t)wait_count;
@@ -147,6 +168,8 @@ void kr_maple_reset(void) {
     load_inputs();
 }
 
+static unsigned scripted_change;     /* the change in force at the last poll: its place in the script, or 0 */
+
 /* Find the last change at or before this frame, independent of poll order. Parts can
  * overlap in time; of two changes on one frame the later in the script holds. */
 static uint16_t scripted_buttons(void) {
@@ -167,6 +190,7 @@ static uint16_t scripted_buttons(void) {
                 (unsigned long long)frame, lo, (unsigned)script[lo - 1].pressed);
     last_change = lo;
 #endif
+    scripted_change = lo;
     return lo ? script[lo - 1].pressed : 0;
 }
 
@@ -272,8 +296,17 @@ void kr_maple_frame(kr_ctx *c, uint32_t desc) {
         }
 
         uint16_t sample = buttons;
+        uint8_t x = stick_x, y = stick_y, left = trigger_l, right = trigger_r;
         if (start_once < 0) load_inputs(); /* standalone use without runtime init */
-        if (script_count) sample |= scripted_buttons();
+        if (script_count) {
+            sample |= scripted_buttons();
+            if (scripted_change && script[scripted_change - 1].analog) {
+                x = script[scripted_change - 1].x;         /* a change that names them sets them */
+                y = script[scripted_change - 1].y;
+                left = script[scripted_change - 1].left;
+                right = script[scripted_change - 1].right;
+            }
+        }
         if (start_once) {
             sample |= MAPLE_START;
 #ifdef KR_TRACE
@@ -286,8 +319,8 @@ void kr_maple_frame(kr_ctx *c, uint32_t desc) {
         /* Condition bytes in order: buttons (two), right trigger, left trigger, then
          * stick X, stick Y and the unused second stick. */
         kr_write32(c, recv + 8, (uint32_t)(uint16_t)~sample |
-                                (uint32_t)trigger_r << 16 | (uint32_t)trigger_l << 24);
-        kr_write32(c, recv + 12, 0x80800000u | (uint32_t)stick_y << 8 | stick_x);
+                                (uint32_t)right << 16 | (uint32_t)left << 24);
+        kr_write32(c, recv + 12, 0x80800000u | (uint32_t)y << 8 | x);
         break;
     }
     default:

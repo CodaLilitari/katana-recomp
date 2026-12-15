@@ -24,6 +24,8 @@ KR_MAPLE_SCRIPT=90:0008,96:0000,300:0008,306:0000
 
 Each comma-separated entry pairs a decimal frame number with one to four hexadecimal digits for the pressed-button mask. Use a single colon between them and omit whitespace, signs and `0x` prefixes. Frame zero starts at cycle zero. The controller computes the frame as `kr_cycles / (200000000ull / 60u)`, matching the virtual clock in `runtime/src/kr_dev.c`.
 
+An entry can also set the stick and the triggers: a second colon and eight hexadecimal digits, two each for stick X, stick Y, the left trigger and the right trigger. `4000:0010:ff800000` holds Up with the stick fully right from frame 4000, and `4350:0000:80800000` centres it again. While such an entry is in force its four values replace the ones from `kr_maple_set_analog()`; an entry without the field leaves them to the host. A reset centres the host's stick and releases its triggers.
+
 Each valid poll uses the latest mask at or before that frame. The script starts neutral, holds the final mask indefinitely and skips presses that ended between polls. A zero mask releases all scripted buttons. The controller combines this mask, `kr_maple_set_buttons()` and the one-shot Start with bitwise OR before converting to active-low. A `KR_TRACE` build logs the frame, entry number and mask when a poll first observes a new entry.
 
 ### Waiting for the game
