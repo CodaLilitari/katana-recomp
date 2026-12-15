@@ -81,5 +81,5 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 - [x] [Two to four players](input.md#two-to-four-players): the [controller model](maple.md#ports-b-to-d) answers on ports A to D, and the bindings say which port the keyboard and each gamepad play
 - [ ] Vibration, changing bindings while the game runs, two people on one keyboard
 - Texture dump and replacement by hash (HD texture packs)
-- Resolution (an internal scale factor exists; above 1, [packed sprites bleed into each other](play.md#the-gpu-renderer)), widescreen and frame-pacing hooks
+- Resolution (an internal scale factor; above 1, [sprites keep the pixels they cover at scale 1](play.md#the-gpu-renderer)), widescreen and frame-pacing hooks
 - Netcode support: GGPO integration, state hashing, a relay for players behind NAT

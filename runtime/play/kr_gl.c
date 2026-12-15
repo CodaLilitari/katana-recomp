@@ -38,6 +38,7 @@
 #include "kr_geometry.h"
 #include "kr_material.h"
 #include "kr_scene.h"
+#include "kr_sprite.h"
 
 #include <SDL3/SDL_opengl.h>
 
@@ -124,28 +125,35 @@ static const char vertex_source[] =
     "layout(location = 1) in vec2 a_uv;\n"
     "layout(location = 2) in vec4 a_base;\n"       /* bytes B, G, R, A */
     "layout(location = 3) in vec4 a_offset;\n"
+    "layout(location = 4) in vec4 a_rect;\n"       /* a sprite's texture rectangle: u, v low, then high */
     "uniform vec3 u_view;\n"                       /* 2/width, 2/height, position bias */
     "uniform vec2 u_uv_scale;\n"
     "out vec2 v_uv;\n"
     "out vec4 v_base;\n"
     "out vec4 v_offset;\n"
+    "flat out vec4 v_rect;\n"
     "void main() {\n"
     "    float w = 1.0 / a_position.z;\n"
     "    vec2 p = (a_position.xy + u_view.z) * u_view.xy;\n"
     "    gl_Position = vec4((p.x - 1.0) * w, (1.0 - p.y) * w, 0.0, w);\n"
     "    v_uv = a_uv * u_uv_scale;\n"
+    "    v_rect = a_rect * u_uv_scale.xyxy;\n"
     "    v_base = a_base.bgra;\n"
     "    v_offset = a_offset.bgra;\n"
     "}\n";
 
 /* u_flags: 1 textured, 2 offset colour, 4 use vertex alpha, 8 ignore texture alpha,
  * 16 punch-through, 32 colour clamp. The order of operations follows kr_shade and
- * kr_fog in the CPU reference. */
+ * kr_fog in the CPU reference.
+ *
+ * v_rect, when its low u is not above its high u, is the texture rectangle of a sprite
+ * drawn above scale 1 (see add_sprite): its samples are kept half a texel inside it. */
 static const char fragment_source[] =
     "#version 330 core\n"
     "in vec2 v_uv;\n"
     "in vec4 v_base;\n"
     "in vec4 v_offset;\n"
+    "flat in vec4 v_rect;\n"
     "uniform sampler2D u_texture;\n"
     "uniform sampler2D u_fog_table;\n"
     "uniform int u_flags;\n"
@@ -174,7 +182,15 @@ static const char fragment_source[] =
     "    if ((u_flags & 4) == 0) base.a = 1.0;\n"
     "    vec4 c = base;\n"
     "    if ((u_flags & 1) != 0) {\n"
-    "        vec4 t = texture(u_texture, v_uv);\n"
+    "        vec2 dx = dFdx(v_uv), dy = dFdy(v_uv);\n"
+    "        vec4 t;\n"
+    "        if (v_rect.x <= v_rect.z) {\n"
+    "            vec2 half_texel = 0.5 / vec2(textureSize(u_texture, 0));\n"
+    "            vec2 low = v_rect.xy + half_texel;\n"
+    "            t = textureGrad(u_texture, clamp(v_uv, low, max(v_rect.zw - half_texel, low)), dx, dy);\n"
+    "        } else {\n"
+    "            t = texture(u_texture, v_uv);\n"
+    "        }\n"
     "        if ((u_flags & 8) != 0) t.a = 1.0;\n"
     "        if (u_shading == 0) c = t;\n"
     "        else if (u_shading == 1) c = vec4(base.rgb * t.rgb, t.a);\n"
@@ -203,6 +219,7 @@ static const char fragment_source[] =
 typedef struct {
     float x, y, q, u, v;
     uint32_t base, offset;
+    float rect[4];          /* a sprite's texture rectangle above scale 1 (u, v low, u, v high); else 1, 1, 0, 0 */
 } vertex;
 
 typedef struct {
@@ -385,6 +402,8 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     gl.VertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(vertex), (const void *)offsetof(vertex, base));
     gl.EnableVertexAttribArray(3);
     gl.VertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(vertex), (const void *)offsetof(vertex, offset));
+    gl.EnableVertexAttribArray(4);
+    gl.VertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(vertex), (const void *)offsetof(vertex, rect));
 
     g.scale = scale;
     gl.GenFramebuffers(1, &g.fbo);
@@ -588,6 +607,8 @@ static void put(vertex *out, const kr_vertex *v) {
     out->v = (float)v->v;
     out->base = v->base;
     out->offset = v->offset;
+    out->rect[0] = out->rect[1] = 1.0f;       /* no rectangle */
+    out->rect[2] = out->rect[3] = 0.0f;
 }
 
 /* A repeating texture looks the same when a triangle's coordinates all move by a whole
@@ -652,6 +673,34 @@ static void probe(const kr_triangle *t, unsigned segment, int sorted) {
             v[2].base, v[2].offset);
 }
 
+/* A sprite above scale 1 covers exactly the pixels it covers at scale 1 (kr_sprite.h):
+ * Demolition's menu text has slivers between letters, less than a pixel wide and zero
+ * texels wide, that draw nothing at 640 x 480 and drew thin lines at twice that. Its
+ * samples are also kept half a texel inside its texture rectangle, which its moved edges
+ * could otherwise reach past. The rectangle comes from one triangle: a sprite's two
+ * triangles share the diagonal between opposite corners, so each spans the whole of it.
+ * Returns 0 to leave the triangle as it is (no area to take planes from). */
+static int add_sprite(const kr_triangle *t, vertex *out) {
+    kr_sprite_corner in[3], moved[3];
+    for (unsigned k = 0; k < 3; k++)
+        in[k] = (kr_sprite_corner){t->v[k].x, t->v[k].y, t->v[k].q, out[k].u, out[k].v};
+    int textured = (t->pcw & 8u) != 0;
+    if (!kr_sprite_snap(in, (g.half_offset & 1u) ? 0.0 : 0.5, textured, moved)) return 0;
+    if (textured) {
+        float rect[4] = {fminf(out[0].u, fminf(out[1].u, out[2].u)), fminf(out[0].v, fminf(out[1].v, out[2].v)),
+                         fmaxf(out[0].u, fmaxf(out[1].u, out[2].u)), fmaxf(out[0].v, fmaxf(out[1].v, out[2].v))};
+        for (unsigned k = 0; k < 3; k++) memcpy(out[k].rect, rect, sizeof rect);
+    }
+    for (unsigned k = 0; k < 3; k++) {
+        out[k].x = (float)moved[k].x;
+        out[k].y = (float)moved[k].y;
+        out[k].q = (float)moved[k].q;
+        out[k].u = (float)moved[k].u;
+        out[k].v = (float)moved[k].v;
+    }
+    return 1;
+}
+
 /* Append one list of one segment to the frame's vertex and batch arrays. */
 static int add_list(unsigned segment, unsigned list, int sorted, int depth_only) {
     unsigned n = 0;
@@ -695,6 +744,7 @@ static int add_list(unsigned segment, unsigned list, int sorted, int depth_only)
             out[k].u = (float)(t->v[k].u - du);
             out[k].v = (float)(t->v[k].v - dv);
         }
+        if (g.scale > 1 && (t->pcw >> 29) == 5u) add_sprite(t, out);
         current->count += 3;
     }
     return 1;

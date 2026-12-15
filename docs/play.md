@@ -69,11 +69,11 @@ Known differences from the reference:
 | Triangles with a vertex at or behind the eye plane | Skipped; counted as `dropped` |
 | Mip-map selection | Largest level only, like the reference |
 | Framebuffer writes that bypass the tile accelerator | Not shown |
-| Bilinear filtering above `--scale 1` | Text and other sprites packed in one texture pick up thin lines from their neighbours (below) |
+| Sprites above `--scale 1` | Drawn over the pixels they cover at scale 1, not the finer ones they would cover (below) |
 
 The program prints these counters when it exits.
 
-**Above `--scale 1`, packed sprites bleed.** At the console's resolution a sprite drawn one texel to a pixel is sampled at texel centres, so bilinear filtering returns its own texels exactly. At `--scale 2` the samples nearest a sprite's edge fall a quarter texel outside it, and the filter mixes in the next sprite of the same texture. Demolition's menu text shows it: a faint vertical line after some letters, found on 15 December 2026 comparing frames at both scales. The fix to try is to keep each such sprite's samples half a texel inside its own texture rectangle; until then `--scale 1` is the faithful picture.
+**Above `--scale 1`, a sprite covers the pixels it covers at scale 1.** Games draw text and other flat art as sprites, often at fractional positions and sizes, and the console shows a pixel of a sprite only when the pixel's centre lies inside it. Demolition's menu text has slivers between some letters, 0.4 pixels and no texels wide, that cover no centre at 640 × 480 and draw nothing. At `--scale 2` each covered a column of half-pixels and showed as a thin line after a letter. So above scale 1 the renderer moves a sprite's corners to the scale-1 pixel edges around the centres it covers, and evaluates its depth and texture coordinates from its own planes there ([`kr_sprite.c`](../runtime/play/kr_sprite.c), tested by `tests/test_sprite.c` with 15 deliberate faults each noticed). It also keeps the sprite's samples half a texel inside its texture rectangle, which the moved edges could otherwise reach past. On 15 December 2026 that removed the lines from the three Demolition frames compared at `--scale 2` (choosing an arena, choosing a contestant, and a battle's "Boba Fett Targeted"), and left a frame at `--scale 1` the same byte for byte. Polygons are left as they are: finer detail is what a higher scale is for. The first diagnosis, the same day, blamed bilinear filtering at sprite edges; Demolition's text is point-sampled, and `--probe` on a line found the slivers.
 
 ## Checking it
 
