@@ -25,6 +25,17 @@ void kr_maple_set_buttons(uint16_t pressed);
  * triggers (0 released, 255 fully pressed). The reset state is centred and released. */
 void kr_maple_set_analog(uint8_t x, uint8_t y, uint8_t left_trigger, uint8_t right_trigger);
 
+/* The same for any port, 0 to 3 for A to D: the two calls above are port A's. */
+void kr_maple_set_port(unsigned port, uint16_t pressed, uint8_t x, uint8_t y,
+                       uint8_t left_trigger, uint8_t right_trigger);
+void kr_maple_set_port_analog(unsigned port, uint8_t x, uint8_t y, uint8_t left_trigger, uint8_t right_trigger);
+
+/* Plug a controller into port B, C or D, or pull it out. Port A always has one. A port
+ * also answers when KR_MAPLE_PORTS counts it in (KR_MAPLE_PORTS=2: A and B) or the
+ * script names it (docs/maple.md). A reset keeps what the host connected. */
+void kr_maple_connect(unsigned port, int connected);
+int kr_maple_connected(unsigned port);
+
 #ifdef __cplusplus
 }
 #endif

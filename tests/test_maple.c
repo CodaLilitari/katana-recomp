@@ -144,6 +144,96 @@ static uint16_t pressed_at(kr_ctx *c, uint64_t cycles) {
     return (uint16_t)~kr_read32(c, RECV + 8);
 }
 
+static uint16_t pressed_on(kr_ctx *c, unsigned port, uint64_t cycles) {
+    kr_cycles = cycles;
+    uint32_t address = port << 6 | 0x20u;
+    assert(request(c, 0x09, address, port << 6, CONTROLLER) == frame_word(0x08000003u | (port << 6) << 16 | address << 8));
+    return (uint16_t)~kr_read32(c, RECV + 8);
+}
+
+/* Ports B to D: connected by the host, by KR_MAPLE_PORTS or by the script, each with its own state. */
+static void test_ports(kr_ctx *c) {
+    static const uint32_t address[4] = {0x20, 0x60, 0xA0, 0xE0};
+    reset_input(NULL, 0);
+    for (unsigned p = 1; p < 4; p++) {                        /* nothing on B, C or D at first */
+        assert(!kr_maple_connected(p));
+        assert(request(c, 0x01, address[p], p << 6, 0) == 0xFFFFFFFFu);
+        assert(request(c, 0x09, address[p], p << 6, CONTROLLER) == 0xFFFFFFFFu);
+    }
+    assert(kr_maple_connected(0) && !kr_maple_connected(4));
+
+    kr_maple_connect(1, 1);                                   /* plugged in: it answers from its own address */
+    assert(kr_maple_connected(1) && !kr_maple_connected(2));
+    assert(request(c, 0x01, 0x60, 0x40, 0) == frame_word(0x0540601Cu));
+    assert_text(c, RECV + 22, 30, "Dreamcast Controller");
+    assert(request(c, 0x02, 0x60, 0x40, 0) == frame_word(0x06406030u));
+    assert(request(c, 0x7F, 0x60, 0x40, 0) == frame_word(0xFD406000u));
+    assert(request(c, 0x01, 0x61, 0x40, 0) == 0xFFFFFFFFu);  /* nothing in its expansion slots */
+    assert(request(c, 0x01, 0x41, 0x40, 0) == 0xFFFFFFFFu);
+    assert(request(c, 0x01, 0xA0, 0x80, 0) == 0xFFFFFFFFu);  /* C is still empty */
+
+    kr_maple_set_port(1, 0x0014u, 0x10, 0xF0, 0x33, 0xCC);  /* each port its own state */
+    assert(pressed_on(c, 1, 0) == 0x0014u);
+    assert(kr_read32(c, RECV + 8) == 0x33CCFFEBu && kr_read32(c, RECV + 12) == 0x8080F010u);
+    assert(pressed_on(c, 0, 0) == 0);
+    assert(kr_read32(c, RECV + 8) == 0x0000FFFFu && kr_read32(c, RECV + 12) == 0x80808080u);
+    kr_maple_set_buttons(0x0400u);                            /* port A's calls leave B alone */
+    kr_maple_set_analog(0x00, 0x80, 0, 0xFF);
+    assert(pressed_on(c, 1, 0) == 0x0014u && kr_read32(c, RECV + 12) == 0x8080F010u);
+    assert(pressed_on(c, 0, 0) == 0x0400u && kr_read32(c, RECV + 8) == 0x00FFFBFFu);   /* right trigger in byte 2 */
+    kr_maple_set_port(4, 0xFFFFu, 0, 0, 0, 0);               /* no port E */
+    kr_maple_connect(4, 1);
+    assert(!kr_maple_connected(4));
+    kr_maple_connect(0, 0);                                   /* port A cannot be pulled out */
+    assert(kr_maple_connected(0));
+
+    reset_input(NULL, 1);                                     /* a reset keeps the plug, centres the state */
+    assert(kr_maple_connected(1));
+    assert(pressed_on(c, 1, 0) == 0 && kr_read32(c, RECV + 12) == 0x80808080u);
+    assert(pressed_on(c, 0, 0) == 0x0008u);                   /* the scripted Start is port A's only */
+    kr_maple_connect(1, 0);                                   /* pulled out */
+    assert(request(c, 0x01, 0x60, 0x40, 0) == 0xFFFFFFFFu);
+
+    set_environment("KR_MAPLE_PORTS", "3");                   /* counted in: A, B and C */
+    reset_input(NULL, 0);
+    assert(kr_maple_connected(1) && kr_maple_connected(2) && !kr_maple_connected(3));
+    assert(request(c, 0x01, 0xA0, 0x80, 0) == frame_word(0x0580A01Cu));
+    assert(request(c, 0x01, 0xE0, 0xC0, 0) == 0xFFFFFFFFu);
+    static const char *const bad_ports[] = {"0", "5", "x", "12", " 2"};
+    for (size_t i = 0; i < sizeof bad_ports / sizeof bad_ports[0]; i++) {
+        set_environment("KR_MAPLE_PORTS", bad_ports[i]);      /* ignored, with a message */
+        reset_input(NULL, 0);
+        assert(!kr_maple_connected(1));
+    }
+    set_environment("KR_MAPLE_PORTS", NULL);
+
+    /* A script names a port with a letter, in one timeline with the others. */
+    reset_input("2:0004,B2:0010,b4:0020:ff800000,D5:0002,6:0000,B8:0000", 0);
+    assert(kr_maple_connected(1) && !kr_maple_connected(2) && kr_maple_connected(3));
+    assert(pressed_on(c, 0, 1 * FRAME_CYCLES) == 0 && pressed_on(c, 1, 1 * FRAME_CYCLES) == 0);
+    assert(pressed_on(c, 0, 2 * FRAME_CYCLES) == 0x0004u && pressed_on(c, 1, 2 * FRAME_CYCLES) == 0x0010u);
+    assert(pressed_on(c, 1, 4 * FRAME_CYCLES) == 0x0020u && kr_read32(c, RECV + 12) == 0x808080FFu);
+    assert(pressed_on(c, 0, 4 * FRAME_CYCLES) == 0x0004u && kr_read32(c, RECV + 12) == 0x80808080u);
+    assert(pressed_on(c, 3, 5 * FRAME_CYCLES) == 0x0002u && pressed_on(c, 3, 4 * FRAME_CYCLES) == 0);
+    assert(pressed_on(c, 0, 6 * FRAME_CYCLES) == 0 && pressed_on(c, 1, 6 * FRAME_CYCLES) == 0x0020u);
+    assert(pressed_on(c, 1, 8 * FRAME_CYCLES) == 0 && pressed_on(c, 3, 8 * FRAME_CYCLES) == 0x0002u);
+    kr_maple_set_port(1, 0x0400u, 0x80, 0x80, 0, 0);          /* the host's buttons add to the script's */
+    assert(pressed_on(c, 1, 2 * FRAME_CYCLES) == 0x0410u);
+    kr_maple_set_port(1, 0, 0x80, 0x80, 0, 0);
+    reset_input("A3:0004", 0);                                /* naming port A is the same as not */
+    assert(pressed_on(c, 0, 3 * FRAME_CYCLES) == 0x0004u && !kr_maple_connected(1));
+    /* Frames rise strictly for each port, not across them. */
+    static const char *const bad[] = {"B4:0010,B4:0020", "B6:0010,4:0004,B5:0000", "E4:0010", "B:0010", "BB4:0010",
+                                      "4:0004,A4:0000"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        reset_input(bad[i], 0);
+        assert(!kr_maple_connected(1) && pressed_on(c, 0, UINT64_MAX / 2) == 0);
+    }
+    reset_input("4:0004,B4:0010,4x", 0);                     /* a bad entry anywhere drops the ports too */
+    assert(!kr_maple_connected(1));
+    reset_input(NULL, 0);
+}
+
 /* The stick and triggers: from the host, and from a script change that names them. */
 static void test_analog(kr_ctx *c) {
     reset_input(NULL, 0);
@@ -382,6 +472,7 @@ int main(void) {
     test_scripted_start_is_one_poll(&c);
     test_script_transitions(&c);
     test_analog(&c);
+    test_ports(&c);
 #ifdef KR_TRACE
     test_script_waits(&c);
 #else
