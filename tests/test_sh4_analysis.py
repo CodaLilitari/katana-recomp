@@ -91,6 +91,38 @@ class JumpTables(unittest.TestCase):
                         self.assertFalse(fn.braf_targets)
                         self.assertIn((0x1014, "braf"), fn.unresolved)
 
+    def test_biased_byte_table_with_delay_slot_shift(self):
+        # Mortal Kombat Gold's menu dispatch: the index is biased (add #-60)
+        # before the bound check, and the guard's delay slot shifts an
+        # unrelated register (shll2 r0) rather than scaling the index.
+        for slot, resolved in ((0x4008, True), (0x4208, False)):  # shll2 r0 / r2
+            with self.subTest(slot=slot):
+                words = [
+                    0xE10E,  # mov #14,r1
+                    0x6243,  # mov r4,r2
+                    0x72C4,  # add #-60,r2
+                    0x3216,  # cmp/hi r1,r2
+                    0x8D16,  # bt/s default (0x1038)
+                    slot,    # delay slot
+                    0xC701,  # mova table,r0 (0x1014)
+                    0x012C,  # mov.b @(r0,r2),r1
+                    0x0123,  # braf r1
+                    0x0009,  # nop
+                ]
+                data = struct.pack("<" + "H" * len(words), *words)
+                data += bytes([0x20] * 15 + [0])          # table at 0x1014
+                data += struct.pack("<" + "H" * 8, *([0x0009] * 8))
+                data += struct.pack("<HHHH", 0x000B, 0x0009, 0x000B, 0x0009)
+                binary = Binary(data, 0x1000)
+                fn = discover(binary, [0x1000], scan_pointers=False,
+                              scan_gaps=False).functions[0x1000]
+                if resolved:
+                    self.assertEqual(fn.braf_targets, {0x1010: [0x1034] * 15})
+                    self.assertEqual(fn.tables, [(0x1014, 15, 1)])
+                else:
+                    self.assertFalse(fn.braf_targets)
+                    self.assertIn((0x1010, "braf"), fn.unresolved)
+
     def test_braf_uses_only_extension_after_the_load(self):
         # cmp/hs rejects index >= 1. The offset is either -128 or +128.
         for before in (False, True):

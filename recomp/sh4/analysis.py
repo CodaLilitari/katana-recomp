@@ -310,6 +310,12 @@ def _guarded_count(path: list[Instr], load: Instr, size: int) -> int | None:
         if ins.mnem == "shll" and guard is None and reload is None and ins.n == index and scale == 2:
             scale = 1
             continue
+        # A shift of an unrelated register in the guard branch's delay slot is
+        # also after the guard read T (Gold's menu dispatch shifts the value
+        # copy there). One that writes the index would change its scaling.
+        if ins.mnem == "shll2" and guard is None and reload is None and \
+                not _writes(ins, index):
+            continue
         if ins.mnem not in ("mov", "mov.l", "mov.w", "mov.b", "mova", "add", "xor", "nop",
                             "fmov", "sts.l", "extu.b", "extu.w"):
             return None
