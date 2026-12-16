@@ -241,6 +241,41 @@ static void boot_audio64(void) {
     for (unsigned i = 0; i < 64; i++) assert(get32(0xC34u + i * 4u) == 0);
 }
 
+static void send_packet(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3);
+
+/* AUDIO64 1.80c.2 (Mortal Kombat Gold) publishes the same first-free word
+ * as 1.90h.2 but keeps its response ring at 0x14A8 and its playback
+ * positions at 0x14F0. Recognition publishes the workspace and clears the
+ * positions; markers then land in the 1.80c.2 response ring. */
+static void test_audio64_180c_layout(void) {
+    fresh_ram(0);
+    kr_cycles = 0;
+    producer = 0;
+    kr_aica_control_write(1);
+    put32(IF_DOORBELL, 0xB400u);
+    put32(IF_REQUEST, 0xB200u);
+    put32(IF_RESPONSE, 0x14A8u);
+    put32(IF_POSITIONS, 0x14F0u);
+    memset(ram + 0x14F0u, 0xA5, 256);
+    kr_aica_control_write(0);
+    assert(get32(IF_FIRST_FREE) == 0x30040u);
+    for (unsigned i = 0; i < 64; i++) assert(get32(0x14F0u + i * 4u) == 0);
+
+    send_packet(0x000C0090u, 0x8B820u, 0x1000u, 0x00007803u);
+    send_packet(0x00FF009Cu, 0, 0x1000, 0);
+    send_packet(0x000C0092u, 0x1000, 0, 0);
+    kr_cycles = (KR_CPU_HZ * 4096u - 1u) / 22050u;
+    kr_aica_poll();
+    kr_aica_before_read(0x14F0u + 12 * 4u, 4);
+    assert(get32(0x14F0u + 12 * 4u) == 4095 && !kr_aica_pending());
+    kr_cycles++;
+    kr_aica_poll();
+    kr_aica_before_read(0x14F0u + 12 * 4u, 4);
+    assert(get32(0x14F0u + 12 * 4u) == 4096);
+    assert(get32(IF_RESPONSE) == 0x14A9u && ram[0x14A8] == 12);
+    assert(kr_aica_pending() == 0x20);
+}
+
 static void send_packet(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
     uint32_t slot = 0xB200u + 16u * (producer++ & 31u);
     put32(slot, w0);
@@ -658,6 +693,7 @@ int main(void) {
     test_interface_change_reinitialises_transport();
     test_same_address_driver_reload_reinitialises_ring();
     test_reset_and_workspace();
+    test_audio64_180c_layout();
     test_stereo_cursor();
     test_pitch_and_loop();
     test_invalid_channels_and_spans();

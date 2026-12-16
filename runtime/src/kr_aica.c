@@ -189,6 +189,23 @@ uint32_t kr_aica_control_read(void) {
     return aica.reset;
 }
 
+/* Measured AUDIO64 interface layouts. The doorbell, request-ring and
+ * first-free offsets in the interface header agree in both; the response
+ * and playback-position buffers sit elsewhere, and each driver publishes
+ * its own first-free word when its reset handler runs:
+ *
+ *   AUDIO64 1.90h.2 (19,180 bytes): response 0xBEC,  positions 0xC34
+ *   AUDIO64 1.80c.2 (20,732 bytes): response 0x14A8, positions 0x14F0
+ *
+ * Both publish 0x30040 (1.80c.2: stores of the literal at driver
+ * 0x144-0x154, to 0xEC and its own 0xB408).
+ * Do not assume other drivers share a table or allocation boundary. */
+static const struct { uint32_t response, positions, first_free; }
+    audio64_layouts[] = {
+        { 0xBECu,  0xC34u,  0x30040u },
+        { 0x14A8u, 0x14F0u, 0x30040u },
+    };
+
 void kr_aica_control_write(uint32_t value) {
     unsigned was_reset = aica.reset;
     aica.reset = value & 1u;
@@ -197,15 +214,17 @@ void kr_aica_control_write(uint32_t value) {
         return;
     }
     if (!was_reset || !aica.ram) return;
-    /* Only the measured AUDIO64 layout has a known workspace extent.
-     * Do not assume other drivers share its table or allocation boundary. */
     uint8_t *ram = aica.ram;
     if (load32(ram + IF_DOORBELL) != 0xB400u ||
         load32(ram + IF_REQUEST_RING) != 0xB200u ||
-        load32(ram + IF_RESPONSE) != 0xBECu ||
-        load32(ram + IF_POSITIONS) != 0xC34u ||
         load32(ram + IF_FIRST_FREE) != 0) return;
-    store32(ram + IF_FIRST_FREE, 0x30040u);
+    uint32_t first_free = 0;
+    for (unsigned i = 0; i < sizeof audio64_layouts / sizeof *audio64_layouts; i++)
+        if (load32(ram + IF_RESPONSE) == audio64_layouts[i].response &&
+            load32(ram + IF_POSITIONS) == audio64_layouts[i].positions)
+            first_free = audio64_layouts[i].first_free;
+    if (!first_free) return;
+    store32(ram + IF_FIRST_FREE, first_free);
     aica.responses = load32(ram + IF_RESPONSE);
     aica.positions = load32(ram + IF_POSITIONS);
     memset(ram + aica.positions, 0, CHANNELS * 4u);
