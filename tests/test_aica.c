@@ -24,6 +24,7 @@ void kr_sound_ram_written(uint32_t offset, size_t bytes) { (void)offset; (void)b
 #define IF_RESPONSE     0xE4u
 #define IF_POSITIONS    0xE8u
 #define IF_FIRST_FREE   0xECu
+#define IF_VOICE_AREA   0xC4u
 #define RING            0x1000u
 #define DOORBELL        0x300u
 #define RESPONSE        0x2000u
@@ -276,6 +277,49 @@ static void test_audio64_180c_layout(void) {
     assert(get32(0x14F0u + 12 * 4u) == 4096);
     assert(get32(IF_RESPONSE) == 0x14A9u && ram[0x14A8] == 12);
     assert(kr_aica_pending() == 0x20);
+}
+
+/* Gold's CRI host reads stream positions from the 1.80c.2 voice structs
+ * (header word 0xC4 = 0x13600, structs at +0x400, 64 bytes each, position
+ * at +24 in each 32-byte half), not from the positions buffer. Recognition
+ * clears those fields and reads in the struct range publish the same
+ * position as the buffer; other struct bytes stay the driver's. The
+ * 1.90h.2 layout does not enable this. */
+static void test_audio64_180c_voice_structs(void) {
+    const uint32_t structs = 0x13600u + 0x400u;
+    fresh_ram(0);
+    kr_cycles = 0;
+    producer = 0;
+    kr_aica_control_write(1);
+    put32(IF_DOORBELL, 0xB400u);
+    put32(IF_REQUEST, 0xB200u);
+    put32(IF_RESPONSE, 0x14A8u);
+    put32(IF_POSITIONS, 0x14F0u);
+    put32(IF_VOICE_AREA, 0x13600u);
+    memset(ram + structs, 0xA5, 64u * 64u);
+    kr_aica_control_write(0);
+    assert(get32(IF_FIRST_FREE) == 0x30040u);
+    for (unsigned i = 0; i < 64; i++) {
+        assert(get32(structs + i * 64u + 24u) == 0);
+        assert(get32(structs + i * 64u + 56u) == 0);
+    }
+    assert(get32(structs + 12 * 64u) == 0xA5A5A5A5u);
+
+    send_packet(0x000CFF90u, 0x8B820u, 0x1000u, 0x00007803u);
+    send_packet(0x00FFFF9Cu, 0, 0x1000, 0);
+    kr_cycles = (KR_CPU_HZ * 4096u - 1u) / 22050u;
+    kr_aica_before_read(structs + 12 * 64u + 24u, 4);
+    kr_aica_before_read(0x14F0u + 12 * 4u, 4);
+    assert(get32(structs + 12 * 64u + 24u) == 4095);
+    assert(get32(structs + 12 * 64u + 56u) == 4095);
+    assert(get32(structs + 12 * 64u + 24u) == get32(0x14F0u + 12 * 4u));
+    assert(get32(structs + 13 * 64u + 24u) == 0);
+
+    boot_audio64();
+    put32(IF_VOICE_AREA, 0x13600u);
+    memset(ram + structs, 0xA5, 64u * 64u);
+    kr_aica_before_read(structs + 12 * 64u + 24u, 4);
+    assert(get32(structs + 12 * 64u + 24u) == 0xA5A5A5A5u);
 }
 
 static void send_packet(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
@@ -696,6 +740,7 @@ int main(void) {
     test_same_address_driver_reload_reinitialises_ring();
     test_reset_and_workspace();
     test_audio64_180c_layout();
+    test_audio64_180c_voice_structs();
     test_stereo_cursor();
     test_pitch_and_loop();
     test_invalid_channels_and_spans();
