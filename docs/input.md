@@ -135,6 +135,8 @@ Up to eight gamepads can be staged: `P/` before `p`, `b` or `a` names gamepad P,
 
 These go through `SDL_PushEvent` and SDL's virtual joystick, so they take the same way in as real ones from the event queue on. The operating system's part, from the device to SDL, is the one thing they do not exercise.
 
+With `KR_PLAY_INPUT` set, gamepads count while the window is not in front. SDL otherwise drops a gamepad's moves away from where it first saw each stick while the window does not have the keyboard, and takes the first value it sees for that centre, so a pad plugged in and pushed in the same frame keeps the push as its centre. On Windows on 15 December 2026, a run started by a script behind another window took a staged stick to the right and never brought it back; a window on Linux under Xvfb had the keyboard and showed nothing wrong. Without staged input SDL's rule stands, as a player expects: a gamepad steers nothing while the window is in the background, except back to the centre.
+
 ## Not done yet
 
 - **Two people on one keyboard.** The keyboard plays one port; giving some of its keys to another player needs bindings per port.

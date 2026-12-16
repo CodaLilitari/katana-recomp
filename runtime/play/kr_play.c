@@ -1294,6 +1294,11 @@ int main(int argc, char **argv) {
     }
     log_input = getenv("KR_LOG_INPUT") != NULL;
     staged = getenv("KR_PLAY_INPUT");
+    /* While the window is not in front, SDL drops a gamepad's moves away from where it first saw
+     * each stick, and a window started by a script may not be in front. A staged pad plugged in
+     * and pushed in the same frame would keep its first push as the centre and could never come
+     * back: staged input has to arrive the same way wherever the window is. */
+    if (staged) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     players = kr_input_players();
     for (int port = 0; port < KR_INPUT_PORTS; port++)
         last_input[port] = (kr_input_state){0, 128, 128, 0, 0, 0};
