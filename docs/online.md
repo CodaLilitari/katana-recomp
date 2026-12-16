@@ -12,6 +12,8 @@ Two to four players, each on their own machine, play a game's multiplayer modes 
 
 **Out of step is caught.** Every 30 frames each machine takes the game's fingerprint (`kr_state_hash` of the GAME parts, [state.md](state.md)) and sends it with its readings; the host compares them with its own, and tells everyone the first frame at which two differ. The window says so, and a run that went out of step exits with status 5. It should never happen; when it does, it means something other than the readings reached a game, and `--save-state` on both machines with [`tools/state_diff.py`](state.md#when-two-fingerprints-differ) shows what.
 
+**Rollback, if asked for.** With `--rollback FRAMES` a machine waits for no one: [below](#rollback).
+
 **Who may join.** A guest says which build it runs (a digest of the code's dispatch tables); the host refuses another build, and a guest who comes when every port is taken. Nothing else is checked when joining. The same disc, the same native libraries and the same game options (for OpenDemolition, `SWD_INSTANT_FILES` and the like) are needed too, and the fingerprints catch any difference within 30 frames.
 
 ## Playing
@@ -28,6 +30,18 @@ kr_play 1ST_READ.BIN --disc TRACKS --join 203.0.113.5:7845      # player two, po
 - **F9 does nothing online** (one machine alone cannot go back); F5 still saves.
 - **Delay.** If the window often says "waiting for the others", raise `--input-delay` on the host: each frame of delay is 16.7 ms more for a reading to arrive, and that much later between pressing and the game seeing it.
 
+## Rollback
+
+Lockstep makes every frame wait for the latest reading: on a line slower than the delay, the game stutters. With `--rollback FRAMES` (1 to 30) a machine plays each frame at once. A reading of another player that is not in yet is guessed: that player goes on doing what they last did, which is right far more often than not (a stick held, nothing pressed). The machine takes a [rewind checkpoint](state.md#rewinding) at every frame's safe point. When a reading comes in that is not what was guessed, it goes back to the checkpoint before that frame and plays the frames since again with what is now known, all at once and unseen: the renderer only keeps what the game itself can see of each frame (a frame it may read back), sound is mixed and dropped, and nothing waits for the clock. Then the game goes on from where it was, on the right course. A player sees, at worst, the other player's car jump a little.
+
+- **The window.** A machine never runs more than FRAMES frames past what is in from everyone; past that it waits, as in lockstep. Each frame played again is extra work at once, so a window of 8 to 10 frames is plenty.
+- **The delay still counts.** The input delay (the host's `--input-delay`) is the same for every player, and with rollback it can be small: 2 or 3 frames hide most of a good line, and rollback hides the rest.
+- **The end is the same as lockstep.** The readings and the frames they apply to are the same as in lockstep with the same delay, so the game that ends up played is the same, frame for frame; only the guesses on the way differ. A frame is final once every reading for it is in and it was played with them, and only then does its fingerprint go to the host, its line to `KR_STATE_HASHES` and its picture to `--shot`. With `--frames N` a machine waits at frame N until that frame is final. `KR_LOG_INPUT` shows what each frame was first played with: guesses included.
+- **Mixed sessions.** Rollback is each machine's own choice, so one player may use it and another not; the readings and the packets are the same.
+- **Trying it on one machine.** `KR_NET_LAG=MS[:JITTER]` holds every packet a machine sends for MS ms and up to JITTER ms more, in the order sent: a long, uneven line between two windows on one machine.
+
+When it ends, a run says how many rollbacks it made, how many frames it played again (and at most at once), how many frames waited for the others, and what a checkpoint and a rewind took on average.
+
 ## Checks
 
 `tools/test_play.py` plays the [Afterglow scene](preview.md#try-it-without-a-disc) online between two processes on one machine, over UDP to 127.0.0.1:
@@ -35,13 +49,14 @@ kr_play 1ST_READ.BIN --disc TRACKS --join 203.0.113.5:7845      # player two, po
 - A stranger's HELLO with another build gets REFUSED.
 - The host presses A at frame 10 and the guest B at frame 20; both machines' games get A on port A at frame 13 and B on port B at frame 23, and nothing else, and the two give the same fingerprints at every frame.
 - A guest whose game differs (a test switch writes one byte of RAM at frame 6) is caught at frame 30, on both machines, and both exit with status 5.
+- The same presses with `--rollback 8` over a line of 40 to 60 ms each way (`KR_NET_LAG=40:20` on both): some frames are played again, and both machines' fingerprint lines are lockstep's, every one, plus the last frame's.
 - `--host` with `--memory` is refused.
 
 On a game: OpenDemolition's [online.md](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/online.md).
 
 ## Not yet
 
-- **Rollback.** Lockstep makes everyone wait for the slowest reading. Rollback goes on with a guess and, when a reading differs from the guess, loads the state of that frame and plays the frames again with the right readings ([state.md](state.md)); it needs a snapshot every frame to be cheap.
+- **Keeping time with the others.** A machine running ahead of another plays more guesses and rolls back more; GGPO slows the one ahead a little. Here only the window holds it back.
 - **Joining a game in progress,** by sending the host's state to a newcomer.
 - **A relay server** and finding each other without addresses.
 - **Each player's own view full screen** instead of the split screen: a game's own matter.

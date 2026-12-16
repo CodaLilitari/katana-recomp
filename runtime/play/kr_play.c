@@ -90,8 +90,35 @@ static uint64_t deadline, second_start, second_frames, second_requests;   /* hos
 static uint64_t last_fps, last_rendered;
 static int save_wanted, load_wanted;        /* F5 and F9: done at the next safe point */
 static kr_net *net;                          /* playing online (docs/online.md) */
+
+/* ---- rollback (docs/online.md#rollback) ------------------------------------------------------------
+ * With --rollback N a frame waits for no one: a reading of the others that is not in yet is
+ * guessed (each player goes on doing what they last did), at most N frames ahead of what is in
+ * from everyone, and a rewind checkpoint is taken at every safe point (kr_state.h). When a
+ * reading comes in that is not what was guessed, the machine goes back to the checkpoint before
+ * that frame and plays the frames since again at once, unseen: nothing drawn but what the game
+ * itself can see, no sound handed over, the readings from what is known. A frame is final once
+ * every reading for it is in and it was played with them: only then does its fingerprint go to
+ * the host, its line to KR_STATE_HASHES and its picture to --shot. */
+#define USED 128u                                /* frames whose readings are kept: more than any window */
+static unsigned rollback;                        /* N; 0 plays in lockstep */
+static uint64_t head;                            /* the newest frame played */
+static int again;                                /* playing frames again, unseen, up to head */
+static kr_net_pad used[USED][KR_NET_PORTS];      /* the readings each frame was played with */
+static uint64_t compared[KR_NET_PORTS];          /* frames whose readings were compared with what came in */
+static uint64_t final_frames;                    /* frames final and handed on */
+typedef struct { uint64_t safe_point, cycles, game, host; } frame_print;    /* a frame's fingerprints, until final */
+static frame_print tentative[USED];
+static struct { uint64_t rollbacks, frames_again, longest, waits, checkpoints, checkpoint_ns, rewind_ns; } rollback_stats;
+static const kr_net_pad neutral_pad = {0, 0x80u, 0x80u, 0, 0};
 #define FRAME_NS (UINT64_C(1000000000) / 60u)
-static struct { uint64_t request; const char *path; } shots[MAX_SHOTS];
+static struct {
+    uint64_t request;
+    const char *path;
+    uint8_t *rgb;                           /* with --rollback: drawn, kept until its frame is final */
+    unsigned width, height, done;
+    uint64_t at;                            /* that frame */
+} shots[MAX_SHOTS];
 static unsigned shot_count, shots_done, manual_shots;
 static int probe_x = -1, probe_y = -1;
 
@@ -494,6 +521,16 @@ static void finish(int status) {
         fprintf(stderr, "katana-recomp: %u requested frames were never reached\n", shot_count - shots_done);
         if (!status) status = 4;
     }
+    if (net && rollback) {
+        fprintf(stderr, "katana-recomp: online: %llu rollbacks, %llu frames played again (at most %llu at once), "
+                "%llu frames waited for the others\n", (unsigned long long)rollback_stats.rollbacks,
+                (unsigned long long)rollback_stats.frames_again, (unsigned long long)rollback_stats.longest,
+                (unsigned long long)rollback_stats.waits);
+        if (rollback_stats.checkpoints)
+            fprintf(stderr, "katana-recomp: online: a checkpoint took %.2f ms on average, a rewind %.2f ms\n",
+                    rollback_stats.checkpoint_ns / 1e6 / (double)rollback_stats.checkpoints,
+                    rollback_stats.rollbacks ? rollback_stats.rewind_ns / 1e6 / (double)rollback_stats.rollbacks : 0.0);
+    }
     if (net) {
         if (kr_net_desync(net)) {
             fprintf(stderr, "katana-recomp: online: the games went out of step at frame %llu\n",
@@ -506,16 +543,21 @@ static void finish(int status) {
     exit(status);
 }
 
+static int write_ppm(const char *path, const uint8_t *rgb, unsigned w, unsigned h) {
+    FILE *f = fopen(path, "wb");
+    int ok = f && fprintf(f, "P6\n%u %u\n255\n", w, h) > 0 && fwrite(rgb, 3, (size_t)w * h, f) == (size_t)w * h;
+    if (f && fclose(f)) ok = 0;
+    if (!ok) perror(path);
+    return ok;
+}
+
 static int save_ppm(const char *path) {
     unsigned w, h;
     kr_gl_size(&w, &h);
     uint8_t *rgb = malloc((size_t)w * h * 3u);
     if (!rgb || !kr_gl_read_rgb(rgb)) { free(rgb); return 0; }
-    FILE *f = fopen(path, "wb");
-    int ok = f && fprintf(f, "P6\n%u %u\n255\n", w, h) > 0 && fwrite(rgb, 3, (size_t)w * h, f) == (size_t)w * h;
-    if (f && fclose(f)) ok = 0;
+    int ok = write_ppm(path, rgb, w, h);
     free(rgb);
-    if (!ok) perror(path);
     return ok;
 }
 
@@ -707,6 +749,7 @@ static void notice_for(const char *what, unsigned seconds);
 static int online_waiting;
 static kr_net_pad last_online[KR_NET_PORTS];
 
+
 static void log_port(unsigned port, uint16_t buttons, uint8_t x, uint8_t y, uint8_t left, uint8_t right) {
     char which[8] = "";
     if (port) snprintf(which, sizeof which, " port %c", 'A' + port);
@@ -744,6 +787,80 @@ static void online_input(const kr_input_state *mine) {
         last_online[port] = *r;
     }
     pace_audio(0);
+}
+
+static uint64_t known_by_all(void) {
+    uint64_t k = UINT64_MAX;
+    for (unsigned p = 0; p < kr_net_players(net); p++)
+        if (kr_net_known(net, p) < k) k = kr_net_known(net, p);
+    return k;
+}
+
+/* Give the game this frame's readings: each player's if it is in, else the last of theirs in. */
+static void rollback_readings(void) {
+    for (unsigned port = 0; port < kr_net_players(net); port++) {
+        kr_net_pad r;
+        if (!kr_net_reading(net, port, frame, &r) && !kr_net_reading(net, port, kr_net_known(net, port), &r))
+            r = neutral_pad;
+        used[frame % USED][port] = r;
+        kr_maple_set_port(port, r.buttons, r.x, r.y, r.left, r.right);
+        if (log_input && !again && memcmp(&r, &last_online[port], sizeof r))
+            log_port(port, r.buttons, r.x, r.y, r.left, r.right);
+        if (!again) last_online[port] = r;
+    }
+}
+
+/* A new frame: this machine's reading goes out, and the frame goes ahead on what is known,
+ * unless it would be more than N frames past what is in from everyone. */
+static void rollback_input(const kr_input_state *mine) {
+    kr_net_pad pad = {mine->buttons, mine->x, mine->y, mine->left, mine->right};
+    kr_net_local(net, frame + kr_net_delay(net), &pad);
+    kr_net_poll(net, 0);
+    uint64_t since = SDL_GetTicksNS();
+    int waited = 0;
+    while (frame > known_by_all() + rollback) {
+        waited = 1;
+        if (!kr_net_poll(net, 2)) {
+            fprintf(stderr, "katana-recomp: online: %s\n", kr_net_status(net));
+            finish(3);
+        }
+        SDL_PumpEvents();
+        if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_GetKeyboardState(NULL)[SDL_SCANCODE_ESCAPE]) finish(0);
+        if (!online_waiting && SDL_GetTicksNS() - since > UINT64_C(500000000)) {
+            online_waiting = 1;
+            notice_for("waiting for the others", 600);
+        }
+    }
+    if (waited) rollback_stats.waits++;
+    if (online_waiting) {
+        online_waiting = 0;
+        set_title();
+    }
+    head = frame;
+    rollback_readings();
+    pace_audio(0);
+}
+
+/* The first frame played with a guess that the readings since in show was wrong, or 0. */
+static uint64_t first_wrong(void) {
+    uint64_t wrong = 0;
+    for (unsigned port = 0; port < kr_net_players(net); port++) {
+        if (port == kr_net_port(net)) continue;                 /* this machine's own are never guessed */
+        uint64_t last = kr_net_known(net, port);
+        if (last > frame) last = frame;                         /* frames played so far on this course */
+        for (uint64_t f = compared[port] + 1; f <= last; f++) {
+            kr_net_pad r;
+            const kr_net_pad *u = &used[f % USED][port];
+            if (!kr_net_reading(net, port, f, &r)) break;
+            if (r.buttons != u->buttons || r.x != u->x || r.y != u->y || r.left != u->left || r.right != u->right) {
+                if (!wrong || f < wrong) wrong = f;
+                last = f - 1;
+                break;
+            }
+        }
+        if (last > compared[port]) compared[port] = last;
+    }
+    return wrong;
 }
 
 static void read_input(void) {
@@ -821,7 +938,8 @@ static void read_input(void) {
     kr_input_state now[KR_INPUT_PORTS];
     kr_input_ports(now);
     if (net) {
-        online_input(&now[0]);
+        if (rollback) rollback_input(&now[0]);
+        else online_input(&now[0]);
         return;
     }
     int fast = 0;
@@ -859,7 +977,7 @@ static double audio_fill;                /* frames in the queue, smoothed over h
 static void on_audio(const int16_t *frames, unsigned count, void *user) {
     static const int16_t silence[2u * 1024u];
     (void)user;
-    if (audio_skip) return;
+    if (audio_skip || again) return;            /* fast-forward, or frames played again after a rollback */
     int queued = SDL_GetAudioStreamQueued(audio) / 4;
     if (queued > AUDIO_LIMIT_MS * (int)KR_MIXER_RATE / 1000) {
         SDL_ClearAudioStream(audio);
@@ -999,6 +1117,70 @@ static void loaded(void) {
     second_requests = presented_requests = requests;
 }
 
+static int write_ppm(const char *path, const uint8_t *rgb, unsigned w, unsigned h);
+
+/* Frames up to `sure` are final: hand on their fingerprints, lines and pictures. */
+static void hand_on(uint64_t sure) {
+    for (uint64_t f = final_frames + 1; f <= sure; f++) {
+        const frame_print *t = &tentative[f % USED];
+        if (f % 30u == 0) kr_net_fingerprint(net, f, t->game);
+        if (state_hashes) {
+            fprintf(state_hashes, "%llu %llu %016llx %016llx\n", (unsigned long long)t->safe_point,
+                    (unsigned long long)t->cycles, (unsigned long long)t->game, (unsigned long long)t->host);
+            fflush(state_hashes);
+        }
+    }
+    if (sure > final_frames) final_frames = sure;
+    for (unsigned i = 0; i < shot_count; i++) {
+        if (shots[i].done || !shots[i].rgb || shots[i].at > final_frames) continue;
+        if (!write_ppm(shots[i].path, shots[i].rgb, shots[i].width, shots[i].height)) finish(1);
+        free(shots[i].rgb);
+        shots[i].rgb = NULL;
+        shots[i].done = 1;
+        shots_done++;
+    }
+}
+
+static void rollback_safe_point(kr_ctx *c) {
+    kr_net_poll(net, 0);
+    if (again && frame >= head) again = 0;              /* caught up: what comes next is seen and heard */
+    tentative[frame % USED].safe_point = safe_points;
+    tentative[frame % USED].cycles = kr_cycles;
+    if (frame % 30u == 0 || state_hashes) tentative[frame % USED].game = kr_state_hash(c, KR_STATE_GAME);
+    if (state_hashes) tentative[frame % USED].host = kr_state_hash(c, KR_STATE_HOST);
+    uint64_t took = SDL_GetTicksNS();
+    if (!kr_state_checkpoint(c, frame)) {
+        fprintf(stderr, "katana-recomp: online: no rollback checkpoint at frame %llu\n", (unsigned long long)frame);
+        finish(1);
+    }
+    rollback_stats.checkpoint_ns += SDL_GetTicksNS() - took;
+    rollback_stats.checkpoints++;
+    /* The last frame of a run (--frames) waits for everyone's readings, so that it ends final. */
+    int last = frame_limit && frame >= frame_limit && !again;
+    while (last && known_by_all() < frame && kr_net_poll(net, 2)) SDL_PumpEvents();
+    uint64_t wrong = first_wrong(), sure = known_by_all();
+    if (sure > frame) sure = frame;
+    if (wrong && sure >= wrong) sure = wrong - 1;
+    hand_on(sure);
+    if (wrong) {
+        uint64_t to = wrong - 1, took_back = SDL_GetTicksNS();
+        if (!kr_state_rewind(c, to)) {
+            fprintf(stderr, "katana-recomp: online: frame %llu is no longer kept to go back to\n",
+                    (unsigned long long)to);
+            finish(1);
+        }
+        rollback_stats.rewind_ns += SDL_GetTicksNS() - took_back;
+        for (unsigned port = 0; port < KR_NET_PORTS; port++)
+            if (compared[port] > to) compared[port] = to;
+        again = 1;
+        rollback_stats.rollbacks++;
+        rollback_stats.frames_again += head - to;
+        if (head - to > rollback_stats.longest) rollback_stats.longest = head - to;
+        return;
+    }
+    if (last) finish(0);
+}
+
 static void on_safe_point(kr_ctx *c, void *user) {
     (void)user;
     char quick[1024];
@@ -1034,8 +1216,9 @@ static void on_safe_point(kr_ctx *c, void *user) {
             say("nothing this build can load in", quick);
         }
     }
+    if (net && rollback) rollback_safe_point(c);
     if (net) {
-        if (frame % 30u == 0) kr_net_fingerprint(net, frame, kr_state_hash(c, KR_STATE_GAME));
+        if (!rollback && frame % 30u == 0) kr_net_fingerprint(net, frame, kr_state_hash(c, KR_STATE_GAME));
         static uint64_t told;
         if (kr_net_desync(net) && kr_net_desync(net) != told) {
             told = kr_net_desync(net);
@@ -1043,7 +1226,7 @@ static void on_safe_point(kr_ctx *c, void *user) {
             notice_for("out of step with the others", 30);
         }
     }
-    if (state_hashes) {
+    if (state_hashes && !(net && rollback)) {        /* rollback: a frame's line once it is final */
         fprintf(state_hashes, "%llu %llu %016llx %016llx\n", (unsigned long long)safe_points,
                 (unsigned long long)kr_cycles, (unsigned long long)kr_state_hash(c, KR_STATE_GAME),
                 (unsigned long long)kr_state_hash(c, KR_STATE_HOST));
@@ -1056,6 +1239,10 @@ static void on_safe_point(kr_ctx *c, void *user) {
 static void on_vblank(kr_ctx *c) {
     (void)c;
     frame++;
+    if (again) {                                /* after a rollback: the readings known, nothing shown */
+        rollback_readings();
+        return;
+    }
     read_input();
     readers_take_in();                          /* images read in the background */
 
@@ -1089,22 +1276,35 @@ static void on_vblank(kr_ctx *c) {
         second_frames = 0;
         second_requests = requests;
     }
-    if (frame_limit && frame >= frame_limit) finish(0);
+    if (frame_limit && frame >= frame_limit && !rollback) finish(0);   /* rollback: at its safe point, once final */
 }
 
 static void on_render(int incomplete) {
     requests++;
+    int shooting = 0;
+    for (unsigned i = 0; i < shot_count; i++)
+        if (shots[i].request == requests && !shots[i].done) shooting = 1;
+    if (again && !shooting) {                   /* played again unseen: only what the game can see of it */
+        kr_gl_render_quietly(incomplete);
+        return;
+    }
     /* --probe lists the polygons under one pixel for the frames being saved. */
-    int probing = 0;
-    for (unsigned i = 0; i < shot_count; i++)
-        if (probe_x >= 0 && shots[i].request == requests) probing = 1;
-    kr_gl_probe(probing ? probe_x : -1, probe_y);
+    kr_gl_probe(shooting && probe_x >= 0 ? probe_x : -1, probe_y);
     kr_gl_render(incomplete);
-    for (unsigned i = 0; i < shot_count; i++)
-        if (shots[i].request == requests) {
-            if (!save_ppm(shots[i].path)) finish(1);
-            shots_done++;
+    for (unsigned i = 0; i < shot_count; i++) {
+        if (shots[i].request != requests || shots[i].done) continue;
+        if (rollback) {                         /* kept until its frame is final, drawn again if it is played again */
+            kr_gl_size(&shots[i].width, &shots[i].height);
+            free(shots[i].rgb);
+            shots[i].rgb = malloc((size_t)shots[i].width * shots[i].height * 3u);
+            if (!shots[i].rgb || !kr_gl_read_rgb(shots[i].rgb)) finish(1);
+            shots[i].at = frame;
+            continue;
         }
+        if (!save_ppm(shots[i].path)) finish(1);
+        shots[i].done = 1;
+        shots_done++;
+    }
     if (shot_count && shots_done == shot_count && !frame_limit) finish(0);
 }
 
@@ -1125,6 +1325,7 @@ static int usage(const char *program) {
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
             "       [--host [ADDRESS:]PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
+            "       [--rollback FRAMES]\n"
             "       %s [--bindings FILE] --print-bindings\n"
             "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
             "AUDIO holds the disc's music as written by tools/dcdisc.py audio (default: KR_CDDA,\n"
@@ -1147,7 +1348,9 @@ static int usage(const char *program) {
             "picks a free one; ADDRESS: listens on that address only, 127.0.0.1 for this machine)\n"
             "for --online-players N (2 to 4, default 2) with --input-delay FRAMES (1 to 30, default\n"
             "3); --join HOST[:PORT] plays with a host, on port B, C or D. Every player needs the\n"
-            "same build and disc, and no memory units.\n",
+            "same build and disc, and no memory units. --rollback FRAMES (1 to 30) waits for no one:\n"
+            "the others' readings not in yet are guessed, up to that many frames ahead, and when a\n"
+            "guess was wrong the frames since are played again at once, unseen.\n",
             program, program);
     return 2;
 }
@@ -1259,6 +1462,11 @@ int main(int argc, char **argv) {
             if (input_delay < 1 || input_delay > 30) return usage(argv[0]);
             i++;
         }
+        else if (!strcmp(a, "--rollback") && value) {
+            rollback = (unsigned)strtoul(value, NULL, 10);
+            if (rollback < 1 || rollback > 30) return usage(argv[0]);
+            i++;
+        }
         else if (!strcmp(a, "--load-state") && value) { start_state = value; i++; }
         else if (!strcmp(a, "--save-state") && value) {
             char *end;
@@ -1368,6 +1576,17 @@ int main(int argc, char **argv) {
         net = NULL;
         SDL_Quit();
         return 3;
+    }
+    if (rollback && !net) {
+        fprintf(stderr, "katana-recomp: --rollback goes with --host or --join\n");
+        SDL_Quit();
+        return 2;
+    }
+    /* After every part is registered: registering one drops what the ring holds. */
+    if (rollback && !kr_state_ring(rollback + 4u)) {
+        fprintf(stderr, "katana-recomp: online: out of memory for rollback checkpoints\n");
+        SDL_Quit();
+        return 1;
     }
     unsigned connected = net ? kr_net_players(net) : (unsigned)players;   /* online: one controller each */
     for (unsigned port = 1; port < connected; port++) kr_maple_connect(port, 1);

@@ -82,6 +82,22 @@ struct kr_net {
     struct { uint64_t frame, hash[KR_NET_PORTS]; uint8_t have; } checks[CHECKS];
     uint64_t desync;
     char status[96];
+    /* KR_NET_LAG=MS[:JITTER]: every packet this machine sends is held for MS ms and up to JITTER
+     * ms more, in the order sent: a long line, on one machine, for trying rollback. */
+    unsigned lag, jitter;
+    uint32_t lag_seed;
+    uint64_t lag_last;                  /* when the last held packet goes: a line keeps its order */
+    struct held *held;
+    unsigned held_first, held_count;
+};
+
+#define HELD 1024u
+struct held {
+    uint64_t due;
+    struct sockaddr_storage address;
+    socklen_t length;
+    unsigned size;
+    uint8_t data[1500];
 };
 
 static const kr_net_pad neutral = {0, 0x80u, 0x80u, 0, 0};
@@ -122,8 +138,47 @@ static uint64_t widen(uint32_t low, uint64_t around) {
     return f;
 }
 
+static void send_now(kr_net *n, const struct sockaddr_storage *address, socklen_t length, const uint8_t *data,
+                     size_t size) {
+    sendto(n->s, (const char *)data, (int)size, 0, (const struct sockaddr *)address, length);
+}
+
+/* Send what KR_NET_LAG held, as it falls due (all of it, with `all`). */
+static void send_held(kr_net *n, uint64_t now, int all) {
+    while (n->held_count) {
+        struct held *h = &n->held[n->held_first];
+        if (!all && h->due > now) break;
+        send_now(n, &h->address, h->length, h->data, h->size);
+        n->held_first = (n->held_first + 1u) % HELD;
+        n->held_count--;
+    }
+}
+
 static void send_to(kr_net *n, const peer *to, const uint8_t *data, size_t size) {
-    sendto(n->s, (const char *)data, (int)size, 0, (const struct sockaddr *)&to->address, to->length);
+    if (!n->lag && !n->jitter) {
+        send_now(n, &to->address, to->length, data, size);
+        return;
+    }
+    if (!n->held && !(n->held = malloc(HELD * sizeof *n->held))) return;
+    if (n->held_count == HELD || size > sizeof n->held[0].data) send_held(n, 0, 1);   /* in order, late */
+    if (size > sizeof n->held[0].data) {
+        send_now(n, &to->address, to->length, data, size);
+        return;
+    }
+    uint64_t due = now_ms() + n->lag;
+    if (n->jitter) {
+        n->lag_seed = n->lag_seed * 1664525u + 1013904223u;
+        due += (n->lag_seed >> 8) % (n->jitter + 1u);
+    }
+    if (due < n->lag_last) due = n->lag_last;
+    n->lag_last = due;
+    struct held *h = &n->held[(n->held_first + n->held_count) % HELD];
+    h->due = due;
+    h->address = to->address;
+    h->length = to->length;
+    h->size = (unsigned)size;
+    memcpy(h->data, data, size);
+    n->held_count++;
 }
 
 static int same_address(const struct sockaddr_storage *a, const struct sockaddr_storage *b) {
@@ -204,6 +259,16 @@ static kr_net *open_socket(const char *address, unsigned short port, char *error
     socklen_t length = sizeof bound;
     if (!getsockname(n->s, (struct sockaddr *)&bound, &length)) n->listening = ntohs(bound.sin_port);
     n->started = now_ms();
+    const char *lag = getenv("KR_NET_LAG");
+    if (lag) {
+        char *end;
+        unsigned long ms = strtoul(lag, &end, 10), jitter = *end == ':' ? strtoul(end + 1, &end, 10) : 0;
+        if (ms <= 2000u && jitter <= 2000u && !*end) {
+            n->lag = (unsigned)ms;
+            n->jitter = (unsigned)jitter;
+            n->lag_seed = 1u;
+        }
+    }
     return n;
 }
 
@@ -298,6 +363,22 @@ int kr_net_frame(kr_net *n, uint64_t frame, kr_net_pad pads[KR_NET_PORTS]) {
         if (n->known[p] < frame || frame + RING <= n->known[p]) return 0;
         pads[p] = n->pad[p][frame % RING];
     }
+    return 1;
+}
+
+uint64_t kr_net_known(const kr_net *n, unsigned port) {
+    if (port >= KR_NET_PORTS) return 0;
+    return port < n->players ? n->known[port] : UINT64_MAX;
+}
+
+int kr_net_reading(const kr_net *n, unsigned port, uint64_t frame, kr_net_pad *pad) {
+    if (!n->ready || port >= KR_NET_PORTS) return 0;
+    if (port >= n->players) {
+        *pad = neutral;
+        return 1;
+    }
+    if (!frame || frame > n->known[port] || frame + RING <= n->known[port]) return 0;
+    *pad = n->pad[port][frame % RING];
     return 1;
 }
 
@@ -581,6 +662,7 @@ int kr_net_poll(kr_net *n, unsigned ms) {
     receive(n);
     uint64_t now = now_ms();
     send_due(n, now);
+    send_held(n, now, 0);
     if (n->hosting) {
         for (unsigned p = 1; p < n->players; p++)
             if (n->peers[p].joined && now - n->peers[p].heard > SILENCE_MS) {
@@ -603,6 +685,8 @@ void kr_net_close(kr_net *n) {
     for (unsigned i = 0; i < 3; i++)                    /* it may be lost: say it three times */
         for (unsigned p = 0; p < KR_NET_PORTS; p++)
             if (n->peers[p].joined) send_to(n, &n->peers[p], packet, sizeof packet);
+    send_held(n, 0, 1);
     close_socket(n->s);
+    free(n->held);
     free(n);
 }

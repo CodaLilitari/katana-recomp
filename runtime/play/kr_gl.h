@@ -37,6 +37,9 @@ void kr_gl_pvr_write(uint32_t address, uint32_t value);
 /* Draw the scene a render request selects into the internal frame. On failure the
  * previous frame stays. */
 void kr_gl_render(int incomplete);
+/* The same render for what the game can see of it (a frame kept for reading back), with
+ * nothing drawn: for frames played again unseen after a rollback. */
+void kr_gl_render_quietly(int incomplete);
 
 /* Copy the internal frame to the window (the default framebuffer), keeping its shape. */
 void kr_gl_present(int window_width, int window_height);

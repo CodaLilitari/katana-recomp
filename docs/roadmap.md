@@ -88,4 +88,5 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 - [x] A dump's list of how each texture is drawn, copies of read-back frames left out, images read in the background, and [a tool that makes a pack with an image model](play.md#upscaling-a-dump-with-a-model)
 - Resolution (an internal scale factor; above 1, [sprites keep the pixels they cover at scale 1](play.md#the-gpu-renderer)), widescreen and frame-pacing hooks
 - [x] [Online play in lockstep](online.md): two to four machines over UDP, input delay, one host relaying, fingerprints compared every 30 frames
-- [ ] Rollback on the save states, joining a game in progress, a relay for players behind NAT
+- [x] [Rollback](online.md#rollback): rewind checkpoints that copy only the pages written ([state.md](state.md#rewinding)), guesses, frames played again unseen; the same game as lockstep in the end
+- [ ] Joining a game in progress, a relay for players behind NAT, keeping time with the others

@@ -39,7 +39,7 @@ That is the built-in table. `--bindings FILE` changes it and can give the mouse 
 
 ### Online
 
-`--host PORT` and `--join HOST[:PORT]` play a game's multiplayer modes with others over the internet, one controller each, in lockstep: [online.md](online.md).
+`--host PORT` and `--join HOST[:PORT]` play a game's multiplayer modes with others over the internet, one controller each, in lockstep, or with `--rollback FRAMES` going on with guesses and playing frames again when one was wrong: [online.md](online.md).
 
 ### Save states
 

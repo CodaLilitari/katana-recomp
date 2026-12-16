@@ -225,14 +225,15 @@ def check_read_back(run, exe, boot, tmp, env):
 def check_online(run, exe, boot, tmp, env):
     """Two processes play online on this machine (docs/online.md): each one's presses reach both
     games after the delay, the two give the same fingerprints at every frame, a machine whose game
-    differs is caught, and a stranger with another build is refused. Returns what is wrong, or None."""
+    differs is caught, and a stranger with another build is refused. With rollback, over a line made
+    long and uneven, the two end with the same game as in lockstep. Returns what is wrong, or None."""
     common = [exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "60"]
 
-    def session(name, host_env, guest_env):
+    def session(name, host_env, guest_env, extra=()):
         log = tmp / f"{name}-host.log"
         with open(log, "w", encoding="utf-8") as out:
-            host = subprocess.Popen([*run, *common, "--host", "127.0.0.1:0", "--input-delay", "3"], cwd=tmp, stdout=out,
-                                    stderr=subprocess.STDOUT, env={**env, **host_env})
+            host = subprocess.Popen([*run, *common, "--host", "127.0.0.1:0", "--input-delay", "3", *extra], cwd=tmp,
+                                    stdout=out, stderr=subprocess.STDOUT, env={**env, **host_env})
             try:
                 port, deadline = None, time.time() + 60
                 while port is None and time.time() < deadline and host.poll() is None:
@@ -252,8 +253,8 @@ def check_online(run, exe, boot, tmp, env):
                     stranger.close()
                     if answer[:8] != struct.pack("<IBBBB", 0x504E524B, 1, 6, 0, 0):
                         return None, f"another build was not refused: {answer!r}"
-                guest = subprocess.run([*run, *common, "--join", f"127.0.0.1:{port}"], cwd=tmp, capture_output=True,
-                                       text=True, env={**env, **guest_env}, timeout=120)
+                guest = subprocess.run([*run, *common, "--join", f"127.0.0.1:{port}", *extra], cwd=tmp,
+                                       capture_output=True, text=True, env={**env, **guest_env}, timeout=120)
                 host.wait(timeout=60)
             finally:
                 if host.poll() is None:
@@ -276,6 +277,24 @@ def check_online(run, exe, boot, tmp, env):
     first, second = (hashes[s].read_text(encoding="ascii") for s in ("host", "guest"))
     if first != second or len(first.splitlines()) < 50:
         return f"online: the two machines' fingerprints differ ({len(first.splitlines())} and {len(second.splitlines())} lines)"
+    # Rollback over a line of 40 to 60 ms each way (KR_NET_LAG): guesses go wrong where a player
+    # presses, the frames since are played again, and each frame ends as lockstep played it.
+    rolled = {side: tmp / f"rollback-{side}.txt" for side in ("host", "guest")}
+    result, wrong = session("rollback", {"KR_STATE_HASHES": str(rolled["host"]), "KR_NET_LAG": "40:20",
+                                         "KR_PLAY_INPUT": "10:+J,12:-J"},
+                            {"KR_STATE_HASHES": str(rolled["guest"]), "KR_NET_LAG": "40:20",
+                             "KR_PLAY_INPUT": "20:+K,22:-K"}, ("--rollback", "8"))
+    if wrong:
+        return wrong
+    host_status, host_log, guest_status, guest_log = result
+    again = [int(n) for log in (host_log, guest_log) for n in re.findall(r"online: (\d+) rollbacks", log)]
+    lockstep = first.splitlines()
+    for side, status, log in (("host", host_status, host_log), ("guest", guest_status, guest_log)):
+        lines = rolled[side].read_text(encoding="ascii").splitlines()
+        if status or lines[:len(lockstep)] != lockstep or len(lines) != len(lockstep) + 1:
+            return f"rollback, {side}: status {status}, {len(lines)} lines against lockstep's {len(lockstep)}\n{log}"
+    if len(again) != 2 or not sum(again):
+        return f"rollback: no frame was played again ({again})\n{host_log}\n{guest_log}"
     # The guest's game differs from frame 6: caught at the next fingerprint, on both sides.
     result, wrong = session("differ", {}, {"AFTERGLOW_DIFFER": "1"})
     if wrong:

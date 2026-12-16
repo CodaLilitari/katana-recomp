@@ -1087,7 +1087,11 @@ static void fail(const char *why) {
     g.stats.last_error = why;
 }
 
-void kr_gl_render(int incomplete) {
+static void render(int incomplete, int seen);
+void kr_gl_render(int incomplete) { render(incomplete, 1); }
+void kr_gl_render_quietly(int incomplete) { render(incomplete, 0); }
+
+static void render(int incomplete, int seen) {
     if (!g.ready) return;
     uint8_t *vram = kr_vram_ptr();
     const char *error = NULL;
@@ -1095,6 +1099,10 @@ void kr_gl_render(int incomplete) {
                                             incomplete, &error);
     if (!scene) { fail(error ? error : "no_scene"); return; }
     if (scene->width > 1280 || scene->height > 480) { fail("tile_grid"); return; }
+    /* What the game can see of a render is kept before any drawing, so that it does not
+     * depend on the GPU, and a frame played again unseen (a rollback) keeps it too. */
+    keep_frame(scene);
+    if (!seen) return;
     if ((scene->width != g.grid_width || scene->height != g.grid_height) &&
         !resize(scene->width, scene->height)) { fail("frame_size"); return; }
 
@@ -1219,7 +1227,6 @@ void kr_gl_render(int incomplete) {
     gl.BindSampler(0, 0);
     g.stats.triangles += g.count;
     g.stats.frames++;
-    keep_frame(scene);
 }
 
 /* ---- frames the game reads back ------------------------------------------------------------------- */
@@ -1256,9 +1263,9 @@ static void keep_frame(const kr_scene *scene) {
     uint32_t control = reg(0x48), mode = control & 7u;
     if (mode == 7) return;                                  /* reserved */
     uint32_t lo = reg(0x60) & 0x007FFFFFu, stride = (reg(0x4C) & 0x1FFu) * 8u;
-    uint32_t row = g.grid_width * frame_bytes(mode);
+    uint32_t row = scene->width * frame_bytes(mode);
     if (stride < row) stride = row;
-    uint32_t hi = lo + stride * (g.grid_height - 1) + row;
+    uint32_t hi = lo + stride * (scene->height - 1) + row;
     if (hi > (8u << 20)) return;
     unsigned slot = 4;
     for (unsigned i = 0; i < 4 && slot == 4; i++)
@@ -1270,7 +1277,7 @@ static void keep_frame(const kr_scene *scene) {
     }
     kept_frame *k = &g.kept[slot];
     *k = (kept_frame){
-        .lo = lo, .hi = hi, .stride = stride, .control = control, .width = g.grid_width, .height = g.grid_height,
+        .lo = lo, .hi = hi, .stride = stride, .control = control, .width = scene->width, .height = scene->height,
         .age = ++g.kept_age, .scene = scene_digest(scene),
         .region = reg(0x2C), .param_cfg = reg(0x7C), .isp_feed = reg(0x98),
         .background_base = reg(0x20), .background_tag = reg(0x8C), .background_depth = reg(0x88),
@@ -1350,6 +1357,7 @@ void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
             }
             for (unsigned i = 0; i < bytes; i++) dst[i] = (uint8_t)(v >> (8 * i));
         }
+        kr_vram_written(k->lo + (uint32_t)((size_t)y * k->stride), (size_t)k->width * bytes);
     }
     unsigned slot_back = g.read_backs++ % 2u;       /* kept to know its copies by */
     free(g.read_back[slot_back].argb);

@@ -58,6 +58,11 @@ void kr_net_local(kr_net *n, uint64_t frame, const kr_net_pad *pad);
  * delay have no readings to wait for: nothing is pressed. */
 int kr_net_frame(kr_net *n, uint64_t frame, kr_net_pad pads[KR_NET_PORTS]);
 
+/* For rollback, one player at a time: every reading of `port` is in up to this frame (a port
+ * nobody plays: all of them), and its reading for `frame` if it is in and still kept (1). */
+uint64_t kr_net_known(const kr_net *n, unsigned port);
+int kr_net_reading(const kr_net *n, unsigned port, uint64_t frame, kr_net_pad *pad);
+
 /* Receive, and send what is due, for up to ms milliseconds. 0 when the session is over (a player
  * left, or nothing came for too long): kr_net_status says why. */
 int kr_net_poll(kr_net *n, unsigned ms);
