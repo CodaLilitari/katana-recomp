@@ -36,7 +36,11 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v);
 void kr_ta_write(kr_ctx *c, uint32_t phys, const uint32_t data[8]);
 int kr_hle_call(kr_ctx *c, uint32_t target);   /* kr_bios.c: boot-ROM calls */
 
-uint8_t *kr_p4_ptr(uint32_t a) { return kr_p4 + (a & 0x00FFFFFFu); }
+static uint8_t rom_touched[((2u << 20) + (128u << 10)) / 4096u], p4_touched[(16u << 20) / 4096u];
+uint8_t *kr_p4_ptr(uint32_t a) {
+    p4_touched[(a & 0x00FFFFFFu) >> 12] = 1;
+    return kr_p4 + (a & 0x00FFFFFFu);
+}
 uint32_t *kr_holly_ptr(uint32_t phys) { return &kr_holly[(phys - 0x005F6800u) >> 2]; }
 uint8_t *kr_vram_ptr(void) { return kr_vram; }
 
@@ -98,8 +102,11 @@ void kr_trace_sq_summary(void) {
 #endif
 
 /* Storage that is mostly zero (area 0, the on-chip registers): a snapshot holds the pages
- * that are not, with their numbers. */
-typedef struct { uint8_t **base; size_t size; } sparse;
+ * that are not, with their numbers. Every pointer into it is handed out by backing() or
+ * kr_p4_ptr(), which note the page as touched: only touched pages can be other than zero, so
+ * only they are looked at, and a rewind checkpoint does not scan 18 MB. When pages are being
+ * checked (kr_state_verify_pages) the whole storage is scanned too, to prove it. */
+typedef struct { uint8_t **base; size_t size; uint8_t *touched; const char *name; } sparse;
 #define SPARSE_PAGE 4096u
 
 static int zero_page(const uint8_t *p) {
@@ -109,11 +116,18 @@ static int zero_page(const uint8_t *p) {
     return 1;
 }
 
+static void sparse_check(const sparse *s) {
+    for (size_t page = 0; page * SPARSE_PAGE < s->size; page++)
+        if (!s->touched[page] && !zero_page(*s->base + page * SPARSE_PAGE))
+            kr_state_unmarked_found(s->name, page * SPARSE_PAGE);
+}
+
 static size_t sparse_size(void *user) {
     const sparse *s = user;
+    if (kr_state_verifying()) sparse_check(s);
     size_t n = 4;
-    for (size_t at = 0; at < s->size; at += SPARSE_PAGE)
-        if (!zero_page(*s->base + at)) n += 4u + SPARSE_PAGE;
+    for (size_t page = 0; page * SPARSE_PAGE < s->size; page++)
+        if (s->touched[page] && !zero_page(*s->base + page * SPARSE_PAGE)) n += 4u + SPARSE_PAGE;
     return n;
 }
 
@@ -123,7 +137,7 @@ static void sparse_save(void *user, uint8_t *out) {
     uint8_t *at = out + 4;
     for (size_t page = 0; page * SPARSE_PAGE < s->size; page++) {
         const uint8_t *p = *s->base + page * SPARSE_PAGE;
-        if (zero_page(p)) continue;
+        if (!s->touched[page] || zero_page(p)) continue;
         uint32_t n = (uint32_t)page;
         memcpy(at, &n, 4);
         memcpy(at + 4, p, SPARSE_PAGE);
@@ -145,17 +159,20 @@ static int sparse_load(void *user, const uint8_t *in, size_t size, int apply) {
         if ((size_t)page * SPARSE_PAGE >= s->size) return 0;
     }
     if (!apply) return 1;
-    memset(*s->base, 0, s->size);
+    for (size_t page = 0; page * SPARSE_PAGE < s->size; page++)       /* zero what may not be */
+        if (s->touched[page]) memset(*s->base + page * SPARSE_PAGE, 0, SPARSE_PAGE);
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *entry = in + 4u + (size_t)i * (4u + SPARSE_PAGE);
         uint32_t page;
         memcpy(&page, entry, 4);
         memcpy(*s->base + (size_t)page * SPARSE_PAGE, entry + 4, SPARSE_PAGE);
+        s->touched[page] = 1;
     }
     return 1;
 }
 
-static sparse area0 = {&kr_rom, (2u << 20) + (128u << 10)}, p4 = {&kr_p4, 16u << 20};
+static sparse area0 = {&kr_rom, (2u << 20) + (128u << 10), rom_touched, "area-0"},
+              p4 = {&kr_p4, 16u << 20, p4_touched, "on-chip"};
 
 void kr_dev_register_state(void);
 void kr_disc_register_state(void);
@@ -182,6 +199,8 @@ void kr_runtime_init(void) {
 #endif
     memset(kr_ocram, 0, sizeof kr_ocram);
     memset(kr_ram_pages, 0, sizeof kr_ram_pages);
+    memset(rom_touched, 0, sizeof rom_touched);
+    memset(p4_touched, 0, sizeof p4_touched);
     memset(vram_pages, 0, sizeof vram_pages);
     memset(sound_pages, 0, sizeof sound_pages);
     kr_ram = calloc(1, 16u << 20);
@@ -229,7 +248,7 @@ static uint8_t *backing(uint32_t a, uint32_t size) {
         if (offset + size > 4096u) return NULL;
         return kr_ocram + (bank << 12) + offset;
     }
-    if (a >= 0xFF000000u) return kr_p4 + (a & 0x00FFFFFFu);
+    if (a >= 0xFF000000u) return kr_p4_ptr(a);
     if (a >= 0xF0000000u && a < 0xF8000000u) { memset(kr_scratch, 0, sizeof kr_scratch); return kr_scratch; }
     if (a >= 0xE0000000u) return NULL;
     uint32_t p = a & 0x1FFFFFFFu;
@@ -239,7 +258,11 @@ static uint8_t *backing(uint32_t a, uint32_t size) {
         return kr_vram + kr_vram64_to_32(p & 0x007FFFFFu);                 /* 64-bit path */
     }
     if (p >= 0x00800000u && p < 0x00A00000u) return kr_aica_ram + (p & 0x001FFFFFu);
-    if (p + size <= (2u << 20) + (128u << 10)) return kr_rom + p;   /* no boot-ROM content is used */
+    if (p + size <= (2u << 20) + (128u << 10)) {                    /* no boot-ROM content is used */
+        rom_touched[p >> 12] = 1;
+        rom_touched[(p + size - 1u) >> 12] = 1;
+        return kr_rom + p;
+    }
     if (p >= 0x005F6800u && p + size <= 0x005FA000u) return (uint8_t *)kr_holly + (p - 0x005F6800u);
     return NULL;
 }

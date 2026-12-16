@@ -85,6 +85,10 @@ unsigned kr_state_kept(void);                        /* how many checkpoints */
 uint64_t kr_state_kept_id(unsigned i);               /* the id of the ith, oldest first */
 void kr_state_verify_pages(int on);
 unsigned long kr_state_unmarked(void);
+/* For the owners of other parts that keep track of what was written: whether pages are being
+ * checked, and a place found written without being noted, to count. */
+int kr_state_verifying(void);
+void kr_state_unmarked_found(const char *where, size_t offset);
 
 /* For the runtime. The core says how to tell a place to stop: whether a continuation
  * resumes exactly at a guest address, and how many kr_calls are open. A vertical blank

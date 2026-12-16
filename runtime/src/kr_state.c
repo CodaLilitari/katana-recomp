@@ -368,6 +368,12 @@ int kr_state_ring(unsigned depth) {
 
 void kr_state_verify_pages(int on) { verifying = on; }
 unsigned long kr_state_unmarked(void) { return unmarked; }
+int kr_state_verifying(void) { return verifying; }
+
+void kr_state_unmarked_found(const char *where, size_t offset) {
+    if (unmarked++ < 20u)
+        fprintf(stderr, "katana-recomp: state: %s at offset 0x%zx was written and not marked\n", where, offset);
+}
 unsigned kr_state_kept(void) { return ring_count; }
 uint64_t kr_state_kept_id(unsigned i) { return i < ring_count ? nth(i)->id : 0; }
 

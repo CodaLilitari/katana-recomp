@@ -242,6 +242,16 @@ static void put_le32(uint8_t *p, uint32_t v) {
     for (unsigned i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (8 * i));
 }
 
+/* A parameter is saved as its 18 words, little-endian: on a little-endian host that is its
+ * bytes as they lie, so a recording is copied whole (a rewind checkpoint copies 2 MB a frame). */
+_Static_assert(sizeof(kr_parameter) == 4u * PARAMETER_WORDS, "a parameter is its 18 words");
+static int little_endian(void) {
+    const uint32_t one = 1;
+    uint8_t first;
+    memcpy(&first, &one, 1);
+    return first == 1;
+}
+
 size_t kr_scene_state_size(void *recorder) {
     const kr_recorder *r = recorder;
     size_t n = 0;
@@ -282,6 +292,11 @@ void kr_scene_state_save(void *recorder, uint8_t *out) {
         }
         for (unsigned k = 0; k < HEADER_WORDS; ++k) put_le32(out + 4u * k, words[k]);
         out += 4u * HEADER_WORDS;
+        if (little_endian()) {
+            memcpy(out, rec->data, rec->count * sizeof *rec->data);
+            out += rec->count * sizeof *rec->data;
+            continue;
+        }
         for (size_t k = 0; k < rec->count; ++k) {
             const kr_parameter *q = &rec->data[k];
             for (unsigned j = 0; j < 16; ++j) put_le32(out + 4u * j, q->data[j]);
@@ -338,6 +353,11 @@ int kr_scene_state_load(void *recorder, const uint8_t *in, size_t size, int appl
             for (unsigned j = 0; j < LISTS; ++j, w += 4) l->step[j] = read_le32(w);
         }
         at += 4u * HEADER_WORDS;
+        if (little_endian()) {
+            memcpy(rec->data, at, rec->count * sizeof *rec->data);
+            at += rec->count * sizeof *rec->data;
+            continue;
+        }
         for (size_t k = 0; k < rec->count; ++k, at += 4u * PARAMETER_WORDS) {
             kr_parameter *q = &rec->data[k];
             for (unsigned j = 0; j < 16; ++j) q->data[j] = read_le32(at + 4u * j);
