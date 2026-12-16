@@ -4,6 +4,12 @@
 #include <assert.h>
 #include <stdio.h>
 
+/* The core's dirty-page marks (kr.h), which this test does not link. */
+uint8_t kr_ram_pages[4096];
+void kr_ram_written(uint32_t offset, size_t bytes) { (void)offset; (void)bytes; }
+void kr_vram_written(uint32_t offset, size_t bytes) { (void)offset; (void)bytes; }
+void kr_sound_ram_written(uint32_t offset, size_t bytes) { (void)offset; (void)bytes; }
+
 int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v);
 
 /* Unused device dependencies, stubbed so kr_dev.c links without the full runtime. */

@@ -27,6 +27,8 @@ void kr_runtime_init(void);
 #define CALLS_BODY 0x8C100404u
 #define CALLS_BACK 0x8C10040Au   /* the return address after the call */
 #define HANDLER    0x8C100600u   /* VBR + 0x600 with VBR 0x8C100000 */
+#define WRITER     0x8C100700u   /* a loop that writes memory everywhere: r0 counts turns up to r1 */
+#define WRITER_BODY 0x8C100704u
 #define ISTNRM     0x005F6900u
 #define IML2NRM    0x005F6910u
 
@@ -132,6 +134,34 @@ back:
     }
 }
 
+static uint32_t game_block[4];
+static uint32_t list[16];                   /* a part with code: as long as list_length */
+
+static void writer(kr_ctx *c) {
+    uint32_t resume = c->resume;
+    c->resume = 0;
+    if (resume) {
+        switch (resume) {
+        case WRITER_BODY: goto body;
+        default: kr_bad_jump(c, WRITER, resume); return;
+        }
+    }
+    KR_ENTER(WRITER);
+body:
+    if (c->r[0] < c->r[1]) {
+        c->r[0]++;
+        c->r[2] = c->r[2] * 33u + c->r[0];
+        kr_write32(c, 0x8C200000u + (c->r[2] & 0x003FFFFCu), c->r[2]);              /* 4 MB of main RAM */
+        kr_write8(c, 0x8C600000u + (c->r[0] & 0xFFFFu), (uint8_t)c->r[0]);
+        if ((c->r[0] & 63u) == 0) kr_write32(c, 0xA5000000u + (c->r[2] & 0x007FFFFCu), c->r[0]);  /* video memory */
+        if ((c->r[0] & 127u) == 0) kr_write32(c, 0xA0900000u + (c->r[2] & 0x000FFFFCu), c->r[0]); /* sound memory */
+        game_block[1] = c->r[0];                                                    /* parts without pages */
+        list[0] = c->r[2];
+        KR_POLL_AT(LOOP_COST, WRITER_BODY);
+        goto body;
+    }
+}
+
 static unsigned handled;
 
 static void handler(kr_ctx *c) {
@@ -142,19 +172,18 @@ static void handler(kr_ctx *c) {
 
 const kr_fn_entry kr_fn_table[] = {
     {SPIN, spin}, {FINISH, finish}, {OUTER, outer}, {INNER, inner}, {LEAF, leaf}, {CALLS, calls},
-    {HANDLER, handler},
+    {HANDLER, handler}, {WRITER, writer},
 };
 const uint32_t kr_fn_count = sizeof kr_fn_table / sizeof kr_fn_table[0];
 const kr_fn_entry kr_continuation_table[] = {
     {SPIN_BODY, spin}, {OUTER_BODY, outer}, {INNER_BODY, inner}, {CALLS_BODY, calls}, {CALLS_BACK, calls},
+    {WRITER_BODY, writer},
 };
 const uint32_t kr_continuation_count = sizeof kr_continuation_table / sizeof kr_continuation_table[0];
 
 /* ---- parts of the test's own ------------------------------------------------------------------- */
 
-static uint32_t game_block[4];
 static uint32_t host_block[2];
-static uint32_t list[16];                   /* a part with code: as long as list_length */
 static unsigned list_length;
 static int refuse;
 
@@ -452,6 +481,161 @@ static void test_interrupts(kr_ctx *c) {
     puts("A safe point where an interrupt returns");
 }
 
+/* ---- rewinding ---------------------------------------------------------------------------------- */
+
+static void test_checkpoints(kr_ctx *c) {
+    CHECK(kr_state_load(c, start, start_size));
+    CHECK(kr_state_ring(4));
+    CHECK(!kr_state_rewind(c, 1));          /* nothing kept yet */
+    list_length = 3;
+    list[0] = 1;
+    game_block[0] = 1;
+    host_block[0] = 1;
+    kr_write32(c, 0x8C201000u, 0x11111111u);
+    kr_write32(c, 0xA5001000u, 0x22222222u);    /* video memory, 32-bit path */
+    kr_write32(c, 0xA0901000u, 0x33333333u);    /* sound memory */
+    c->r[7] = 1;
+    CHECK(kr_state_checkpoint(c, 10));
+    uint64_t game = kr_state_hash(c, KR_STATE_GAME), host = kr_state_hash(c, KR_STATE_HOST);
+    CHECK(!kr_state_checkpoint(c, 10));     /* ids rise */
+    kr_ctx nowhere = *c;
+    nowhere.resume = 0;
+    CHECK(!kr_state_checkpoint(&nowhere, 11));  /* only at a safe point */
+
+    /* Two more, then changes after the newest: a rewind undoes all of them. */
+    kr_write32(c, 0x8C201000u, 0x44444444u);
+    kr_write32(c, 0x8C9FF000u, 0x55555555u);
+    kr_write32(c, 0xA5001000u, 0x66666666u);
+    game_block[0] = 2;
+    list_length = 5;
+    c->r[7] = 2;
+    CHECK(kr_state_checkpoint(c, 20));
+    kr_write32(c, 0x8C201000u, 0x77777777u);
+    kr_write32(c, 0xA0901000u, 0x88888888u);
+    host_block[0] = 3;
+    c->r[7] = 3;
+    CHECK(kr_state_checkpoint(c, 30));
+    kr_write32(c, 0x8C201000u, 0x99999999u);
+    kr_write32(c, 0x8C300000u, 0xAAAAAAAAu);
+    list[0] = 4;
+    c->r[7] = 4;
+    CHECK(kr_state_kept() == 3 && kr_state_kept_id(0) == 10 && kr_state_kept_id(2) == 30);
+    CHECK(!kr_state_rewind(c, 25));         /* not kept: nothing changes */
+    CHECK(c->r[7] == 4 && list[0] == 4 && kr_read32(c, 0x8C201000u) == 0x99999999u);
+
+    CHECK(kr_state_rewind(c, 20));
+    CHECK(c->r[7] == 2 && game_block[0] == 2 && host_block[0] == 1 && list_length == 5 && list[0] == 1);
+    CHECK(kr_read32(c, 0x8C201000u) == 0x44444444u && kr_read32(c, 0x8C9FF000u) == 0x55555555u);
+    CHECK(kr_read32(c, 0x8C300000u) == 0 && kr_read32(c, 0xA5001000u) == 0x66666666u);
+    CHECK(kr_read32(c, 0xA0901000u) == 0x33333333u);
+    CHECK(kr_state_kept() == 2);
+
+    CHECK(kr_state_rewind(c, 10));
+    CHECK(c->r[7] == 1 && game_block[0] == 1 && list_length == 3);
+    CHECK(kr_read32(c, 0x8C201000u) == 0x11111111u && kr_read32(c, 0x8C9FF000u) == 0);
+    CHECK(kr_read32(c, 0xA5001000u) == 0x22222222u && kr_read32(c, 0xA0901000u) == 0x33333333u);
+    CHECK(kr_state_hash(c, KR_STATE_GAME) == game && kr_state_hash(c, KR_STATE_HOST) == host);
+    CHECK(kr_state_rewind(c, 10));          /* again: still kept, still the same */
+    CHECK(kr_state_hash(c, KR_STATE_GAME) == game);
+
+    /* The ring keeps the newest four. */
+    for (uint64_t id = 11; id <= 16; id++) {
+        kr_write32(c, 0x8C400000u + (uint32_t)id * 0x1000u, (uint32_t)id);
+        c->r[7] = (uint32_t)id;
+        CHECK(kr_state_checkpoint(c, id));
+    }
+    CHECK(kr_state_kept() == 4 && kr_state_kept_id(0) == 13 && kr_state_kept_id(3) == 16);
+    CHECK(!kr_state_rewind(c, 12));
+    CHECK(kr_state_rewind(c, 13));
+    CHECK(c->r[7] == 13 && kr_read32(c, 0x8C40D000u) == 13 && kr_read32(c, 0x8C40E000u) == 0);
+    CHECK(kr_read32(c, 0x8C40B000u) == 11);
+
+    /* A page written without its mark is found when checking, and still kept right. */
+    kr_state_verify_pages(1);
+    unsigned long before = kr_state_unmarked();
+    kr_ram[0x00500000u] = 0x5A;             /* past the write functions */
+    CHECK(kr_state_checkpoint(c, 20));
+    CHECK(kr_state_unmarked() == before + 1u);
+    kr_write8(c, 0x8C500000u, 0x6B);
+    CHECK(kr_state_checkpoint(c, 21));
+    CHECK(kr_state_unmarked() == before + 1u);
+    CHECK(kr_state_rewind(c, 20) && kr_ram[0x00500000u] == 0x5A);
+    CHECK(kr_state_rewind(c, 13) && kr_ram[0x00500000u] == 0);
+    kr_state_verify_pages(0);
+
+    /* Loading a snapshot drops what was kept; so does registering a part. */
+    CHECK(kr_state_checkpoint(c, 14));
+    CHECK(kr_state_load(c, start, start_size) && kr_state_kept() == 0);
+    CHECK(kr_state_checkpoint(c, 1) && kr_state_kept() == 1);
+    kr_state_block("test-host", host_block, sizeof host_block, KR_STATE_HOST);
+    CHECK(kr_state_kept() == 0 && !kr_state_checkpoint(c, 2));
+    CHECK(kr_state_ring(0));
+    CHECK(kr_state_load(c, start, start_size));
+    puts("Rewind checkpoints keep and give back every part");
+}
+
+typedef struct {
+    uint64_t count;                         /* the safe point reached: rewound with the run */
+    uint64_t seen;                          /* the furthest reached */
+    uint64_t game[64], host[64];
+    unsigned rewinds, again;
+} ring_run_t;
+
+static void ring_safe_point(kr_ctx *c, void *user) {
+    ring_run_t *r = user;
+    r->count++;
+    CHECK(r->count < 64);
+    uint64_t game = kr_state_hash(c, KR_STATE_GAME), host = kr_state_hash(c, KR_STATE_HOST);
+    int first = r->count > r->seen;
+    if (!first) {
+        CHECK(r->game[r->count] == game && r->host[r->count] == host);
+        r->again++;
+    } else {
+        r->game[r->count] = game;
+        r->host[r->count] = host;
+        r->seen = r->count;
+    }
+    CHECK(kr_state_checkpoint(c, r->count));
+    if (first && (r->count == 4 || r->count == 9 || r->count == 10)) {
+        uint64_t back = r->count == 9 ? 6 : 3;
+        CHECK(kr_state_rewind(c, r->count - back));
+        r->count -= back;
+        r->rewinds++;
+    }
+}
+
+static void test_ring_run(kr_ctx *c) {
+    begin(c);                               /* with safe points too, so that it ends the same way */
+    c->r[1] = 400000;
+    game_block[1] = 0;
+    list_length = 3;
+    kr_safe_points(record, NULL);
+    kr_call(c, WRITER);
+    kr_safe_points(NULL, NULL);
+    uint64_t cycles = kr_cycles;
+    uint32_t r2 = c->r[2], ram = kr_read32(c, 0x8C200000u + (r2 & 0x003FFFFCu));
+    uint64_t game = kr_state_hash(c, KR_STATE_GAME);
+
+    begin(c);
+    c->r[1] = 400000;
+    game_block[1] = 0;
+    list_length = 3;
+    CHECK(kr_state_ring(8));
+    kr_state_verify_pages(1);
+    unsigned long before = kr_state_unmarked();
+    ring_run_t r = {0};
+    kr_safe_points(ring_safe_point, &r);
+    kr_call(c, WRITER);
+    kr_safe_points(NULL, NULL);
+    kr_state_verify_pages(0);
+    CHECK(kr_state_ring(0));
+    CHECK(r.rewinds == 3 && r.again == 12);
+    CHECK(kr_state_unmarked() == before);   /* every store went through a marking path */
+    CHECK(c->r[0] == 400000 && c->r[2] == r2 && kr_cycles == cycles && c->r[3] == 1);
+    CHECK(kr_read32(c, 0x8C200000u + (r2 & 0x003FFFFCu)) == ram && kr_state_hash(c, KR_STATE_GAME) == game);
+    puts("A run rewound through checkpoints goes on as it went");
+}
+
 int main(void) {
     kr_runtime_init();
     kr_state_block("test-game", game_block, sizeof game_block, KR_STATE_GAME);
@@ -474,6 +658,8 @@ int main(void) {
     test_nested(c);
     test_entries(c);
     test_interrupts(c);
+    test_checkpoints(c);
+    test_ring_run(c);
     free(start);
     puts("Save state tests passed");
     return 0;

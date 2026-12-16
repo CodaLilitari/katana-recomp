@@ -646,6 +646,7 @@ static void yuv_write(const uint32_t data[8]) {
             uint32_t off = kr_vram64_to_32((line + 2 * x) & 0x007FFFFCu);
             uint8_t pair[] = {u[chroma], luma[lum], v[chroma], luma[lum + 1]};
             memcpy(vram + off, pair, sizeof pair);
+            kr_vram_written(off, sizeof pair);
         }
     }
     if (!half) return;
@@ -701,8 +702,9 @@ void kr_ta_write(kr_ctx *c, uint32_t phys, const uint32_t data[8]) {
     uint8_t *vram = kr_vram_ptr();
     uint32_t off = phys & 0x007FFFE0u;
     for (int i = 0; i < 8; i++) {
-        uint32_t o = off + 4u * (uint32_t)i;
-        memcpy(vram + (bus32 ? (o & 0x007FFFFCu) : kr_vram64_to_32(o)), &data[i], 4);
+        uint32_t o = off + 4u * (uint32_t)i, at = bus32 ? (o & 0x007FFFFCu) : kr_vram64_to_32(o);
+        memcpy(vram + at, &data[i], 4);
+        kr_vram_written(at, 4);
     }
 }
 

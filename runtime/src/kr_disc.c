@@ -351,6 +351,7 @@ static uint32_t rd(kr_ctx *c, uint32_t a) { return kr_read32(c, a); }
 int kr_disc_read_guest(kr_ctx *c, uint32_t lba, uint32_t count, uint32_t buf) {
     size_t bytes = (size_t)count * SECTOR;
     if (kr_is_ram(buf) && (buf & 0x00FFFFFFu) + bytes <= (16u << 20)) {
+        kr_ram_written(buf & 0x00FFFFFFu, bytes);
         return kr_disc_read(lba, count, kr_ram + (buf & 0x00FFFFFFu)) == count;
     }
     uint8_t *tmp = malloc(bytes);

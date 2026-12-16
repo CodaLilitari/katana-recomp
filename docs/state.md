@@ -42,6 +42,8 @@ A snapshot is `KRSTATE1`, a version, the number of parts, then the context (`cpu
 | `KR_STATE_LOAD=FILE` | load one at the first safe point, and go on from there |
 | `KR_STATE_TEST=N:M` | save at N, run to M, load, run to M again, and compare every safe point's two fingerprints between the passes; then stop, with status 1 at the first difference |
 | `KR_STATE_STOP=M` | stop at safe point M |
+| `KR_STATE_REWIND=E:B` | a [rewind checkpoint](#rewinding) at every safe point, and at every Eth one reached for the first time, back B and on again: each safe point gone through again must give the fingerprints it gave the first time (status 1 at the first that does not) |
+| `KR_STATE_VERIFY_PAGES=1` | with `KR_STATE_REWIND`, compare every page not marked as written at each checkpoint: a page found changed is a writer that does not mark, and fails the run |
 
 The number of a safe point is itself part of the state (the runner's HOST block), so the lines of a run that loaded a snapshot carry on from the run that saved it, and two files can be compared line by line.
 
@@ -63,6 +65,16 @@ All of these are GAME parts: what the game reads back is drawn from them. The fr
 
 After a load the sound queued for the device is dropped (it is sound of the run left behind), and the pace is taken from that moment. The texture cache needs nothing: it checks every texture against video memory at each render.
 
+## Rewinding
+
+Rollback ([online.md](online.md#rollback)) goes back a few frames whenever a guess about another player's controller turns out wrong, so it needs a checkpoint every frame, and a snapshot of the whole machine is some 29 MB. A checkpoint copies only what changed. Measured on Demolition's play build while it drove in the Desert, frame after frame: 650 KB of main RAM in 4 KB pages (at most 800 KB), 5 KB of sound memory, no video memory at all, and every small part; the renderer's recorded lists (2.2 MB, rewritten every frame) are most of the rest.
+
+**Pages written.** Main, video and sound memory are registered with `kr_state_block_pages`: besides the bytes, a byte per 4 KB page that every store to the page sets. For main RAM that is the generated code's stores, in `kr.h`'s write functions (`kr_ram_pages`); then the runtime where it copies into memory itself: a disc read into RAM, the tile accelerator's texture path and YUV converter, a slow-path store to video or sound memory, the sound driver's interface, and a frame read back (`kr_ram_written`, `kr_vram_written`, `kr_sound_ram_written`). The marks cost no time that could be measured: on the same machine a headless build with them ran the `desert` case in 7.5 to 7.8 s, and one from before them (322468c) in 7.6 to 8.3 s.
+
+**The ring.** `kr_state_ring(depth)` keeps the newest checkpoints from then on. Besides the live state it holds a shadow of each block with pages, its bytes at the newest checkpoint, and for each checkpoint the context, every part without pages (as a snapshot would hold it), and, once the next is taken, the pages written in between as they were at this one. `kr_state_checkpoint(c, id)` at a safe point compares each marked page with its shadow: a page that changed goes into the last checkpoint's undo pages and the shadow takes its new bytes. `kr_state_rewind(c, id)` puts back the pages written since the newest checkpoint from the shadow, then each checkpoint's undo pages, newest first, down to the one asked for, then that checkpoint's other parts, and drops the newer ones. The first checkpoint takes the shadows whole, so what was written before it (a boot image read in, a snapshot loaded) needs no mark; loading a snapshot or registering a part starts the ring again.
+
+**Missing marks.** A writer that changes memory without marking it would leave the shadow wrong, and a rewind would put back the wrong bytes. `kr_state_verify_pages(1)` compares every unmarked page at each checkpoint, which takes a full copy's time: a page found changed is reported with its offset and counted (`kr_state_unmarked`), and kept as if marked. The headless runner's `KR_STATE_VERIFY_PAGES=1` fails a run that finds one.
+
 ## Checks
 
 `tests/test_state.c` (in `tools/test_runtime.py`) builds synthetic generated functions with their continuation tables and checks:
@@ -75,6 +87,8 @@ After a load the sound queued for the device is dropped (it is sound of the run 
 
 Five deliberate faults in `kr_state.c` (no call-depth test, no continuation test, applying blocks before every part was checked, accepting a snapshot without `c->resume`, safe points due before they were turned on) each fail it.
 
+For rewinding it checks that three checkpoints, with main, video and sound memory, a block, a part with code and the context changed between them and after the newest, come back exactly at the second and the first, again at the first, and give the first's fingerprints; that an id not kept is refused and changes nothing, that ids must rise and a checkpoint needs a safe point, and that a ring of four keeps the newest four; that a page written past the write functions is reported when pages are checked, and still put back; that loading a snapshot or registering a part drops what is kept; and that a loop writing all three memories, rewound three times (by 3, 6 and 3 safe points) through checkpoints, goes through the 12 safe points again with the same fingerprints, marks every page it writes, and ends as a run without rewinds. Seven deliberate faults each fail it: no mark in the 32-bit store, none in the slow path, the pages written since the newest checkpoint left as they are, undo pages applied oldest first, no undo pages kept, the other parts not put back, and the newer checkpoints kept after a rewind. It passes under AddressSanitizer and UndefinedBehaviorSanitizer.
+
 `tools/test_play.py` also has the Afterglow scene read its frame back, at `--scale 1` and `--scale 3`: both times video memory holds exactly the committed CPU preview, in the frame buffer's 0555 format.
 
 `tests/test_scene.c` saves the recorder with two recordings, sends a new list, loads, and finds the two again, the same bytes when saved again; a state cut short, with a buffer that does not exist, more parameters than there are or a parameter in a sixth list is refused and changes nothing. `tools/test_play.py` checks the play build's keys and options on the [Afterglow scene](preview.md#try-it-without-a-disc), whose loop is written as generated code is so that it has safe points: F9 with nothing saved, F5 and F9 in one run, `--save-state` in that run and `--load-state` in a second process, every safe point that comes twice with the same fingerprints both times, and a state cut short refused.
@@ -82,4 +96,4 @@ Five deliberate faults in `kr_state.c` (no call-depth test, no continuation test
 ## Not yet
 
 - **Other hosts.** On Demolition a play build on Linux (GCC, Mesa's software renderer) and on Windows (MinGW, an NVIDIA card) gave the same fingerprints at every frame from power-on, and the same state file byte for byte, once a frame read back was drawn on the CPU instead of taken from the GPU (OpenDemolition's [state.md](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/state.md#linux-and-windows)). Not yet compared: macOS, ARM, Clang builds of the play program, and a whole match with four players.
-- **Cost.** A snapshot copies 27 MB. Rollback takes one every frame; it should copy only what changed.
+- **Cost.** A snapshot copies some 29 MB; a rewind checkpoint about 3 MB a frame on Demolition, most of it the renderer's lists. Those could be kept by reference, as they do not change once recorded.

@@ -61,8 +61,15 @@ static uint32_t load32(const uint8_t *p) {
     return v;
 }
 
+/* Every store of the driver's interface goes through these two, so that a rewind
+ * checkpoint sees the pages they touch (kr.h). */
+static void wrote(const uint8_t *p, size_t n) {
+    kr_sound_ram_written((uint32_t)(p - aica.ram), n);
+}
+
 static void store32(uint8_t *p, uint32_t v) {
     memcpy(p, &v, sizeof v);
+    wrote(p, sizeof v);
 }
 
 static int valid_interface(uint32_t doorbell, uint32_t ring) {
@@ -80,6 +87,7 @@ static void clear_ring_except_consumer(void) {
         uint8_t *status = aica.ram + aica.ring + i * RING_ENTRY_SIZE;
         status[0] = 0;
         status[1] = 0;
+        wrote(status, 2);
     }
 }
 
@@ -147,6 +155,7 @@ void kr_aica_poll(void) {
         if (aica.published == RESPONSE_BYTES - 1u) continue;
         aica.ready &= ~bit;
         aica.ram[aica.responses + aica.producer] = (uint8_t)i;
+        wrote(aica.ram + aica.responses + aica.producer, 1);
         aica.producer = (aica.producer + 1u) % RESPONSE_BYTES;
         aica.published++;
         store32(aica.ram + IF_RESPONSE, aica.responses + aica.producer);
@@ -200,6 +209,7 @@ void kr_aica_control_write(uint32_t value) {
     aica.responses = load32(ram + IF_RESPONSE);
     aica.positions = load32(ram + IF_POSITIONS);
     memset(ram + aica.positions, 0, CHANNELS * 4u);
+    wrote(ram + aica.positions, CHANNELS * 4u);
 }
 
 static void open_voice(voice *v, const uint8_t *packet) {
@@ -457,6 +467,7 @@ static void consume_requests(void) {
         complete_request(packet);
         entry[0] = 0;
         entry[1] = 0;
+        wrote(entry, 2);
         aica.consumer = (aica.consumer + 1u) & (RING_ENTRIES - 1u);
     }
 }

@@ -21,6 +21,8 @@ typedef struct {
     unsigned flags;
     void *data;                 /* a block */
     size_t size;
+    uint8_t *pages;             /* a block's dirty byte per page, or NULL */
+    uint8_t *shadow;            /* while rewinding: its bytes at the newest checkpoint */
     kr_state_code code;         /* or a part with code */
     int has_code;
 } part;
@@ -38,6 +40,8 @@ static const unsigned *open_calls;
 static uint8_t *scratch;        /* a code part's bytes, for hashing */
 static size_t scratch_size;
 
+static void ring_free(void);
+
 /* The parts are kept in the order of their names, so that a snapshot does not depend on
  * the order modules happened to register in. */
 static part *named(const char *name) {
@@ -48,6 +52,7 @@ static part *named(const char *name) {
     }
     unsigned at = 0;
     while (at < part_count && strcmp(parts[at].name, name) < 0) at++;
+    ring_free();                    /* checkpoints and shadows are of the parts as they were */
     if (at < part_count && !strcmp(parts[at].name, name)) return &parts[at];
     if (part_count == MAX_PARTS) {
         fprintf(stderr, "katana-recomp: more than %u state parts\n", MAX_PARTS);
@@ -66,7 +71,17 @@ void kr_state_block(const char *name, void *data, size_t size, unsigned flags) {
     p->flags = flags;
     p->data = data;
     p->size = size;
+    p->pages = NULL;
     p->has_code = 0;
+}
+
+void kr_state_block_pages(const char *name, void *data, size_t size, unsigned flags, uint8_t *pages) {
+    if (!size || size % KR_STATE_PAGE || size / KR_STATE_PAGE > 0x100000u) {
+        fprintf(stderr, "katana-recomp: state part \"%s\" is not a whole number of pages\n", name);
+        abort();
+    }
+    kr_state_block(name, data, size, flags);
+    named(name)->pages = pages;
 }
 
 void kr_state_part(const char *name, const kr_state_code *code, unsigned flags) {
@@ -74,6 +89,7 @@ void kr_state_part(const char *name, const kr_state_code *code, unsigned flags) 
     p->flags = flags;
     p->data = NULL;
     p->size = 0;
+    p->pages = NULL;
     p->code = *code;
     p->has_code = 1;
 }
@@ -185,6 +201,8 @@ static const uint8_t *take(const uint8_t **at, const uint8_t *end, const char *w
     return p;
 }
 
+static int ring_restart(void);
+
 int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size) {
     if (size < 16u || memcmp(in, "KRSTATE1", 8) || get32(in + 8) != VERSION || get32(in + 12) != part_count + 1u)
         return 0;
@@ -209,6 +227,7 @@ int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size) {
         if (p->has_code) p->code.load(p->code.user, data[i + 1], (size_t)sizes[i + 1], 1);
         else memcpy(p->data, data[i + 1], p->size);
     }
+    ring_restart();                 /* the checkpoints were of another history */
     return 1;
 }
 
@@ -274,4 +293,213 @@ uint64_t kr_state_hash(const kr_ctx *c, unsigned flags) {
         h = mix(h, scratch, n);
     }
     return h;
+}
+
+/* ---- rewinding ------------------------------------------------------------------------------------
+ * Kept besides the live state: a shadow of each block with pages, its bytes at the newest
+ * checkpoint; and for each checkpoint the context, every part without pages (as a snapshot
+ * holds it), and, once the next one is taken, the pages written in between as they were at
+ * this one: its undo pages. A checkpoint moves each page written since the last into the
+ * shadow and keeps the shadow's old bytes as the last checkpoint's undo. A rewind puts back
+ * the pages written since the newest checkpoint from the shadow, then each checkpoint's undo
+ * pages, newest first, down to the one wanted, then that checkpoint's other parts. */
+
+typedef struct {
+    uint64_t id;
+    kr_ctx ctx;
+    uint8_t *rest;                  /* the parts without pages: each one's size (64 bits), then its bytes */
+    size_t rest_size, rest_cap;
+    uint32_t *undo;                 /* part << 20 | page */
+    uint8_t *undo_bytes;            /* KR_STATE_PAGE bytes for each */
+    size_t undo_count, undo_cap;
+} checkpoint;
+
+static checkpoint *ring;
+static unsigned ring_size, ring_first, ring_count;  /* oldest first: ring[(ring_first + i) % ring_size] */
+static int verifying;
+static unsigned long unmarked;
+
+static checkpoint *nth(unsigned i) { return &ring[(ring_first + i) % ring_size]; }
+
+static void put64(uint8_t *p, uint64_t v) {
+    put32(p, (uint32_t)v);
+    put32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void ring_free(void) {
+    for (unsigned i = 0; i < ring_size; i++) {
+        free(ring[i].rest);
+        free(ring[i].undo);
+        free(ring[i].undo_bytes);
+    }
+    free(ring);
+    ring = NULL;
+    ring_size = ring_first = ring_count = 0;
+    for (unsigned i = 0; i < part_count; i++) {
+        free(parts[i].shadow);
+        parts[i].shadow = NULL;
+    }
+}
+
+/* No checkpoint, the shadows from the live state and every page unmarked. */
+static int ring_restart(void) {
+    if (!ring_size) return 1;
+    ring_first = ring_count = 0;
+    for (unsigned i = 0; i < part_count; i++) {
+        part *p = &parts[i];
+        if (!p->pages) continue;
+        if (!p->shadow && !(p->shadow = malloc(p->size))) {
+            ring_free();
+            return 0;
+        }
+        memcpy(p->shadow, p->data, p->size);
+        memset(p->pages, 0, p->size / KR_STATE_PAGE);
+    }
+    return 1;
+}
+
+int kr_state_ring(unsigned depth) {
+    ring_free();
+    if (!depth) return 1;
+    if (!(ring = calloc(depth, sizeof *ring))) return 0;
+    ring_size = depth;
+    return ring_restart();
+}
+
+void kr_state_verify_pages(int on) { verifying = on; }
+unsigned long kr_state_unmarked(void) { return unmarked; }
+unsigned kr_state_kept(void) { return ring_count; }
+uint64_t kr_state_kept_id(unsigned i) { return i < ring_count ? nth(i)->id : 0; }
+
+static int keep_undo(checkpoint *cp, unsigned index, size_t page, const uint8_t *bytes) {
+    if (cp->undo_count == cp->undo_cap) {
+        size_t cap = cp->undo_cap ? 2u * cp->undo_cap : 256u;
+        uint32_t *undo = realloc(cp->undo, cap * sizeof *undo);
+        if (!undo) return 0;
+        cp->undo = undo;
+        uint8_t *grown = realloc(cp->undo_bytes, cap * KR_STATE_PAGE);
+        if (!grown) return 0;
+        cp->undo_bytes = grown;
+        cp->undo_cap = cap;
+    }
+    cp->undo[cp->undo_count] = (uint32_t)index << 20 | (uint32_t)page;
+    memcpy(cp->undo_bytes + cp->undo_count * KR_STATE_PAGE, bytes, KR_STATE_PAGE);
+    cp->undo_count++;
+    return 1;
+}
+
+int kr_state_checkpoint(const kr_ctx *c, uint64_t id) {
+    if (!ring_size || !c->resume || (ring_count && id <= nth(ring_count - 1)->id)) return 0;
+    checkpoint *last = ring_count ? nth(ring_count - 1) : NULL;
+    /* The first takes the shadows whole: whatever was written before it, marked or not
+     * (a boot image read into memory, a snapshot loaded), is what it starts from. */
+    if (!last && !ring_restart()) return 0;
+    for (unsigned i = 0; last && i < part_count; i++) {
+        part *p = &parts[i];
+        if (!p->pages) continue;
+        size_t pages = p->size / KR_STATE_PAGE;
+        for (size_t k = 0; k < pages; k++) {
+            uint8_t *live = (uint8_t *)p->data + k * KR_STATE_PAGE, *shadow = p->shadow + k * KR_STATE_PAGE;
+            if (!p->pages[k] && !verifying) continue;
+            if (memcmp(live, shadow, KR_STATE_PAGE)) {
+                if (!p->pages[k] && unmarked++ < 20u)
+                    fprintf(stderr, "katana-recomp: state: page %zu of %s (offset 0x%zx) was written and not marked\n",
+                            k, p->name, k * KR_STATE_PAGE);
+                if (last && !keep_undo(last, i, k, shadow)) {
+                    fprintf(stderr, "katana-recomp: out of memory for a rewind checkpoint\n");
+                    abort();
+                }
+                memcpy(shadow, live, KR_STATE_PAGE);
+            }
+            p->pages[k] = 0;
+        }
+    }
+    checkpoint *cp;
+    if (ring_count == ring_size) {          /* the oldest goes, and its buffers serve the new one */
+        cp = nth(0);
+        ring_first = (ring_first + 1u) % ring_size;
+        ring_count--;
+    } else {
+        cp = nth(ring_count);
+    }
+    size_t need = 0;
+    for (unsigned i = 0; i < part_count; i++)
+        if (!parts[i].pages) need += 8u + part_size(&parts[i]);
+    if (need > cp->rest_cap) {
+        uint8_t *grown = realloc(cp->rest, need + need / 8u);
+        if (!grown) {
+            fprintf(stderr, "katana-recomp: out of memory for a rewind checkpoint\n");
+            abort();
+        }
+        cp->rest = grown;
+        cp->rest_cap = need + need / 8u;
+    }
+    uint8_t *at = cp->rest;
+    for (unsigned i = 0; i < part_count; i++) {
+        const part *p = &parts[i];
+        if (p->pages) continue;
+        size_t n = part_size(p);
+        put64(at, n);
+        at += 8;
+        if (p->has_code) p->code.save(p->code.user, at);
+        else memcpy(at, p->data, n);
+        at += n;
+    }
+    cp->rest_size = need;
+    cp->id = id;
+    cp->ctx = *c;
+    cp->undo_count = 0;
+    ring_count++;
+    return 1;
+}
+
+int kr_state_rewind(kr_ctx *c, uint64_t id) {
+    unsigned target = ring_count;
+    while (target && nth(target - 1)->id != id) target--;
+    if (!target--) return 0;
+    checkpoint *cp = nth(target);
+    /* Every part with code has to take its bytes before anything changes. */
+    const uint8_t *at = cp->rest;
+    for (unsigned i = 0; i < part_count; i++) {
+        const part *p = &parts[i];
+        if (p->pages) continue;
+        uint64_t n = get64(at);
+        at += 8;
+        if (p->has_code ? !p->code.load(p->code.user, at, (size_t)n, 0) : n != p->size) return 0;
+        at += n;
+    }
+    for (unsigned i = 0; i < part_count; i++) {
+        part *p = &parts[i];
+        if (!p->pages) continue;
+        size_t pages = p->size / KR_STATE_PAGE;
+        for (size_t k = 0; k < pages; k++) {
+            if (!p->pages[k]) continue;
+            memcpy((uint8_t *)p->data + k * KR_STATE_PAGE, p->shadow + k * KR_STATE_PAGE, KR_STATE_PAGE);
+            p->pages[k] = 0;
+        }
+    }
+    for (unsigned j = ring_count - 1u; j-- > target;) {
+        const checkpoint *u = nth(j);
+        for (size_t r = 0; r < u->undo_count; r++) {
+            part *p = &parts[u->undo[r] >> 20];
+            size_t k = u->undo[r] & 0xFFFFFu;
+            const uint8_t *bytes = u->undo_bytes + r * KR_STATE_PAGE;
+            memcpy((uint8_t *)p->data + k * KR_STATE_PAGE, bytes, KR_STATE_PAGE);
+            memcpy(p->shadow + k * KR_STATE_PAGE, bytes, KR_STATE_PAGE);
+        }
+    }
+    at = cp->rest;
+    for (unsigned i = 0; i < part_count; i++) {
+        const part *p = &parts[i];
+        if (p->pages) continue;
+        uint64_t n = get64(at);
+        at += 8;
+        if (p->has_code) p->code.load(p->code.user, at, (size_t)n, 1);
+        else memcpy(p->data, at, (size_t)n);
+        at += n;
+    }
+    *c = cp->ctx;
+    cp->undo_count = 0;                     /* what came after it is gone */
+    ring_count = target + 1u;
+    return 1;
 }

@@ -44,6 +44,12 @@ static kr_ctx ctx;
  * KR_STATE_TEST=N:M      save at N, run to M, load, run to M again, and compare every safe
  *                        point's fingerprints between the two passes; then stop
  * KR_STATE_STOP=M        stop at safe point M
+ * KR_STATE_REWIND=E:B    a rewind checkpoint at every safe point, and at every Eth one reached
+ *                        for the first time, back B safe points and on again: each safe
+ *                        point gone through again must give the fingerprints it gave the
+ *                        first time (docs/state.md#rewinding)
+ * KR_STATE_VERIFY_PAGES=1  with KR_STATE_REWIND, check at every checkpoint that every page
+ *                        written was marked as written (slow); the run fails if one was not
  * The number of a safe point is restored with a snapshot, so the lines of a run that loaded
  * one carry on from the run that saved it. */
 static struct {
@@ -55,6 +61,10 @@ static struct {
     size_t snapshot_size;
     uint64_t (*first)[2];            /* the first pass's fingerprints, from test_from to test_to */
     int pass;                        /* 0 before test_from, then 1, then 2 */
+    uint64_t rewind_every, rewind_back;
+    uint64_t (*seen)[2];             /* KR_STATE_REWIND: each safe point's fingerprints, the first time */
+    uint64_t seen_count, seen_cap;   /* not part of the state: they outlast a rewind */
+    uint64_t rewinds, again;         /* rewinds made, safe points gone through again */
 } state;
 
 static int state_count(const char *p, uint64_t *value) {
@@ -117,6 +127,30 @@ static void state_safe_point(kr_ctx *c, void *user) {
         state.load_file = NULL;
     }
     uint64_t game = kr_state_hash(c, KR_STATE_GAME), host = kr_state_hash(c, KR_STATE_HOST);
+    if (state.rewind_every) {
+        if (state.at <= state.seen_count) {
+            const uint64_t *was = state.seen[state.at - 1u];
+            if (was[0] != game || was[1] != host) {
+                char why[160];
+                snprintf(why, sizeof why, "rewind: safe point %llu differs when gone through again (%s)",
+                         (unsigned long long)state.at, was[0] != game ? "what the game observes" : "the host's part only");
+                state_stop(why, 1);
+            }
+            state.again++;
+            if (!kr_state_checkpoint(c, state.at)) state_stop("rewind: could not take a checkpoint", 1);
+            return;                         /* its line, its save and its test were done the first time */
+        }
+        if (state.at > state.seen_cap) {
+            uint64_t cap = state.seen_cap ? 2u * state.seen_cap : 4096u;
+            uint64_t (*grown)[2] = realloc(state.seen, cap * sizeof *grown);
+            if (!grown) state_stop("rewind: out of memory", 1);
+            state.seen = grown;
+            state.seen_cap = cap;
+        }
+        state.seen[state.at - 1u][0] = game;
+        state.seen[state.at - 1u][1] = host;
+        state.seen_count = state.at;
+    }
     if (state.hashes) {                     /* whole lines, even if a trace stop ends the run with _Exit */
         fprintf(state.hashes, "%llu %llu %016llx %016llx\n", (unsigned long long)state.at,
                 (unsigned long long)kr_cycles, (unsigned long long)game, (unsigned long long)host);
@@ -172,6 +206,25 @@ static void state_safe_point(kr_ctx *c, void *user) {
         snprintf(why, sizeof why, "stopped at safe point %llu", (unsigned long long)state.at);
         state_stop(why, 0);
     }
+    if (state.rewind_every) {
+        if (!kr_state_checkpoint(c, state.at)) state_stop("rewind: could not take a checkpoint", 1);
+        if (state.at % state.rewind_every == 0 && state.at > state.rewind_back) {
+            if (!kr_state_rewind(c, state.at - state.rewind_back)) state_stop("rewind: the checkpoint is gone", 1);
+            state.rewinds++;
+        }
+    }
+}
+
+/* At the end of a run: what KR_STATE_REWIND did; 0 if a page was written and not marked. */
+static int state_report(void) {
+    if (!state.rewind_every) return 1;
+    fprintf(stderr, "katana-recomp: state: %llu rewinds of %llu safe points; %llu safe points gone through again, "
+            "each the same", (unsigned long long)state.rewinds, (unsigned long long)state.rewind_back,
+            (unsigned long long)state.again);
+    if (getenv("KR_STATE_VERIFY_PAGES"))
+        fprintf(stderr, "; %lu pages written and not marked", kr_state_unmarked());
+    fprintf(stderr, "\n");
+    return kr_state_unmarked() == 0;
 }
 
 /* Read the KR_STATE_* variables; 0 if one is malformed. */
@@ -196,9 +249,20 @@ static int state_configure(void) {
         if (!state.first) return 0;
     }
     if (stop && (!state_count(stop, &state.stop_at) || !state.stop_at || strchr(stop, ':'))) return 0;
+    const char *rewind = getenv("KR_STATE_REWIND");
+    if (rewind) {
+        const char *colon = strchr(rewind, ':');
+        if (!state_count(rewind, &state.rewind_every) || !colon || !state_count(colon + 1, &state.rewind_back) ||
+                !state.rewind_back || state.rewind_every <= state.rewind_back || state.rewind_back > 1000u)
+            return 0;
+    }
     if (hashes && !(state.hashes = fopen(hashes, "w"))) return 0;
     kr_state_block("headless-safe-points", &state.at, sizeof state.at, KR_STATE_HOST);
-    if (hashes || save || load || test || stop) kr_safe_points(state_safe_point, NULL);
+    if (rewind) {                           /* after every part is registered: registering drops the ring */
+        if (!kr_state_ring((unsigned)state.rewind_back + 2u)) return 0;
+        kr_state_verify_pages(getenv("KR_STATE_VERIFY_PAGES") != NULL);
+    }
+    if (hashes || save || load || test || stop || rewind) kr_safe_points(state_safe_point, NULL);
     return 1;
 }
 
@@ -461,6 +525,7 @@ static void snapshot(const char *reason, int status) {
     kr_boundary_report();
     kr_calls_report();
     kr_files_check_report();
+    if (!state_report() && !status) status = 1;
     if (!audio_close() && !status) status = 4;
     if (!status && !kr_capture_report()) status = 4;
     for (unsigned i = 1; i <= watch_count; i++) {
@@ -504,7 +569,8 @@ int main(int argc, char **argv) {
     kr_backup_register_state();
     if (!state_configure()) {
         fprintf(stderr, "katana-recomp: invalid KR_STATE_HASHES (a file to write), KR_STATE_SAVE (N:FILE), "
-                        "KR_STATE_LOAD (FILE), KR_STATE_TEST (N:M, M after N) or KR_STATE_STOP (N)\n");
+                        "KR_STATE_LOAD (FILE), KR_STATE_TEST (N:M, M after N), KR_STATE_STOP (N) or "
+                        "KR_STATE_REWIND (E:B, B from 1 to 1000 and E above it)\n");
         return 2;
     }
 #ifdef KR_TRACE
@@ -592,5 +658,5 @@ int main(int argc, char **argv) {
     dump_trace(-1);                 /* a boot entry point returning is a diagnostic stop */
 #endif
     fprintf(stderr, "entry point returned\n");
-    return 0;
+    return state_report() ? 0 : 1;
 }

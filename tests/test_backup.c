@@ -11,6 +11,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The core's dirty-page marks (kr.h), which this test does not link. */
+uint8_t kr_ram_pages[4096];
+void kr_ram_written(uint32_t offset, size_t bytes) { (void)offset; (void)bytes; }
+void kr_vram_written(uint32_t offset, size_t bytes) { (void)offset; (void)bytes; }
+void kr_sound_ram_written(uint32_t offset, size_t bytes) { (void)offset; (void)bytes; }
+
 static uint8_t ram[16u << 20];
 uint8_t *kr_ram = ram;
 uint64_t kr_cycles;

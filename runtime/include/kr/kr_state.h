@@ -34,6 +34,14 @@ enum { KR_STATE_GAME = 1u, KR_STATE_HOST = 2u };
 /* A block: size bytes at data, fixed for the run. Registering a name again replaces it. */
 void kr_state_block(const char *name, void *data, size_t size, unsigned flags);
 
+/* A block whose writers say which of its pages they wrote: pages holds a byte per
+ * KR_STATE_PAGE bytes, set to nonzero by every store to that page (kr.h's write functions,
+ * and the runtime where it copies into the block itself). Rewind checkpoints copy only those
+ * pages and clear the bytes; snapshots and fingerprints treat it as any block. size is a
+ * whole number of pages. */
+#define KR_STATE_PAGE 4096u
+void kr_state_block_pages(const char *name, void *data, size_t size, unsigned flags, uint8_t *pages);
+
 /* A part with code: its size may change, and it may hold what cannot be copied as it is
  * (a pointer: save writes none, and load keeps its own). load gets exactly what save wrote,
  * first with apply 0, to say whether it can take it (1) or not (0), then, if every part
@@ -60,6 +68,23 @@ size_t kr_state_save(const kr_ctx *c, uint8_t *out, size_t size);   /* bytes wri
 int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size);
 /* A 64-bit fingerprint of the context and the parts with any of flags set. */
 uint64_t kr_state_hash(const kr_ctx *c, unsigned flags);
+
+/* Rewinding, for rollback (docs/state.md#rewinding): checkpoints in memory, each costing
+ * the pages written since the one before and the parts without pages. kr_state_ring keeps
+ * the newest depth of them from now on (0 stops, and frees them); registering a part, or
+ * loading a snapshot, drops those kept. At a safe point, kr_state_checkpoint takes one
+ * (ids must rise; 1 if taken) and kr_state_rewind goes back to the one with that id, as a
+ * load would, dropping the newer ones (1 if done; 0 if it is not kept, and then nothing
+ * changes). kr_state_verify_pages(1) makes each checkpoint compare every page that was not
+ * marked as written, which is slow: kr_state_unmarked() counts those found changed, a
+ * missing mark in some writer (they are still kept correctly). */
+int kr_state_ring(unsigned depth);
+int kr_state_checkpoint(const kr_ctx *c, uint64_t id);
+int kr_state_rewind(kr_ctx *c, uint64_t id);
+unsigned kr_state_kept(void);                        /* how many checkpoints */
+uint64_t kr_state_kept_id(unsigned i);               /* the id of the ith, oldest first */
+void kr_state_verify_pages(int on);
+unsigned long kr_state_unmarked(void);
 
 /* For the runtime. The core says how to tell a place to stop: whether a continuation
  * resumes exactly at a guest address, and how many kr_calls are open. A vertical blank

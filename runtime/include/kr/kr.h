@@ -135,6 +135,16 @@ typedef struct kr_fn_entry {
 /* ---- memory ------------------------------------------------------------------------ */
 
 extern uint8_t *kr_ram;              /* 16 MB main RAM */
+/* A byte per 4 KB page of main RAM, set when the page is written: every store below marks
+ * it, and so does the runtime where it copies into RAM itself (kr_ram_written). A rewind
+ * checkpoint copies only marked pages and clears them (kr_state.h, docs/state.md). */
+extern uint8_t kr_ram_pages[4096];
+void kr_ram_written(uint32_t offset, size_t bytes);
+/* The same for video memory (offsets on the 32-bit path) and sound memory, which only the
+ * runtime writes: its slow-path stores, the tile accelerator's texture path and YUV
+ * converter, the sound driver's interface, and a front end's frame read back. */
+void kr_vram_written(uint32_t offset, size_t bytes);
+void kr_sound_ram_written(uint32_t offset, size_t bytes);
 
 uint8_t  kr_read8_slow(kr_ctx *c, uint32_t a);
 uint16_t kr_read16_slow(kr_ctx *c, uint32_t a);
@@ -160,16 +170,17 @@ static inline uint32_t kr_read32(kr_ctx *c, uint32_t a) {
     if (kr_is_ram(a)) { uint32_t v; memcpy(&v, kr_ram + (a & 0x00FFFFFFu), 4); return v; }
     return kr_read32_slow(c, a);
 }
+/* Aligned stores never cross a page: the SH-4 faults on a misaligned word. */
 static inline void kr_write8(kr_ctx *c, uint32_t a, uint8_t v) {
-    if (kr_is_ram(a)) { kr_ram[a & 0x00FFFFFFu] = v; return; }
+    if (kr_is_ram(a)) { kr_ram[a & 0x00FFFFFFu] = v; kr_ram_pages[(a & 0x00FFFFFFu) >> 12] = 1; return; }
     kr_write8_slow(c, a, v);
 }
 static inline void kr_write16(kr_ctx *c, uint32_t a, uint16_t v) {
-    if (kr_is_ram(a)) { memcpy(kr_ram + (a & 0x00FFFFFFu), &v, 2); return; }
+    if (kr_is_ram(a)) { memcpy(kr_ram + (a & 0x00FFFFFFu), &v, 2); kr_ram_pages[(a & 0x00FFFFFFu) >> 12] = 1; return; }
     kr_write16_slow(c, a, v);
 }
 static inline void kr_write32(kr_ctx *c, uint32_t a, uint32_t v) {
-    if (kr_is_ram(a)) { memcpy(kr_ram + (a & 0x00FFFFFFu), &v, 4); return; }
+    if (kr_is_ram(a)) { memcpy(kr_ram + (a & 0x00FFFFFFu), &v, 4); kr_ram_pages[(a & 0x00FFFFFFu) >> 12] = 1; return; }
     kr_write32_slow(c, a, v);
 }
 

@@ -18,6 +18,8 @@
 #include <stdlib.h>
 
 uint8_t *kr_ram;
+uint8_t kr_ram_pages[4096];
+static uint8_t vram_pages[2048], sound_pages[512];
 static uint8_t *kr_vram;        /* 8 MB */
 static uint8_t *kr_aica_ram;    /* 2 MB */
 static uint8_t *kr_rom;         /* area 0: boot ROM (2 MB, blank) and flash (128 KB) */
@@ -37,6 +39,22 @@ int kr_hle_call(kr_ctx *c, uint32_t target);   /* kr_bios.c: boot-ROM calls */
 uint8_t *kr_p4_ptr(uint32_t a) { return kr_p4 + (a & 0x00FFFFFFu); }
 uint32_t *kr_holly_ptr(uint32_t phys) { return &kr_holly[(phys - 0x005F6800u) >> 2]; }
 uint8_t *kr_vram_ptr(void) { return kr_vram; }
+
+/* Dirty pages (kr.h): a byte per 4 KB page, for rewind checkpoints. */
+static void mark(uint8_t *pages, size_t count, size_t offset, size_t bytes) {
+    if (!bytes) return;
+    for (size_t i = offset >> 12, last = (offset + bytes - 1u) >> 12; i <= last && i < count; i++) pages[i] = 1;
+}
+void kr_ram_written(uint32_t offset, size_t bytes) { mark(kr_ram_pages, sizeof kr_ram_pages, offset & 0x00FFFFFFu, bytes); }
+void kr_vram_written(uint32_t offset, size_t bytes) { mark(vram_pages, sizeof vram_pages, offset & 0x007FFFFFu, bytes); }
+void kr_sound_ram_written(uint32_t offset, size_t bytes) { mark(sound_pages, sizeof sound_pages, offset & 0x001FFFFFu, bytes); }
+
+/* A slow-path store went to p: mark it if p is in video or sound memory. */
+static void stored(const uint8_t *p, size_t bytes) {
+    if (p >= kr_vram && p < kr_vram + (8u << 20)) mark(vram_pages, sizeof vram_pages, (size_t)(p - kr_vram), bytes);
+    else if (p >= kr_aica_ram && p < kr_aica_ram + (2u << 20))
+        mark(sound_pages, sizeof sound_pages, (size_t)(p - kr_aica_ram), bytes);
+}
 
 #ifdef KR_TRACE
 /* Group by guest instruction and aligned 8 MiB bus window, never by data.
@@ -147,9 +165,9 @@ static void register_state(void) {
     kr_core_register_state();
     kr_dev_register_state();
     kr_disc_register_state();
-    kr_state_block("ram", kr_ram, 16u << 20, KR_STATE_GAME);
-    kr_state_block("video-ram", kr_vram, 8u << 20, KR_STATE_GAME);
-    kr_state_block("sound-ram", kr_aica_ram, 2u << 20, KR_STATE_GAME);
+    kr_state_block_pages("ram", kr_ram, 16u << 20, KR_STATE_GAME, kr_ram_pages);
+    kr_state_block_pages("video-ram", kr_vram, 8u << 20, KR_STATE_GAME, vram_pages);
+    kr_state_block_pages("sound-ram", kr_aica_ram, 2u << 20, KR_STATE_GAME, sound_pages);
     kr_state_block("operand-cache", kr_ocram, sizeof kr_ocram, KR_STATE_GAME);
     kr_state_block("holly", kr_holly, sizeof kr_holly, KR_STATE_GAME);
     kr_state_part("area-0", &(kr_state_code){sparse_size, sparse_save, sparse_load, &area0}, KR_STATE_GAME);
@@ -163,6 +181,9 @@ void kr_runtime_init(void) {
     memset(sites, 0, sizeof sites);
 #endif
     memset(kr_ocram, 0, sizeof kr_ocram);
+    memset(kr_ram_pages, 0, sizeof kr_ram_pages);
+    memset(vram_pages, 0, sizeof vram_pages);
+    memset(sound_pages, 0, sizeof sound_pages);
     kr_ram = calloc(1, 16u << 20);
     kr_vram = calloc(1, 8u << 20);
     kr_aica_ram = calloc(1, 2u << 20);
@@ -267,14 +288,14 @@ uint32_t kr_read32_slow(kr_ctx *c, uint32_t a) {
 void kr_write8_slow(kr_ctx *c, uint32_t a, uint8_t v) {
     if (kr_dev_write(c, a, 1, v)) return;
     uint8_t *p = backing(a, 1);
-    if (p) { *p = v; return; }
+    if (p) { *p = v; stored(p, 1); return; }
     warn_once("write8", a);
 }
 
 void kr_write16_slow(kr_ctx *c, uint32_t a, uint16_t v) {
     if (kr_dev_write(c, a, 2, v)) return;
     uint8_t *p = backing(a, 2);
-    if (p) { memcpy(p, &v, 2); return; }
+    if (p) { memcpy(p, &v, 2); stored(p, 2); return; }
     warn_once("write16", a);
 }
 
@@ -282,7 +303,7 @@ void kr_write32_slow(kr_ctx *c, uint32_t a, uint32_t v) {
     if (a >= 0xE0000000u && a < 0xE4000000u) { c->sq[sq_index(a)] = v; return; }
     if (kr_dev_write(c, a, 4, v)) return;
     uint8_t *p = backing(a, 4);
-    if (p) { memcpy(p, &v, 4); return; }
+    if (p) { memcpy(p, &v, 4); stored(p, 4); return; }
     warn_once("write32", a);
 }
 
