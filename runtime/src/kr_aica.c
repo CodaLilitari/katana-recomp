@@ -381,7 +381,10 @@ static void mix_request(uint16_t command, const uint8_t packet[RING_ENTRY_SIZE])
 }
 
 static void complete_request(const uint8_t packet[RING_ENTRY_SIZE]) {
-    uint16_t command = (uint16_t)packet[0] | (uint16_t)packet[1] << 8;
+    /* The driver dispatches on byte 0 alone (1.80c.2: `ands r0, r0, #0xff`
+     * at driver 0x3A74; 1.90h.2's loop reads the same ready byte). Some
+     * hosts write 0xFF in byte 1; the driver clears but never reads it. */
+    uint16_t command = packet[0];
     voice *v = packet[2] < CHANNELS ? &aica.voices[packet[2]] : NULL;
     if (kr_mixer_active()) {
         kr_mixer_render(audio_tick());         /* everything up to this request sounds first */

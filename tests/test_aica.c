@@ -261,9 +261,11 @@ static void test_audio64_180c_layout(void) {
     assert(get32(IF_FIRST_FREE) == 0x30040u);
     for (unsigned i = 0; i < 64; i++) assert(get32(0x14F0u + i * 4u) == 0);
 
-    send_packet(0x000C0090u, 0x8B820u, 0x1000u, 0x00007803u);
-    send_packet(0x00FF009Cu, 0, 0x1000, 0);
-    send_packet(0x000C0092u, 0x1000, 0, 0);
+    /* Gold's host writes 0xFF in request byte 1; the driver dispatches on
+     * byte 0 alone, so these must still open, key on and arm channel 12. */
+    send_packet(0x000CFF90u, 0x8B820u, 0x1000u, 0x00007803u);
+    send_packet(0x00FFFF9Cu, 0, 0x1000, 0);
+    send_packet(0x000CFF92u, 0x1000, 0, 0);
     kr_cycles = (KR_CPU_HZ * 4096u - 1u) / 22050u;
     kr_aica_poll();
     kr_aica_before_read(0x14F0u + 12 * 4u, 4);
