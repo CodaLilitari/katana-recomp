@@ -372,7 +372,7 @@ int kr_state_verifying(void) { return verifying; }
 
 void kr_state_unmarked_found(const char *where, size_t offset) {
     if (unmarked++ < 20u)
-        fprintf(stderr, "katana-recomp: state: %s at offset 0x%zx was written and not marked\n", where, offset);
+        fprintf(stderr, "katana-recomp: state: %s at offset 0x%llx was written and not marked\n", where, (unsigned long long)offset);
 }
 unsigned kr_state_kept(void) { return ring_count; }
 uint64_t kr_state_kept_id(unsigned i) { return i < ring_count ? nth(i)->id : 0; }
@@ -409,8 +409,8 @@ int kr_state_checkpoint(const kr_ctx *c, uint64_t id) {
             if (!p->pages[k] && !verifying) continue;
             if (memcmp(live, shadow, KR_STATE_PAGE)) {
                 if (!p->pages[k] && unmarked++ < 20u)
-                    fprintf(stderr, "katana-recomp: state: page %zu of %s (offset 0x%zx) was written and not marked\n",
-                            k, p->name, k * KR_STATE_PAGE);
+                    fprintf(stderr, "katana-recomp: state: page %llu of %s (offset 0x%llx) was written and not marked\n",
+                            (unsigned long long)k, p->name, (unsigned long long)(k * KR_STATE_PAGE));
                 if (last && !keep_undo(last, i, k, shadow)) {
                     fprintf(stderr, "katana-recomp: out of memory for a rewind checkpoint\n");
                     abort();

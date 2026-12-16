@@ -161,8 +161,8 @@ static void state_safe_point(kr_ctx *c, void *user) {
             fprintf(stderr, "katana-recomp: state: could not write %s\n", state.save_file);
             exit(1);
         }
-        fprintf(stderr, "katana-recomp: state: saved %s at safe point %llu, cycle %llu (%zu bytes)\n",
-                state.save_file, (unsigned long long)state.at, (unsigned long long)kr_cycles, kr_state_size());
+        fprintf(stderr, "katana-recomp: state: saved %s at safe point %llu, cycle %llu (%llu bytes)\n",
+                state.save_file, (unsigned long long)state.at, (unsigned long long)kr_cycles, (unsigned long long)kr_state_size());
     }
     if (state.test_to) {
         if (state.pass == 0 && state.at == state.test_from) {
@@ -637,7 +637,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "katana-recomp: empty, unreadable or oversized boot executable\n");
         return 1;
     }
-    fprintf(stderr, "loaded %zu bytes at %08x\n", n, base);
+    fprintf(stderr, "loaded %llu bytes at %08x\n", (unsigned long long)n, base);
 
     kr_ctx *c = &ctx;
     c->r[15] = 0x8D000000u;          /* stack at the top of main RAM */
