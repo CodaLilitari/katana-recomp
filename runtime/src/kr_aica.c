@@ -40,7 +40,7 @@ static struct sound_interface {
     uint32_t doorbell;
     uint32_t ring;
     uint32_t positions;
-    uint32_t voice_structs;
+    uint32_t voice_area;
     unsigned reset;
     uint32_t responses, enabled, pending;
     unsigned producer, published;
@@ -138,25 +138,28 @@ static void advance(voice *v) {
 /* Voice structs (AUDIO64 1.80c.2): the driver keeps one 64-byte struct per
  * voice past a 0x400-byte area header, and a host reads the playback
  * position at +24 in each 32-byte half. Mortal Kombat Gold's CRI host reads
- * positions there rather than from the positions buffer above: it copies
- * the area offset from interface header word 0xC4 (0x13600) at start-up and
- * addresses base+0x400+voice*64+half*32+24. Publish there too, or the host
- * reads the uploaded driver's static bytes as a position. */
-#define IF_VOICE_AREA       0xC4u
+ * positions there rather than from the positions buffer above: for this
+ * driver version it addresses area 0x13600 (measured in its stream object)
+ * as area+0x400+voice*64+half*32+24. Publish there too, or the host reads
+ * the uploaded driver's static bytes as a position. */
 #define VOICE_STRUCT_SKIP   0x400u
 #define VOICE_STRUCT_SIZE   64u
 #define VOICE_STRUCT_POS    24u
 
 void kr_aica_before_read(uint32_t off, uint32_t size) {
-    if (aica.voice_structs && size && size <= 4u &&
-        off >= aica.voice_structs &&
-        off < aica.voice_structs + CHANNELS * VOICE_STRUCT_SIZE) {
-        unsigned channel = (off - aica.voice_structs) / VOICE_STRUCT_SIZE;
+    /* The recognized layout survives interface invalidation: Gold's host
+     * rewrites interface header words right after the driver loads, which
+     * invalidates the transport, but the driver (and its struct area) has
+     * not changed. Publish still reseeds the fields on each load. */
+    uint32_t structs = aica.voice_area ? aica.voice_area + VOICE_STRUCT_SKIP : 0;
+    if (structs && !aica.reset && size && size <= 4u &&
+        off >= structs && off < structs + CHANNELS * VOICE_STRUCT_SIZE) {
+        unsigned channel = (off - structs) / VOICE_STRUCT_SIZE;
         voice *v = &aica.voices[channel];
         advance(v);
-        store32(aica.ram + aica.voice_structs + channel * VOICE_STRUCT_SIZE +
+        store32(aica.ram + structs + channel * VOICE_STRUCT_SIZE +
                 VOICE_STRUCT_POS, v->position);
-        store32(aica.ram + aica.voice_structs + channel * VOICE_STRUCT_SIZE +
+        store32(aica.ram + structs + channel * VOICE_STRUCT_SIZE +
                 VOICE_STRUCT_POS + 32u, v->position);
     }
     if (!aica.positions || off < aica.positions ||
@@ -204,7 +207,6 @@ static void invalidate_interface(void) {
     aica.pending = 0;
     aica.armed = aica.ready = 0;
     aica.positions = 0;
-    aica.voice_structs = 0;
     aica.interface_valid = 0;
     aica.clear_on_doorbell = 1;
     memset(aica.voices, 0, sizeof aica.voices);
@@ -226,10 +228,10 @@ uint32_t kr_aica_control_read(void) {
  * 0x144-0x154, to 0xEC and its own 0xB408).
  * Do not assume other drivers share a table or allocation boundary. */
 static const struct { uint32_t response, positions, first_free;
-                      uint32_t voice_area_hdr; }
+                      uint32_t voice_area; }
     audio64_layouts[] = {
         { 0xBECu,  0xC34u,  0x30040u, 0 },
-        { 0x14A8u, 0x14F0u, 0x30040u, IF_VOICE_AREA },
+        { 0x14A8u, 0x14F0u, 0x30040u, 0x13600u },
     };
 
 void kr_aica_control_write(uint32_t value) {
@@ -244,12 +246,12 @@ void kr_aica_control_write(uint32_t value) {
     if (load32(ram + IF_DOORBELL) != 0xB400u ||
         load32(ram + IF_REQUEST_RING) != 0xB200u ||
         load32(ram + IF_FIRST_FREE) != 0) return;
-    uint32_t first_free = 0, voice_area_hdr = 0;
+    uint32_t first_free = 0, voice_area = 0;
     for (unsigned i = 0; i < sizeof audio64_layouts / sizeof *audio64_layouts; i++)
         if (load32(ram + IF_RESPONSE) == audio64_layouts[i].response &&
             load32(ram + IF_POSITIONS) == audio64_layouts[i].positions) {
             first_free = audio64_layouts[i].first_free;
-            voice_area_hdr = audio64_layouts[i].voice_area_hdr;
+            voice_area = audio64_layouts[i].voice_area;
         }
     if (!first_free) return;
     store32(ram + IF_FIRST_FREE, first_free);
@@ -257,18 +259,18 @@ void kr_aica_control_write(uint32_t value) {
     aica.positions = load32(ram + IF_POSITIONS);
     memset(ram + aica.positions, 0, CHANNELS * 4u);
     wrote(ram + aica.positions, CHANNELS * 4u);
-    if (voice_area_hdr) {
-        uint32_t structs = load32(ram + voice_area_hdr) + VOICE_STRUCT_SKIP;
+    aica.voice_area = voice_area;
+    if (voice_area) {
+        uint32_t structs = voice_area + VOICE_STRUCT_SKIP;
         if (structs >= IF_END && (structs & 3u) == 0 &&
             structs <= AICA_RAM_SIZE - CHANNELS * VOICE_STRUCT_SIZE) {
-            aica.voice_structs = structs;
             for (unsigned i = 0; i < CHANNELS; i++) {
                 store32(ram + structs + i * VOICE_STRUCT_SIZE +
                         VOICE_STRUCT_POS, 0);
                 store32(ram + structs + i * VOICE_STRUCT_SIZE +
                         VOICE_STRUCT_POS + 32u, 0);
             }
-        }
+        } else aica.voice_area = 0;
     }
 }
 

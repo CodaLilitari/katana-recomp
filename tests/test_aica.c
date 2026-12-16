@@ -24,7 +24,6 @@ void kr_sound_ram_written(uint32_t offset, size_t bytes) { (void)offset; (void)b
 #define IF_RESPONSE     0xE4u
 #define IF_POSITIONS    0xE8u
 #define IF_FIRST_FREE   0xECu
-#define IF_VOICE_AREA   0xC4u
 #define RING            0x1000u
 #define DOORBELL        0x300u
 #define RESPONSE        0x2000u
@@ -280,7 +279,7 @@ static void test_audio64_180c_layout(void) {
 }
 
 /* Gold's CRI host reads stream positions from the 1.80c.2 voice structs
- * (header word 0xC4 = 0x13600, structs at +0x400, 64 bytes each, position
+ * (area 0x13600, structs at +0x400, 64 bytes each, position
  * at +24 in each 32-byte half), not from the positions buffer. Recognition
  * clears those fields and reads in the struct range publish the same
  * position as the buffer; other struct bytes stay the driver's. The
@@ -295,7 +294,6 @@ static void test_audio64_180c_voice_structs(void) {
     put32(IF_REQUEST, 0xB200u);
     put32(IF_RESPONSE, 0x14A8u);
     put32(IF_POSITIONS, 0x14F0u);
-    put32(IF_VOICE_AREA, 0x13600u);
     memset(ram + structs, 0xA5, 64u * 64u);
     kr_aica_control_write(0);
     assert(get32(IF_FIRST_FREE) == 0x30040u);
@@ -315,8 +313,15 @@ static void test_audio64_180c_voice_structs(void) {
     assert(get32(structs + 12 * 64u + 24u) == get32(0x14F0u + 12 * 4u));
     assert(get32(structs + 13 * 64u + 24u) == 0);
 
+    /* Gold's host rewrites interface header words after the load, which
+     * invalidates the transport; the recognized struct area must survive
+     * that (the voices themselves are reset, so the position restarts). */
+    assert(kr_aica_write(IF_DOORBELL, 4, 0xB400u) == 0);
+    put32(structs + 12 * 64u + 24u, 0xA5A5A5A5u);
+    kr_aica_before_read(structs + 12 * 64u + 24u, 4);
+    assert(get32(structs + 12 * 64u + 24u) == 0);
+
     boot_audio64();
-    put32(IF_VOICE_AREA, 0x13600u);
     memset(ram + structs, 0xA5, 64u * 64u);
     kr_aica_before_read(structs + 12 * 64u + 24u, 4);
     assert(get32(structs + 12 * 64u + 24u) == 0xA5A5A5A5u);
