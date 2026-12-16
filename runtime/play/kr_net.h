@@ -63,6 +63,13 @@ int kr_net_frame(kr_net *n, uint64_t frame, kr_net_pad pads[KR_NET_PORTS]);
 uint64_t kr_net_known(const kr_net *n, unsigned port);
 int kr_net_reading(const kr_net *n, unsigned port, uint64_t frame, kr_net_pad *pad);
 
+/* Keeping time: the line's length there and back, in ms (0 until it has been measured, from
+ * the answers to this machine's readings), and how many frames this machine at `frame` is
+ * ahead of the furthest behind of the others, by the frame of their newest reading, half the
+ * line and the time since (0 if it is not ahead, or nothing is known yet). */
+unsigned kr_net_rtt(const kr_net *n);
+double kr_net_ahead(const kr_net *n, uint64_t frame);
+
 /* Receive, and send what is due, for up to ms milliseconds. 0 when the session is over (a player
  * left, or nothing came for too long): kr_net_status says why. */
 int kr_net_poll(kr_net *n, unsigned ms);

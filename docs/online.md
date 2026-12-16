@@ -37,6 +37,7 @@ Lockstep makes every frame wait for the latest reading: on a line slower than th
 - **The window.** A machine never runs more than FRAMES frames past what is in from everyone; past that it waits, as in lockstep. Each frame played again is extra work at once, so a window of 8 to 10 frames is plenty.
 - **The delay still counts.** The input delay (the host's `--input-delay`) is the same for every player, and with rollback it can be small: 2 or 3 frames hide most of a good line, and rollback hides the rest.
 - **The end is the same as lockstep.** The readings and the frames they apply to are the same as in lockstep with the same delay, so the game that ends up played is the same, frame for frame; only the guesses on the way differ. A frame is final once every reading for it is in and it was played with them, and only then does its fingerprint go to the host, its line to `KR_STATE_HASHES` and its picture to `--shot`. With `--frames N` a machine waits at frame N until that frame is final. `KR_LOG_INPUT` shows what each frame was first played with: guesses included.
+- **Keeping time.** A machine ahead of another guesses more, and further back: the host starts about half the line before a guest (it starts once the guest is in; the guest, once the host's welcome has come). So each machine measures the line from the answers to its own readings (`kr_net_rtt`) and works out how far ahead of the others it is, from the frame of their newest reading, half the line and the time since (`kr_net_ahead`). More than a frame ahead, its frame lasts 3 ms longer, until the others have caught up. Then both guess a little, instead of one a lot. `KR_LOG_TIME=1` prints how far ahead and the line every 60 frames, and the exit report says how many frames were held back.
 - **Mixed sessions.** Rollback is each machine's own choice, so one player may use it and another not; the readings and the packets are the same.
 - **Trying it on one machine.** `KR_NET_LAG=MS[:JITTER]` holds every packet a machine sends for MS ms and up to JITTER ms more, in the order sent: a long, uneven line between two windows on one machine.
 
@@ -56,7 +57,7 @@ On a game: OpenDemolition's [online.md](https://github.com/CodaLilitari/OpenDemo
 
 ## Not yet
 
-- **Keeping time with the others.** A machine running ahead of another plays more guesses and rolls back more; GGPO slows the one ahead a little. Here only the window holds it back.
+- **Keeping time more finely.** A machine only slows down, 3 ms a frame, when more than a frame ahead; it never hurries, and the line it measures includes up to a frame of the other side's waiting to send.
 - **Joining a game in progress,** by sending the host's state to a newcomer.
 - **A relay server** and finding each other without addresses.
 - **Each player's own view full screen** instead of the split screen: a game's own matter.

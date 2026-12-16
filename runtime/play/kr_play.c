@@ -109,7 +109,8 @@ static uint64_t compared[KR_NET_PORTS];          /* frames whose readings were c
 static uint64_t final_frames;                    /* frames final and handed on */
 typedef struct { uint64_t safe_point, cycles, game, host; } frame_print;    /* a frame's fingerprints, until final */
 static frame_print tentative[USED];
-static struct { uint64_t rollbacks, frames_again, longest, waits, checkpoints, checkpoint_ns, rewind_ns; } rollback_stats;
+static struct { uint64_t rollbacks, frames_again, longest, waits, checkpoints, checkpoint_ns, rewind_ns, held; } rollback_stats;
+static int log_time;                             /* KR_LOG_TIME: the line and how far ahead, every second */
 static const kr_net_pad neutral_pad = {0, 0x80u, 0x80u, 0, 0};
 #define FRAME_NS (UINT64_C(1000000000) / 60u)
 static struct {
@@ -523,9 +524,10 @@ static void finish(int status) {
     }
     if (net && rollback) {
         fprintf(stderr, "katana-recomp: online: %llu rollbacks, %llu frames played again (at most %llu at once), "
-                "%llu frames waited for the others\n", (unsigned long long)rollback_stats.rollbacks,
+                "%llu frames waited for the others, %llu frames held back 3 ms to keep time; the line %u ms there "
+                "and back\n", (unsigned long long)rollback_stats.rollbacks,
                 (unsigned long long)rollback_stats.frames_again, (unsigned long long)rollback_stats.longest,
-                (unsigned long long)rollback_stats.waits);
+                (unsigned long long)rollback_stats.waits, (unsigned long long)rollback_stats.held, kr_net_rtt(net));
         if (rollback_stats.checkpoints)
             fprintf(stderr, "katana-recomp: online: a checkpoint took %.2f ms on average, a rewind %.2f ms\n",
                     rollback_stats.checkpoint_ns / 1e6 / (double)rollback_stats.checkpoints,
@@ -836,6 +838,17 @@ static void rollback_input(const kr_input_state *mine) {
         online_waiting = 0;
         set_title();
     }
+    /* Keeping time: a machine ahead of another plays more guesses, and more of them wrong (one
+     * that started first, as the host does, by half the line). More than a frame ahead, this
+     * frame lasts 3 ms longer, until the others have caught up. */
+    double ahead = kr_net_ahead(net, frame);
+    if (!unthrottled && ahead > 1.0) {
+        deadline += UINT64_C(3000000);
+        rollback_stats.held++;
+    }
+    if (log_time && frame % 60u == 0)
+        fprintf(stderr, "katana-recomp: online: frame %llu, %.1f frames ahead, line %u ms there and back\n",
+                (unsigned long long)frame, ahead, kr_net_rtt(net));
     head = frame;
     rollback_readings();
     pace_audio(0);
@@ -1501,6 +1514,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     log_input = getenv("KR_LOG_INPUT") != NULL;
+    log_time = getenv("KR_LOG_TIME") != NULL;
     staged = getenv("KR_PLAY_INPUT");
     /* While the window is not in front, SDL drops a gamepad's moves away from where it first saw
      * each stick, and a window started by a script may not be in front. A staged pad plugged in

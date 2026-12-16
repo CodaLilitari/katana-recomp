@@ -78,6 +78,11 @@ struct kr_net {
     uint64_t known[KR_NET_PORTS];    /* every reading of the port up to this frame is in */
     uint64_t sent, hello, started;   /* ms */
     int changed;                     /* a new reading of our own to send at once */
+    /* Keeping time (kr_net_ahead): when each of our readings was given, how long the line is
+     * there and back, and when each player's newest reading came. */
+    uint64_t given[RING];
+    unsigned rtt;                    /* ms, smoothed; 0 before the first measure */
+    uint64_t newest_at[KR_NET_PORTS];
     uint64_t fingerprint_frame, fingerprint;   /* our latest */
     struct { uint64_t frame, hash[KR_NET_PORTS]; uint8_t have; } checks[CHECKS];
     uint64_t desync;
@@ -349,8 +354,25 @@ void kr_net_local(kr_net *n, uint64_t frame, const kr_net_pad *pad) {
     uint64_t *known = &n->known[n->port];
     if (frame != *known + 1) return;                /* one at a time, in order */
     n->pad[n->port][frame % RING] = *pad;
+    n->given[frame % RING] = now_ms();
     *known = frame;
     n->changed = 1;
+}
+
+unsigned kr_net_rtt(const kr_net *n) { return n->rtt; }
+
+double kr_net_ahead(const kr_net *n, uint64_t frame) {
+    if (!n->ready || !n->rtt) return 0;
+    uint64_t now = now_ms();
+    double ahead = 0;
+    for (unsigned p = 0; p < n->players; p++) {
+        if (p == n->port || n->known[p] <= n->delay) continue;
+        /* Its newest reading was given at its frame known - delay, half the line ago, and it
+         * has gone on since at 60 frames a second. */
+        double there = (double)(n->known[p] - n->delay) + ((double)n->rtt / 2.0 + (double)(now - n->newest_at[p])) * 0.06;
+        if ((double)frame - there > ahead) ahead = (double)frame - there;
+    }
+    return ahead;
 }
 
 int kr_net_frame(kr_net *n, uint64_t frame, kr_net_pad pads[KR_NET_PORTS]) {
@@ -557,7 +579,15 @@ static void readings(kr_net *n, peer *from, unsigned from_port, const uint8_t *d
     if (size < READINGS_HEAD) return;
     for (unsigned q = 0; q < KR_NET_PORTS; q++) {
         uint64_t ack = widen(get32(data + HEADER + 4u * q), from->acked[q]);
-        if (ack > from->acked[q] && ack <= n->known[q]) from->acked[q] = ack;
+        if (ack > from->acked[q] && ack <= n->known[q]) {
+            /* An answer for one of our own readings: the line there and back, with up to a
+             * frame of the other side's waiting to send in it. */
+            if (q == n->port && ack > n->delay && ack + RING > n->known[q] && n->given[ack % RING]) {
+                uint64_t took = now_ms() - n->given[ack % RING];
+                if (took < 5000u) n->rtt = n->rtt ? (unsigned)((7u * n->rtt + (unsigned)took + 4u) / 8u) : (unsigned)took;
+            }
+            from->acked[q] = ack;
+        }
     }
     uint64_t fingerprint_frame = widen(get32(data + HEADER + 16), n->known[n->port]);
     if (n->hosting && get32(data + HEADER + 16)) check(n, from_port, fingerprint_frame, get64(data + HEADER + 20));
@@ -585,6 +615,7 @@ static void readings(kr_net *n, peer *from, unsigned from_port, const uint8_t *d
             if (frame != n->known[port] + 1) continue;          /* had it, or a gap: it comes again */
             n->pad[port][frame % RING] = (kr_net_pad){(uint16_t)get16(r), r[2], r[3], r[4], r[5]};
             n->known[port] = frame;
+            n->newest_at[port] = now_ms();
         }
         at += 8u + 6u * count;
     }
