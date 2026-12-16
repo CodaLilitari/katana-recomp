@@ -4,6 +4,8 @@ A clean-room toolkit for native PC ports of Sega Dreamcast games built with Sega
 
 **First project** · [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) is a native PC port of the Dreamcast version of *Star Wars: Demolition*. Its [GitLab mirror](https://gitlab.com/codalilitari/opendemolition) fetches this toolkit from GitLab too. Its [21 headless checks](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md#check-the-build) produced matching summaries on Windows and Linux. The [arena report](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/arenas.md#cross-platform-retest) covers all eight level loops. The [Desert graph](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/motion.md#reading-the-graph) shows how controller input changes vehicle positions. You can [inspect an individual render request](docs/preview.md) offline or [run the game in a window](docs/play.md) with keyboard, mouse or gamepad, with its sound mixed natively, [HD texture packs](docs/play.md#texture-packs), [save states](docs/state.md), and [online play](docs/online.md) for two to four players in lockstep or with rollback.
 
+**Second project** · [OpenMKGold](https://github.com/CodaLilitari/OpenMKGold) is a native PC port of *Mortal Kombat Gold* (US V1.006, 8,019 recompiled functions). It boots through Sofdec logo movies to the title screen and plays scripted Arcade and 2P Versus fights headless and in the SDL3/OpenGL window with full three-layer baseline audio (Manatee 1999.03.18 movie streams, AUDIO64 v1.80c.2 SFX/voice IRQs, and Red Book CD-DA straight from the CHD) and a mapped [Phase 3 library boundary](https://github.com/CodaLilitari/OpenMKGold/blob/main/docs/library-boundary.md).
+
 [GitHub](https://github.com/CodaLilitari/katana-recomp) · [GitLab mirror](https://gitlab.com/codalilitari/katana-recomp) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Developer handoff](docs/handoff.md)
 
 ## Why
@@ -87,6 +89,8 @@ This repository never contains disc images, files from discs, BIOS images, recom
 - **Coda** ([CodaLilitari](https://github.com/CodaLilitari)): repository home, runtime review, YUV conversion, texture decoding, playback clocks, scripted input, headless validation, CPU rendering and Afterglow
 - **Red** (Claude, by Anthropic): design, disc tools, first recompiler and runtime, the play front end and GPU renderer, documentation
 - **Kimi** (by Moonshot AI): SH-4 control flow, RTC, GD-ROM, Maple, AICA and Windows headless support
+- **Muse Code** (muse-wonder-full-1.0, by Meta): AUDIO64 v1.80c.2 layout and byte-jump-table analysis for Mortal Kombat Gold, MSVCRT printf portability
+- **Vespera** (Antigravity, Google DeepMind): AUDIO64 v1.80c.2 reload/direct-send/CD-DA `0x3E`, MANATEE.DRV 1999.03.18 PCM stream transport and voice-struct positions, GD-ROM `CMD_GETVER` (40) and `-1` CD-DA repeat, AICA DSP MPRO zero-init handling
 
 Dreamcast is a trademark of Sega. This project is not affiliated with or endorsed by Sega, NEC, CRI Middleware or any game publisher.
 
