@@ -6,6 +6,8 @@
 #include "kr/kr.h"
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 enum { WIDTH = 800, HEIGHT = 448, COLS = WIDTH/32, ROWS = HEIGHT/32 };
 #define OPAQUE 0x20900000u  /* ONE, ZERO, no fog, use alpha */
@@ -271,6 +273,20 @@ static void light(void) {
 
 #define AGAIN 0x8C010100u   /* the loop drawing the scene again: a back edge, for safe points */
 
+#ifdef AFTERGLOW_AGAIN
+uint8_t *kr_vram_ptr(void);
+
+/* For tools/test_play.py: read the frame back, as Demolition does for its transitions, and
+ * write what the game would see to the file AFTERGLOW_READ_BACK names. The frame buffer is at
+ * 2 MB in video memory (FB_W_SOF1 below), in the default 0555 format. */
+static void read_back(kr_ctx *c, const char *path) {
+    (void)kr_read32(c, 0xA5200000u);
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(kr_vram_ptr() + 0x200000u, 2, (size_t)WIDTH * HEIGHT, f) != (size_t)WIDTH * HEIGHT || fclose(f))
+        abort();
+}
+#endif
+
 static void start(kr_ctx *c) {
     ctx = c;
 #ifdef AFTERGLOW_AGAIN
@@ -283,6 +299,9 @@ static void start(kr_ctx *c) {
     }
 #endif
     kr_write32(c, 0xFF000038u, 0x10);
+#ifdef AFTERGLOW_AGAIN
+    kr_write32(c, 0x005F8060u, 0x200000);   /* FB_W_SOF1: the frame buffer, clear of everything else */
+#endif
     kr_write32(c, 0x005F802Cu, 0x1000); /* type 1 region array */
     kr_write32(c, 0x005F807Cu, 0);
     kr_write32(c, 0x005F8068u, (WIDTH-1) << 16);
@@ -319,6 +338,7 @@ static void start(kr_ctx *c) {
     KR_POLL_AT(1024, AGAIN);
 again:
     if (c->r[8] % 3256u == 0) kr_write32(c, 0x005F8014u, 1);
+    if (c->r[8] == 5000u && getenv("AFTERGLOW_READ_BACK")) read_back(c, getenv("AFTERGLOW_READ_BACK"));
     c->r[8]++;
     KR_POLL_AT(1024, AGAIN);
     goto again;

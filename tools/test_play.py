@@ -196,6 +196,30 @@ def check_states(run, exe, boot, tmp, env):
     return None
 
 
+def check_read_back(run, exe, boot, tmp, env):
+    """A frame the game reads back is drawn again by the CPU's reference renderer: exactly the
+    committed CPU preview, in the frame buffer's 0555 format, whatever the scale. Returns what
+    is wrong, or None."""
+    width, height, rgb = read_png(REFERENCE)
+    expected = bytearray()
+    for i in range(0, len(rgb), 3):
+        v = (rgb[i] >> 3) << 10 | (rgb[i + 1] >> 3) << 5 | rgb[i + 2] >> 3
+        expected += bytes((v & 255, v >> 8))
+    for scale in ("1", "3"):
+        out = tmp / f"read-back-{scale}.bin"
+        result = subprocess.run([*run, exe, boot, "--scale", scale, "--unthrottled", "--mute", "--frames", "4"],
+                                cwd=tmp, env={**env, "AFTERGLOW_READ_BACK": str(out)}, capture_output=True,
+                                text=True, timeout=120)
+        log = result.stdout + result.stderr
+        if result.returncode or not out.is_file() or "1 frames the game read back, drawn again on the CPU" not in log:
+            return f"read back at scale {scale}: status {result.returncode}\n{log}"
+        got = out.read_bytes()
+        if got != bytes(expected):
+            wrong = sum(1 for i in range(0, len(got), 2) if got[i:i + 2] != expected[i:i + 2])
+            return f"read back at scale {scale}: {wrong} of {width * height} pixels differ from the CPU preview"
+    return None
+
+
 def decode_png(path):
     """Decode an 8-bit RGB or RGBA, non-interlaced PNG with the standard library: (width,
     height, channels, pixels)."""
@@ -426,6 +450,7 @@ def main(argv=None):
         wrong_textures = check_textures(wrapper, exe, boot, tmp, env, frame)
         wrong_input = check_input(wrapper, exe, boot, tmp, env)
         wrong_states = check_states(wrapper, exe, boot, tmp, env)
+        wrong_read_back = check_read_back(wrapper, exe, boot, tmp, env)
     print(f"{share:.4%} of pixels within {TOLERANCE}/255 of the CPU preview (largest difference {worst})")
     if share < REQUIRED:
         print(f"expected at least {REQUIRED:.1%}", file=sys.stderr)
@@ -443,6 +468,10 @@ def main(argv=None):
         print(wrong_states, file=sys.stderr)
         return 1
     print("Save state test passed")
+    if wrong_read_back:
+        print(wrong_read_back, file=sys.stderr)
+        return 1
+    print("Frame read-back test passed")
     return 0
 
 

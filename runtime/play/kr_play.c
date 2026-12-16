@@ -454,6 +454,10 @@ static void finish(int status) {
             (unsigned long long)s->triangles, (unsigned long long)s->batches,
             (unsigned long long)s->texture_decodes, (unsigned long long)s->dropped,
             (unsigned long long)s->unsupported);
+    if (s->frames_read_back || s->frames_not_read_back)
+        fprintf(stderr, "katana-recomp: %llu frames the game read back, drawn again on the CPU%s\n",
+                (unsigned long long)s->frames_read_back,
+                s->frames_not_read_back ? " (and some whose lists were gone: left as they were)" : "");
     if (audio && audio_stats.starts)
         fprintf(stderr, "katana-recomp: sound: started %u times, dropped late sound %u times, "
                 "%d to %d ms queued at a frame, played at %.4f to %.4f of its speed\n",

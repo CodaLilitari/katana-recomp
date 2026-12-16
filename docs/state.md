@@ -53,12 +53,15 @@ The number of a safe point is itself part of the state (the runner's HOST block)
 
 [`kr_play.c`](../runtime/play/kr_play.c) takes a safe point every frame and does there what it was asked: F5 saves `FOLDER/quick.state` (`--states`, default `states`), F9 loads it back, `--load-state FILE` loads one at the first safe point and `--save-state N:FILE` writes one at safe point N. A file is written beside its place and renamed over it, so a state is replaced whole or not at all. `KR_STATE_HASHES` works as in the headless runner. F5 and F9 are the window's own keys, so a bindings file cannot take them ([input.md](input.md)).
 
-What the front end adds to the state, as HOST parts:
+What the front end adds to the state:
 
 - **The lists sent for the next render** (`kr_scene_state_save`, from the renderer's recorder): at a safe point the game is often part-way through the next frame's lists, and without them the first frame after a load would be drawn from the lists of the run left behind. Each of the four recordings is kept with its parameters, segments and layouts; the region array is read from video memory again at every render.
-- The two PowerVR registers the renderer keeps (punch-through alpha reference, half-pixel offset), and its counters of frames, render requests and safe points, so that `--shot` and `--frames` count the same after a load.
+- **What drew each frame the game may read back** ([play.md](play.md#the-gpu-renderer)): the digest of its lists and the registers, so that a frame read back after a load is drawn again as it would have been. With them, `kr_dev.c`'s record of the video memory a front end watches and the parameter it is being sent.
+- The two PowerVR registers the renderer keeps (punch-through alpha reference, half-pixel offset).
 
-After a load the sound queued for the device is dropped (it is sound of the run left behind), and the pace is taken from that moment. The texture cache needs nothing: it checks every texture against video memory at each render. Not in a state: the frames kept for the game to read back (below), and with them the video memory the front end watches.
+All of these are GAME parts: what the game reads back is drawn from them. The front end's counters of frames, render requests and safe points are HOST parts, so that `--shot` and `--frames` count the same after a load.
+
+After a load the sound queued for the device is dropped (it is sound of the run left behind), and the pace is taken from that moment. The texture cache needs nothing: it checks every texture against video memory at each render.
 
 ## Checks
 
@@ -72,9 +75,11 @@ After a load the sound queued for the device is dropped (it is sound of the run 
 
 Five deliberate faults in `kr_state.c` (no call-depth test, no continuation test, applying blocks before every part was checked, accepting a snapshot without `c->resume`, safe points due before they were turned on) each fail it.
 
+`tools/test_play.py` also has the Afterglow scene read its frame back, at `--scale 1` and `--scale 3`: both times video memory holds exactly the committed CPU preview, in the frame buffer's 0555 format.
+
 `tests/test_scene.c` saves the recorder with two recordings, sends a new list, loads, and finds the two again, the same bytes when saved again; a state cut short, with a buffer that does not exist, more parameters than there are or a parameter in a sixth list is refused and changes nothing. `tools/test_play.py` checks the play build's keys and options on the [Afterglow scene](preview.md#try-it-without-a-disc), whose loop is written as generated code is so that it has safe points: F9 with nothing saved, F5 and F9 in one run, `--save-state` in that run and `--load-state` in a second process, every safe point that comes twice with the same fingerprints both times, and a state cut short refused.
 
 ## Not yet
 
-- **A frame read back from the GPU** (`kr_host`'s `frame_read`) is the host's picture, written into video memory: after a load the game reads the last frame drawn before it, and it is not the same picture on every GPU. **It is the one thing that differs between hosts:** on Demolition, a build on Linux (GCC, Mesa's software renderer) and on Windows (MinGW, an NVIDIA card) agreed at every frame on the cycle count, the context, main and sound RAM, every device and every HOST part, and on video RAM until the game first read a frame back; from a state of one, the other went on with the same fingerprints frame for frame (OpenDemolition's [state.md](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/state.md#linux-and-windows)). Online play needs those frames made the same everywhere.
+- **Other hosts.** On Demolition a play build on Linux (GCC, Mesa's software renderer) and on Windows (MinGW, an NVIDIA card) gave the same fingerprints at every frame from power-on, and the same state file byte for byte, once a frame read back was drawn on the CPU instead of taken from the GPU (OpenDemolition's [state.md](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/state.md#linux-and-windows)). Not yet compared: macOS, ARM, Clang builds of the play program, and a whole match with four players.
 - **Cost.** A snapshot copies 27 MB. Rollback takes one every frame; it should copy only what changed.

@@ -40,6 +40,7 @@
 #include "kr/kr_texture.h"
 #include "kr_geometry.h"
 #include "kr_material.h"
+#include "kr_raster.h"
 #include "kr_scene.h"
 #include "kr_sprite.h"
 #include "kr_texpack.h"
@@ -244,11 +245,20 @@ typedef struct {
     int sorted, background, depth_only, clear_depth;
 } batch;
 
+/* A frame the game may read back: where it went and in what format, and what drew it: a
+ * digest of the lists and every register the reference renderer reads. It holds no pointer,
+ * so that it is part of a save state. */
 typedef struct {
     uint32_t lo, hi, stride, control;        /* where in video memory (32-bit path), FB_W_LINESTRIDE, FB_W_CTRL */
-    unsigned width, height;
-    GLuint fbo, color;
+    uint32_t width, height;
     uint64_t age;                            /* zero: unused */
+    uint64_t scene;                          /* digest of the lists drawn (scene_digest) */
+    uint32_t region, param_cfg, isp_feed;    /* REGION_BASE, FPU_PARAM_CFG, ISP_FEED_CFG */
+    uint32_t background_base, background_tag, background_depth, clip_x, clip_y, cull;
+    uint32_t fog_ram, fog_vert, fog_density, clamp_max, clamp_min, text_control, pal_ram_ctrl;
+    uint32_t alpha_ref, half_offset;
+    uint32_t fog_table[128];
+    uint32_t palette[1024];
 } kept_frame;
 
 typedef struct {
@@ -492,9 +502,12 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     /* In save states: the lists the game has sent for the next render, which it may be
      * part-way through at a safe point, and the two registers kept here. */
     kr_state_part("renderer-lists", &(kr_state_code){kr_scene_state_size, kr_scene_state_save,
-                                                     kr_scene_state_load, g.recorder}, KR_STATE_HOST);
-    kr_state_block("renderer-alpha-reference", &g.alpha_ref, sizeof g.alpha_ref, KR_STATE_HOST);
-    kr_state_block("renderer-half-offset", &g.half_offset, sizeof g.half_offset, KR_STATE_HOST);
+                                                     kr_scene_state_load, g.recorder}, KR_STATE_GAME);
+    kr_state_block("renderer-alpha-reference", &g.alpha_ref, sizeof g.alpha_ref, KR_STATE_GAME);
+    kr_state_block("renderer-half-offset", &g.half_offset, sizeof g.half_offset, KR_STATE_GAME);
+    /* What a frame read back is drawn from: what the game sees, so GAME, as are the lists. */
+    kr_state_block("renderer-kept-frames", g.kept, sizeof g.kept, KR_STATE_GAME);
+    kr_state_block("renderer-kept-age", &g.kept_age, sizeof g.kept_age, KR_STATE_GAME);
     g.ready = 1;
     fprintf(stderr, "katana-recomp: OpenGL %s on %s, %u x %u, %s %gx\n", (const char *)gl.GetString(GL_VERSION),
             (const char *)gl.GetString(GL_RENDERER), g.width, g.height, "anisotropic filtering of pack images",
@@ -564,8 +577,8 @@ static int decode(uint32_t tsp, uint32_t tcw, unsigned w, unsigned h) {
     return 1;
 }
 
-/* Is the texture in g.texels a copy of a frame the game read back? Such a copy is what this
- * machine's GPU drew: no use in a pack, which another machine would never match. */
+/* Is the texture in g.texels a copy of a frame the game read back? Such a copy is whatever was
+ * on screen at that moment: no use in a pack, which would match it only at that moment. */
 static int frame_copy(unsigned w, unsigned h) {
     for (unsigned i = 0; i < 2u; i++)
         if (g.read_back[i].argb && kr_texpack_frame_copy(g.read_back[i].argb, g.read_back[i].width,
@@ -669,7 +682,7 @@ static texture *lookup(uint32_t tsp, uint32_t tcw) {
     return t;
 }
 
-static void keep_frame(void);
+static void keep_frame(const kr_scene *scene);
 
 /* ---- triangles ------------------------------------------------------------------------------------- */
 
@@ -1206,7 +1219,7 @@ void kr_gl_render(int incomplete) {
     gl.BindSampler(0, 0);
     g.stats.triangles += g.count;
     g.stats.frames++;
-    keep_frame();
+    keep_frame(scene);
 }
 
 /* ---- frames the game reads back ------------------------------------------------------------------- */
@@ -1216,13 +1229,30 @@ static unsigned frame_bytes(uint32_t mode) {
     return mode == 4 ? 3u : mode >= 5 ? 4u : 2u;
 }
 
+static uint64_t scene_digest(const kr_scene *s) {
+    uint32_t head[3] = {s->width, s->height, s->segment_count};
+    uint64_t h = mix_hash(UINT64_C(0xCBF29CE484222325), (const uint8_t *)head, sizeof head);
+    for (unsigned i = 0; i < s->segment_count; i++) {
+        uint64_t n = s->segments[i].count;
+        h = mix_hash(h, (const uint8_t *)&n, sizeof n);
+        for (size_t k = 0; k < s->segments[i].count; k++) {
+            const kr_parameter *q = &s->segments[i].parameters[k];
+            h = mix_hash(h, (const uint8_t *)q->data, 4u * q->count);
+            h = mix_hash(h, (const uint8_t *)&q->list, sizeof q->list);
+        }
+    }
+    return h;
+}
+
 /* The console's renderer writes each frame into video memory, and a game can read it back:
  * Demolition copies the last frame into a texture to show while a level starts. Frames here
- * are drawn on the GPU and never reach video memory, so the copy came out black. After each
- * render a copy of the frame at the tile grid's size is kept for the render target's address,
- * and the runtime is asked to say when the game reads that memory (kr_host.h); only then is the
- * frame read from the GPU and written there, in the frame buffer's format. */
-static void keep_frame(void) {
+ * are drawn on the GPU and never reach video memory. After each render what drew it is kept
+ * for the render target's address (the lists' digest and the registers), and the runtime is
+ * asked to say when the game reads that memory (kr_host.h). Only then is the frame drawn
+ * again, at the tile grid's size, by the reference renderer the CPU preview uses, and written
+ * there in the frame buffer's format. A GPU's picture differs from machine to machine and
+ * with --scale; this one is the same everywhere, which save states and online play need. */
+static void keep_frame(const kr_scene *scene) {
     uint32_t control = reg(0x48), mode = control & 7u;
     if (mode == 7) return;                                  /* reserved */
     uint32_t lo = reg(0x60) & 0x007FFFFFu, stride = (reg(0x4C) & 0x1FFu) * 8u;
@@ -1239,25 +1269,53 @@ static void keep_frame(void) {
             if (g.kept[i].age < g.kept[slot].age) slot = i;
     }
     kept_frame *k = &g.kept[slot];
-    if (!k->fbo) gl.GenFramebuffers(1, &k->fbo);
-    if (!k->color || k->width != g.grid_width || k->height != g.grid_height) {
-        k->color = target(k->color, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, g.grid_width, g.grid_height);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, k->fbo);
-        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, k->color, 0);
-        k->width = g.grid_width;
-        k->height = g.grid_height;
-    }
-    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.fbo);
-    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, k->fbo);
-    gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, 0, 0, (GLint)k->width, (GLint)k->height,
-                       GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
-    k->lo = lo;
-    k->hi = hi;
-    k->stride = stride;
-    k->control = control;
-    k->age = ++g.kept_age;
+    *k = (kept_frame){
+        .lo = lo, .hi = hi, .stride = stride, .control = control, .width = g.grid_width, .height = g.grid_height,
+        .age = ++g.kept_age, .scene = scene_digest(scene),
+        .region = reg(0x2C), .param_cfg = reg(0x7C), .isp_feed = reg(0x98),
+        .background_base = reg(0x20), .background_tag = reg(0x8C), .background_depth = reg(0x88),
+        .clip_x = reg(0x68), .clip_y = reg(0x6C), .cull = reg(0x78),
+        .fog_ram = reg(0xB0), .fog_vert = reg(0xB4), .fog_density = reg(0xB8), .clamp_max = reg(0xBC),
+        .clamp_min = reg(0xC0), .text_control = reg(0xE4), .pal_ram_ctrl = reg(0x108),
+        .alpha_ref = g.alpha_ref, .half_offset = g.half_offset,
+    };
+    memcpy(k->fog_table, kr_holly_ptr(0x005F8200u), sizeof k->fog_table);
+    memcpy(k->palette, kr_holly_ptr(0x005F9000u), sizeof k->palette);
     kr_host_watch_vram(lo, hi);
+}
+
+static double finite_bits(uint32_t bits) {
+    return (bits & 0x7F800000u) == 0x7F800000u ? 0 : kr_bits_f(bits);
+}
+
+/* Draw kept frame k again on the CPU, top row first. NULL if the lists it was drawn from are
+ * gone (the game has sent others for the same place since) or the drawing fails. */
+static uint32_t *draw_again(const kept_frame *k) {
+    uint8_t *vram = kr_vram_ptr();
+    const kr_scene *scene = kr_scene_select(g.recorder, vram, 8u << 20, k->region, k->param_cfg, k->isp_feed, 0, NULL);
+    if (!scene || scene->width != k->width || scene->height != k->height || scene_digest(scene) != k->scene)
+        return NULL;
+    kr_triangle plane;
+    if (k->background_tag && !kr_decode_background(vram, 8u << 20, k->background_base, k->background_tag, &plane))
+        return NULL;
+    kr_raster_state state = {
+        .sampler = {.texture = {vram, 8u << 20, k->palette, 1024, k->text_control, k->pal_ram_ctrl},
+                    .half_offset = k->half_offset, .fog_ram = k->fog_ram, .fog_vert = k->fog_vert,
+                    .fog_density = k->fog_density, .clamp_min = k->clamp_min, .clamp_max = k->clamp_max},
+        .cull = finite_bits(k->cull & 0x7FFFFFFFu),
+        .background_q = finite_bits(k->background_depth & 0xFFFFFFF0u),
+        .background = 0xFF000000u, .plane = k->background_tag ? &plane : NULL, .alpha_ref = k->alpha_ref,
+        .xmin = k->clip_x & 2047u, .xmax = (k->clip_x >> 16) & 2047u,
+        .ymin = k->clip_y & 1023u, .ymax = (k->clip_y >> 16) & 1023u,
+    };
+    memcpy(state.sampler.fog_table, k->fog_table, sizeof state.sampler.fog_table);
+    size_t count = (size_t)k->width * k->height;
+    uint32_t *argb = malloc(count * sizeof *argb);
+    kr_raster_stats stats;
+    const char *error = NULL;                       /* kr_rasterize needs somewhere to say why */
+    if (argb && kr_rasterize(scene, &state, argb, count, &stats, &error)) return argb;
+    free(argb);
+    return NULL;
 }
 
 void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
@@ -1266,35 +1324,21 @@ void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
     for (unsigned i = 0; i < 4 && slot == 4; i++)
         if (g.kept[i].age && g.kept[i].lo == lo) slot = i;
     if (!g.ready || slot == 4) return;
-    kept_frame *k = &g.kept[slot];
-    size_t line = (size_t)k->width * 4u;
-    uint8_t *rgba = malloc(line * k->height);
-    if (!rgba) return;
-    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, k->fbo);
-    gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
-    gl.ReadPixels(0, 0, (GLsizei)k->width, (GLsizei)k->height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
-    unsigned slot_back = g.read_backs++ % 2u;                     /* kept to know its copies by */
-    uint32_t *copy = realloc(g.read_back[slot_back].argb, line * k->height);
-    if (copy) {
-        for (unsigned y = 0; y < k->height; y++) {
-            const uint8_t *src = rgba + (size_t)(k->height - 1 - y) * line;
-            for (unsigned x = 0; x < k->width; x++, src += 4)
-                copy[(size_t)y * k->width + x] = (uint32_t)src[3] << 24 | (uint32_t)src[0] << 16 |
-                                                 (uint32_t)src[1] << 8 | src[2];
-        }
-        g.read_back[slot_back].argb = copy;
-        g.read_back[slot_back].width = k->width;
-        g.read_back[slot_back].height = k->height;
+    const kept_frame *k = &g.kept[slot];
+    uint32_t *argb = draw_again(k);
+    if (!argb) {                                    /* video memory stays as it was, the same everywhere */
+        g.stats.frames_not_read_back++;
+        return;
     }
+    g.stats.frames_read_back++;
     uint32_t mode = k->control & 7u, kval = (k->control >> 8) & 255u, threshold = (k->control >> 16) & 255u;
     unsigned bytes = frame_bytes(mode);
     uint8_t *vram = kr_vram_ptr();
     for (unsigned y = 0; y < k->height; y++) {
-        const uint8_t *src = rgba + (size_t)(k->height - 1 - y) * line;     /* OpenGL rows run bottom-up */
+        const uint32_t *src = argb + (size_t)y * k->width;
         uint8_t *dst = vram + k->lo + (size_t)y * k->stride;
-        for (unsigned x = 0; x < k->width; x++, src += 4, dst += bytes) {
-            uint32_t r = src[0], gr = src[1], b = src[2], a = src[3], v;
+        for (unsigned x = 0; x < k->width; x++, dst += bytes) {
+            uint32_t c = src[x], a = c >> 24, r = (c >> 16) & 255u, gr = (c >> 8) & 255u, b = c & 255u, v;
             switch (mode) {
             case 0: v = (kval & 0x80u) << 8 | (r >> 3) << 10 | (gr >> 3) << 5 | b >> 3; break;         /* 0555 KRGB */
             case 1: v = (r >> 3) << 11 | (gr >> 2) << 5 | b >> 3; break;                               /* 565 RGB */
@@ -1307,7 +1351,11 @@ void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
             for (unsigned i = 0; i < bytes; i++) dst[i] = (uint8_t)(v >> (8 * i));
         }
     }
-    free(rgba);
+    unsigned slot_back = g.read_backs++ % 2u;       /* kept to know its copies by */
+    free(g.read_back[slot_back].argb);
+    g.read_back[slot_back].argb = argb;
+    g.read_back[slot_back].width = k->width;
+    g.read_back[slot_back].height = k->height;
 }
 
 void kr_gl_present(int window_width, int window_height) {

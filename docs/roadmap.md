@@ -41,7 +41,7 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 - [ ] Headless mode with tracing, frame stepping and state queries, for tests and agents (cycle stops, entry counts, device counters and timed input now work, see [headless builds](headless.md))
 - [x] [Save states](state.md) at a safe point after each vertical blank, a fingerprint of the machine every frame, and the headless runner's options to save, load, compare and rewind
 - [x] Save states in the play build: F5 and F9, `--load-state` and `--save-state`, with the lists the renderer has recorded for the next frame
-- [ ] The same fingerprints on every host: the same build compared on Linux and Windows, and a frame read back from the GPU made the same everywhere
+- [x] The same fingerprints on every host: a frame the game reads back drawn again on the CPU; the same build on Linux and Windows the same at every frame
 
 ## Phase 4: library replacements (the active phase since 14 December 2026)
 

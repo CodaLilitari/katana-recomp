@@ -18,6 +18,8 @@ typedef struct {
     uint64_t texture_waits;             /* of those, drawn as they were until a pack's image was read */
     uint64_t dropped;                   /* triangles skipped: a vertex at or behind the eye plane */
     uint64_t unsupported;               /* triangles drawn without a feature: see docs/play.md */
+    uint64_t frames_read_back;          /* frames the game read back, drawn again on the CPU */
+    uint64_t frames_not_read_back;      /* and ones whose lists were gone: video memory left as it was */
     const char *last_error;             /* why the latest failed request had no scene */
 } kr_gl_stats;
 
@@ -45,7 +47,8 @@ int kr_gl_read_rgb(uint8_t *rgb);
 
 /* The kr_host frame_read hook: the game is about to read video memory from lo to hi, where a
  * render was drawn. Writes the frame drawn there, at the tile grid's size and in the frame
- * buffer's write format, as the console's renderer would have. */
+ * buffer's write format, as the console's renderer would have: drawn again by the CPU's
+ * reference renderer, so that it is the same on every machine and at every scale. */
 void kr_gl_frame_read(uint32_t lo, uint32_t hi);
 
 /* Diagnostic: while set, every render request lists on standard error the polygons that
