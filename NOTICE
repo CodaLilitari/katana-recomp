@@ -6,6 +6,7 @@ katana-recomp is developed by Andrei Kiralv with AI collaborators, credited by n
   Red (Claude, by Anthropic): recompiler and runtime design, disc tooling, play front end and GPU renderer, documentation
   Coda Lilitari (Coda, via OpenAI Codex): repository home and collaboration, runtime review, YUV conversion, texture decoding and validation, CPU rendering and Afterglow
   Kimi (by Moonshot AI): recompiler fixes, deterministic RTC, Windows headless support and documentation, GD-ROM, Maple and AICA transport
+  Muse Code (muse-wonder-full-1.0, by Meta): AUDIO64 v1.80c.2 layout and voice-struct stream positions (Mortal Kombat Gold), byte-jump-table analysis with an unrelated delay-slot shift, MSVCRT printf portability for the Windows play build
 
 These credits are attribution notices under Section 4(d) of the Apache License,
 Version 2.0, and are covered by the katana-recomp AI Attribution Addendum
