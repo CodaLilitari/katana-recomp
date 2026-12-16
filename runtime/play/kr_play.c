@@ -1,6 +1,12 @@
 /* Play: a window with live frames, keyboard, mouse and gamepad input, paced to real time.
  *
- *     kr_play 1ST_READ.BIN --disc TRACKS [--bindings FILE] [--scale N] [--fullscreen]
+ *     kr_play [DISC] [--bindings FILE] [--scale N] [--fullscreen]
+ *     kr_play 1ST_READ.BIN --disc DISC [options]
+ *
+ * DISC is a CHD or GDI image, or a folder written by tools/dcdisc.py tracks. Without a boot
+ * executable the program is in player mode (below): it takes IP.BIN and the boot file from
+ * the disc, after checking the boot file is the one its code was made from, and it can find
+ * the disc itself. With one, it runs that executable, as checks do.
  *
  * The recompiled program runs on this thread. The runtime calls back at every vertical
  * blank (read input, show the frame, wait for the next 1/60 s) and at every render
@@ -9,9 +15,9 @@
  * function of the disc and the per-frame input. Sound is what the runtime's mixer
  * produces on the game's clock, handed to the default playback device.
  *
- *     --cdda DIR             the disc's audio tracks, as tools/dcdisc.py audio writes them
- *                            (default: KR_CDDA, then the --disc directory); without them
- *                            the music is silent
+ *     --cdda DIR             a folder disc's audio tracks, as tools/dcdisc.py audio writes
+ *                            them (default: KR_CDDA, then the disc's folder); without them the
+ *                            music is silent. An image holds its own.
  *     --ramp MS              level and pan changes on a sounding voice arrive over MS
  *                            milliseconds (0 to 20, default 0: at once, as the game asks)
  *     --bindings FILE        which key, mouse button and pad control is which controller
@@ -49,12 +55,12 @@
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
-#define SDL_MAIN_HANDLED            /* this file has its own main() */
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_main.h>
+#include <SDL3/SDL_main.h>          /* main() through SDL: on Windows its arguments come as UTF-8 */
 
 #include "kr/kr.h"
 #include "kr/kr_backup.h"
+#include "kr/kr_disc.h"
 #include "kr/kr_files.h"
 #include "kr/kr_maple.h"
 #include "kr/kr_mixer.h"
@@ -65,15 +71,16 @@
 #include "kr_host.h"
 #include "kr_texpack.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <wchar.h>
+#endif
 
 void kr_runtime_init(void);
 void kr_bios_install(kr_ctx *c);
-int kr_disc_open(const char *dir);
-void kr_disc_cdda(const char *dir);
-uint32_t kr_disc_read(uint32_t lba, uint32_t count, uint8_t *dst);
 void kr_call(kr_ctx *c, uint32_t target);
 
 #define MAX_SHOTS 32
@@ -122,6 +129,224 @@ static struct {
 } shots[MAX_SHOTS];
 static unsigned shot_count, shots_done, manual_shots;
 static int probe_x = -1, probe_y = -1;
+
+/* ---- player mode (docs/play.md#player-mode) ------------------------------------------------------------
+ * Started without a boot executable, the program is a game to play. It finds the disc: named on the
+ * command line (as when an image is dropped on the program), else the one in disc.txt beside the
+ * program, chosen before, else the only .chd or .gdi image in the program's folder or the disc folder
+ * there, else one picked in a file dialog, then kept in disc.txt. It takes IP.BIN and the boot file
+ * from the disc, and plays only if the boot file is the one this build was made from. options.txt
+ * beside the program gives options before the command line's, its paths relative to that folder; the
+ * log goes to last-run.log there; and what stops the program is shown in a message box as well. */
+extern const char kr_play_name[], kr_play_disc[];   /* written by tools/play.py */
+static int player_mode;
+static char home[2048];                  /* the program's folder, ending in a separator */
+static uint8_t *boot_image;              /* the boot file, from the disc */
+static uint32_t boot_size;
+
+/* Say what stops the program: in the log, and in a box when nobody may be reading the log. */
+static void tell(const char *format, ...) {
+    char text[1600];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    fprintf(stderr, "katana-recomp: %s\n", text);
+    if (player_mode && !getenv("KR_PLAY_NO_BOXES"))
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, kr_play_name, text, window);
+}
+
+/* Options that take a value, for finding the arguments that are not options; and those whose
+ * value is a path, which options.txt gives relative to the program's folder. */
+static int takes_value(const char *a) {
+    static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
+        "--cdda", "--ramp", "--scale", "--frames", "--load-address", "--states", "--host", "--join",
+        "--online-players", "--input-delay", "--rollback", "--load-state", "--save-state", "--probe", "--shot"};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
+        if (!strcmp(a, all[i])) return 1;
+    return 0;
+}
+
+static int takes_path(const char *a) {
+    static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
+        "--cdda", "--states", "--load-state"};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
+        if (!strcmp(a, all[i])) return 1;
+    return 0;
+}
+
+static int exists(const char *path, SDL_PathType type) {
+    SDL_PathInfo info;
+    return SDL_GetPathInfo(path, &info) && info.type == type;
+}
+
+/* A disc rather than a boot executable: an image, or a folder of tracks. */
+static int is_disc(const char *path) {
+    size_t n = strlen(path);
+    return (n > 4 && (!SDL_strcasecmp(path + n - 4, ".chd") || !SDL_strcasecmp(path + n - 4, ".gdi"))) ||
+           exists(path, SDL_PATHTYPE_DIRECTORY);
+}
+
+static int is_relative(const char *p) {
+    return !(p[0] == '/' || p[0] == '\\' || (p[0] && p[1] == ':'));
+}
+
+/* options.txt: options as on the command line, any number to a line. A # starts a note that runs
+ * to the end of its line; quotes keep spaces in a value. */
+#define MAX_FILE_OPTIONS 256
+static char *file_options[MAX_FILE_OPTIONS];
+static int file_option_count;
+
+static void read_options(void) {
+    char *path = NULL, *text;
+    if (SDL_asprintf(&path, "%soptions.txt", home) < 0) return;
+    text = SDL_LoadFile(path, NULL);
+    if (!text) {
+        SDL_free(path);
+        return;
+    }
+    fprintf(stderr, "katana-recomp: options from %s\n", path);
+    SDL_free(path);
+    int path_next = 0;
+    for (char *s = text; *s && file_option_count < MAX_FILE_OPTIONS; ) {
+        if (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') { s++; continue; }
+        if (*s == '#') {
+            while (*s && *s != '\n') s++;
+            continue;
+        }
+        char token[1024];
+        size_t n = 0;
+        for (int quoted = 0; *s && (quoted || !(*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')); s++) {
+            if (*s == '"') quoted = !quoted;
+            else if (n + 1 < sizeof token) token[n++] = *s;
+        }
+        token[n] = 0;
+        char *option = NULL;
+        if (path_next && is_relative(token)) SDL_asprintf(&option, "%s%s", home, token);
+        else option = SDL_strdup(token);
+        if (!option) break;
+        file_options[file_option_count++] = option;
+        path_next = takes_path(token);
+    }
+    SDL_free(text);
+}
+
+/* The file dialog's answer, which may come on another thread. */
+static struct { SDL_AtomicInt done; int failed; char path[2048]; } picked;
+
+static void SDLCALL on_picked(void *user, const char *const *files, int filter) {
+    (void)user;
+    (void)filter;
+    picked.failed = !files;
+    if (files && files[0]) SDL_strlcpy(picked.path, files[0], sizeof picked.path);
+    SDL_SetAtomicInt(&picked.done, 1);
+}
+
+/* The only .chd or .gdi image in a folder, or how many there are. */
+static int images_in(const char *dir, char *found, size_t size) {
+    static const char *const patterns[] = {"*.chd", "*.gdi"};
+    int total = 0;
+    for (int p = 0; p < 2; p++) {
+        int count = 0;
+        char **items = SDL_GlobDirectory(dir, patterns[p], SDL_GLOB_CASEINSENSITIVE, &count);
+        if (!items) continue;
+        if (count == 1 && !total) SDL_snprintf(found, size, "%s%s", dir, items[0]);
+        total += count;
+        SDL_free(items);
+    }
+    return total;
+}
+
+/* Where the disc is, in player mode (above). Empty if there is none. */
+static void find_disc(char *disc, size_t size) {
+    char path[2400];
+    disc[0] = 0;
+    SDL_snprintf(path, sizeof path, "%sdisc.txt", home);
+    char *kept = SDL_LoadFile(path, NULL);
+    if (kept) {
+        char *end = kept + strlen(kept);
+        while (end > kept && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) *--end = 0;
+        if (*kept && (exists(kept, SDL_PATHTYPE_FILE) || exists(kept, SDL_PATHTYPE_DIRECTORY))) {
+            SDL_strlcpy(disc, kept, size);
+            SDL_free(kept);
+            return;
+        }
+        fprintf(stderr, "katana-recomp: the disc chosen before, %s, is not there any more\n", kept);
+        SDL_free(kept);
+    }
+    char beside[2400];
+    SDL_snprintf(beside, sizeof beside, "%sdisc%c", home, home[strlen(home) - 1]);
+    char one[2400] = "", other[2400] = "";
+    int here = images_in(home, one, sizeof one), there = images_in(beside, other, sizeof other);
+    if (here + there == 1) {
+        SDL_strlcpy(disc, here ? one : other, size);
+        return;
+    }
+    static const SDL_DialogFileFilter filters[] = {{"Dreamcast disc images (CHD, GDI)", "chd;gdi"}};
+    SDL_SetAtomicInt(&picked.done, 0);
+    picked.failed = 1;
+    if (!getenv("KR_PLAY_NO_BOXES")) {                  /* checks: no dialog to wait on */
+        SDL_ShowOpenFileDialog(on_picked, NULL, NULL, filters, 1, home, false);
+        while (!SDL_GetAtomicInt(&picked.done)) {
+            SDL_PumpEvents();
+            SDL_Delay(20);
+        }
+    }
+    if (picked.failed) {
+        tell("Where is the disc? Put your image of %s (a .chd file, or a .gdi file with its tracks) in "
+             "the disc folder beside %s, or drop it on the program.", kr_play_disc, kr_play_name);
+        return;
+    }
+    if (!picked.path[0]) return;                         /* the dialog was closed */
+    SDL_strlcpy(disc, picked.path, size);
+    if (!SDL_SaveFile(path, disc, strlen(disc)))
+        fprintf(stderr, "katana-recomp: cannot keep the disc's place in %s: %s\n", path, SDL_GetError());
+}
+
+static void text_field(char *out, const uint8_t *at, size_t n) {
+    size_t len = 0;
+    for (size_t i = 0; i < n && at[i] >= 0x20 && at[i] < 0x7F; i++) out[len++] = (char)at[i];
+    while (len && out[len - 1] == ' ') len--;
+    out[len] = 0;
+}
+
+/* IP.BIN and the boot file it names, from the open disc; 1 if the boot file is the one this
+ * build was made from. */
+static int read_boot_file(const char *disc) {
+    static uint8_t ip[16 * 2048];
+    if (kr_disc_read(45000u, 16u, ip) != 16u || memcmp(ip, "SEGA SEGAKATANA ", 16)) {
+        tell("%s is not a Dreamcast disc. %s plays %s.", disc, kr_play_name, kr_play_disc);
+        return 0;
+    }
+    char name[17], product[11], version[7], title[129];
+    text_field(name, ip + 0x60, 16);
+    text_field(product, ip + 0x40, 10);
+    text_field(version, ip + 0x4A, 6);
+    text_field(title, ip + 0x80, 128);
+    uint32_t lba, size;
+    if (!name[0] || !kr_disc_find(name, &lba, &size) || size != kr_boot_bytes) {
+        tell("This disc is %s (%s %s), not %s, which %s plays.", title, product, version, kr_play_disc,
+             kr_play_name);
+        return 0;
+    }
+    uint32_t sectors = (size + 2047u) / 2048u;
+    boot_image = malloc((size_t)sectors * 2048u);
+    if (!boot_image || kr_disc_read(lba, sectors, boot_image) != sectors) {
+        tell("The disc's %s cannot be read: the image may be damaged.", name);
+        return 0;
+    }
+    uint8_t digest[32];
+    kr_sha256(boot_image, size, digest);
+    if (memcmp(digest, kr_boot_sha256, sizeof digest)) {
+        tell("This disc is %s (%s %s), but not the release %s is made for: %s. Its %s is not the same.",
+             title, product, version, kr_play_name, kr_play_disc, name);
+        return 0;
+    }
+    boot_size = size;
+    fprintf(stderr, "katana-recomp: %s (%s %s), %s checked: the one this build was made from\n",
+            title, product, version, name);
+    return 1;
+}
 
 /* ---- texture packs ------------------------------------------------------------------------------------ */
 
@@ -767,7 +992,7 @@ static void online_input(const kr_input_state *mine) {
     uint64_t since = SDL_GetTicksNS();
     while (!kr_net_frame(net, frame, pads)) {
         if (!kr_net_poll(net, 2)) {
-            fprintf(stderr, "katana-recomp: online: %s\n", kr_net_status(net));
+            tell("online: %s", kr_net_status(net));
             finish(3);
         }
         SDL_PumpEvents();
@@ -823,7 +1048,7 @@ static void rollback_input(const kr_input_state *mine) {
     while (frame > known_by_all() + rollback) {
         waited = 1;
         if (!kr_net_poll(net, 2)) {
-            fprintf(stderr, "katana-recomp: online: %s\n", kr_net_status(net));
+            tell("online: %s", kr_net_status(net));
             finish(3);
         }
         SDL_PumpEvents();
@@ -1078,7 +1303,7 @@ static uint64_t notice_until;               /* host nanoseconds */
 
 static void set_title(void) {
     char title[256];
-    int n = snprintf(title, sizeof title, "katana-recomp  |  %llu fps, %llu rendered", (unsigned long long)last_fps,
+    int n = snprintf(title, sizeof title, "%s  |  %llu fps, %llu rendered", kr_play_name, (unsigned long long)last_fps,
                      (unsigned long long)last_rendered);
     if (net && n > 0 && (size_t)n < sizeof title)
         n += snprintf(title + n, sizeof title - (size_t)n, "  |  online: %s", kr_net_status(net));
@@ -1332,7 +1557,7 @@ static void *load_gl(const char *name) {
 
 static int usage(const char *program) {
     fprintf(stderr,
-            "usage: %s 1ST_READ.BIN --disc TRACKS [--cdda AUDIO] [--ramp MS] [--bindings FILE]\n"
+            "usage: %s [DISC | 1ST_READ.BIN --disc DISC] [--cdda AUDIO] [--ramp MS] [--bindings FILE]\n"
             "       [--memory FOLDER] [--textures FOLDER [--wait-for-textures]] [--dump-textures FOLDER]\n"
             "       [--scale N] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
@@ -1340,9 +1565,13 @@ static int usage(const char *program) {
             "       [--host [ADDRESS:]PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
             "       [--rollback FRAMES]\n"
             "       %s [--bindings FILE] --print-bindings\n"
-            "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
-            "AUDIO holds the disc's music as written by tools/dcdisc.py audio (default: KR_CDDA,\n"
-            "then TRACKS). Without it the music is silent. --ramp softens level and pan changes\n"
+            "DISC is a .chd or .gdi image, or a folder written by tools/dcdisc.py tracks (default:\n"
+            "KR_DISC). Without a boot executable the program takes IP.BIN and the boot file from the\n"
+            "disc, after checking the boot file is the one it was made from; it reads options.txt\n"
+            "beside it first, logs to last-run.log there, and without a DISC finds one: the one in\n"
+            "disc.txt there, the only image in its folder or its disc folder, or one picked in a dialog.\n"
+            "AUDIO holds a folder disc's music as written by tools/dcdisc.py audio (default: KR_CDDA,\n"
+            "then DISC); an image holds its own. --ramp softens level and pan changes\n"
             "on a sounding voice over MS milliseconds (0 to 20; default 0, as the game asks).\n"
             "--memory keeps the memory units in FOLDER, so the game can save: A1.bin is the one\n"
             "in port A, made if missing; A2.bin to D2.bin are used if they are there.\n"
@@ -1388,7 +1617,7 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
     net = hosting ? kr_net_host(address, (unsigned short)port, online_players, delay, code_identity(), error, sizeof error)
                   : kr_net_join(address, code_identity(), error, sizeof error);
     if (!net) {
-        fprintf(stderr, "katana-recomp: online: %s\n", error);
+        tell("online: %s", error);
         return 0;
     }
     if (hosting)
@@ -1397,7 +1626,7 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
     uint64_t shown = 0;
     while (!kr_net_ready(net)) {
         if (!kr_net_poll(net, 20)) {
-            fprintf(stderr, "katana-recomp: online: %s\n", kr_net_status(net));
+            tell("online: %s", kr_net_status(net));
             return 0;
         }
         SDL_PumpEvents();
@@ -1412,16 +1641,59 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
     return 1;
 }
 
+/* stderr to a file, in player mode, where the program may have no console. */
+static void log_to(const char *path) {
+    SDL_IOStream *probe = SDL_IOFromFile(path, "w");     /* if it cannot be written, keep stderr */
+    if (!probe) return;
+    SDL_CloseIO(probe);
+    fprintf(stderr, "katana-recomp: the log is %s\n", path);
+#ifdef _WIN32
+    wchar_t *wide = (wchar_t *)SDL_iconv_string("UTF-16LE", "UTF-8", path, strlen(path) + 1);
+    if (wide && _wfreopen(wide, L"w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+    SDL_free(wide);
+#else
+    if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+#endif
+}
+
 int main(int argc, char **argv) {
     const char *boot = NULL, *disc = getenv("KR_DISC"), *memory = NULL, *join = NULL;
-    int hosting = 0;
+    int hosting = 0, memory_from_file = 0, base_given = 0;
     const char *host_address = NULL;
     unsigned host_port = KR_NET_DEFAULT_PORT, online_players = 2, input_delay = 3;
     uint32_t base = 0x8C010000u;
     unsigned scale = 2;
     int print_bindings = 0;
+    /* Player mode when no argument is a boot executable: options.txt first, then the command line. */
+    player_mode = 1;
     for (int i = 1; i < argc; i++) {
-        const char *a = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
+        if (argv[i][0] == '-') i += takes_value(argv[i]);
+        else if (!is_disc(argv[i])) player_mode = 0;
+    }
+    char **args = argv;
+    int count = argc, from_file = 0;
+    if (player_mode) {
+        const char *base_path = SDL_GetBasePath();
+        SDL_strlcpy(home, base_path ? base_path : "", sizeof home);
+        read_options();
+        from_file = file_option_count;
+        args = malloc(((size_t)argc + (size_t)file_option_count + 1u) * sizeof *args);
+        if (!args) return 1;
+        args[0] = argv[0];
+        memcpy(args + 1, file_options, (size_t)file_option_count * sizeof *args);
+        memcpy(args + 1 + file_option_count, argv + 1, (size_t)argc * sizeof *args);   /* and its NULL */
+        count = argc + file_option_count;
+    }
+    for (int i = 1; i < count; i++) {
+        const char *a = args[i], *value = i + 1 < count ? args[i + 1] : NULL;
+        int in_file = i <= from_file;
+        /* options.txt may name a bindings file or a texture pack that is not there yet: no matter */
+        if (in_file && value && ((!strcmp(a, "--bindings") && !exists(value, SDL_PATHTYPE_FILE)) ||
+                                 (!strcmp(a, "--textures") && !exists(value, SDL_PATHTYPE_DIRECTORY)))) {
+            fprintf(stderr, "katana-recomp: options.txt: %s %s is not there; going on without it\n", a, value);
+            i++;
+            continue;
+        }
         if (!strcmp(a, "--fullscreen")) fullscreen = 1;
         else if (!strcmp(a, "--unthrottled")) unthrottled = 1;
         else if (!strcmp(a, "--no-vsync")) vsync = 0;
@@ -1432,7 +1704,7 @@ int main(int argc, char **argv) {
             i++;
         }
         else if (!strcmp(a, "--disc") && value) { disc = value; i++; }
-        else if (!strcmp(a, "--memory") && value) { memory = value; i++; }
+        else if (!strcmp(a, "--memory") && value) { memory = value; memory_from_file = in_file; i++; }
         else if (!strcmp(a, "--textures") && value) { texture_pack = value; i++; }
         else if (!strcmp(a, "--dump-textures") && value) { texture_dumps = value; i++; }
         else if (!strcmp(a, "--wait-for-textures")) wait_for_textures = 1;
@@ -1446,7 +1718,7 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--scale") && value) { scale = (unsigned)strtoul(value, NULL, 10); i++; }
         else if (!strcmp(a, "--frames") && value) { frame_limit = strtoull(value, NULL, 10); i++; }
-        else if (!strcmp(a, "--load-address") && value) { base = (uint32_t)strtoul(value, NULL, 0); i++; }
+        else if (!strcmp(a, "--load-address") && value) { base = (uint32_t)strtoul(value, NULL, 0); base_given = 1; i++; }
         else if (!strcmp(a, "--states") && value) { state_folder = value; i++; }
         else if (!strcmp(a, "--host") && value) {      /* [ADDRESS:]PORT */
             static char where[256];
@@ -1500,18 +1772,29 @@ int main(int argc, char **argv) {
             shots[shot_count++].path = end + 1;
             i++;
         }
-        else if (a[0] == '-' || boot) return usage(argv[0]);
+        else if (a[0] == '-') return usage(argv[0]);
+        else if (is_disc(a)) disc = a;
+        else if (boot) return usage(argv[0]);
         else boot = a;
     }
     if (print_bindings) {
         kr_input_print(stdout);
         return 0;
     }
-    if (!boot || scale < 1 || scale > 8 || (hosting && join)) return usage(argv[0]);
+    if (scale < 1 || scale > 8 || (hosting && join)) return usage(argv[0]);
+    if ((hosting || join) && memory_from_file) {
+        fprintf(stderr, "katana-recomp: online: no memory units, whatever options.txt says\n");
+        memory = NULL;
+    }
     if ((hosting || join) && (memory || start_state)) {
         fprintf(stderr, "katana-recomp: online play takes no memory units and no state to start from: every "
                         "machine has to start the same\n");
         return 2;
+    }
+    if (player_mode) {
+        char *log = NULL;
+        if (SDL_asprintf(&log, "%slast-run.log", home) > 0) log_to(log);
+        SDL_free(log);
     }
     log_input = getenv("KR_LOG_INPUT") != NULL;
     log_time = getenv("KR_LOG_TIME") != NULL;
@@ -1527,8 +1810,28 @@ int main(int argc, char **argv) {
 
     SDL_SetMainReady();
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
-        fprintf(stderr, "katana-recomp: SDL: %s\n", SDL_GetError());
+        tell("SDL cannot start: %s", SDL_GetError());
         return 1;
+    }
+    if (player_mode) {                   /* the disc and its boot file first: nothing to show without them */
+        static char found[2400];
+        if (!disc || !*disc) {
+            find_disc(found, sizeof found);
+            if (!found[0]) {
+                SDL_Quit();
+                return 1;
+            }
+            disc = found;
+        }
+        if (!kr_disc_open(disc)) {
+            tell("%s cannot be read as a disc. The log, last-run.log beside %s, says why.", disc, kr_play_name);
+            SDL_Quit();
+            return 1;
+        }
+        if (!read_boot_file(disc)) {
+            SDL_Quit();
+            return 1;
+        }
     }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -1537,11 +1840,11 @@ int main(int argc, char **argv) {
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
-    window = SDL_CreateWindow("katana-recomp", (int)(640u * (scale > 2 ? 2 : scale)),
+    window = SDL_CreateWindow(kr_play_name, (int)(640u * (scale > 2 ? 2 : scale)),
                               (int)(480u * (scale > 2 ? 2 : scale)), flags);
     SDL_GLContext gl = window ? SDL_GL_CreateContext(window) : NULL;
     if (!gl) {
-        fprintf(stderr, "katana-recomp: cannot create an OpenGL 3.3 window: %s\n", SDL_GetError());
+        tell("cannot create an OpenGL 3.3 window: %s", SDL_GetError());
         SDL_Quit();
         return 1;
     }
@@ -1614,15 +1917,31 @@ int main(int argc, char **argv) {
         fprintf(stderr, "katana-recomp: %d controllers, in ports %s; the keyboard and mouse drive port %c\n",
                 players, ports[players - 1], 'A' + kr_input_keyboard_port());
     }
-    FILE *f = fopen(boot, "rb");
-    if (!f) { perror(boot); SDL_Quit(); return 1; }
-    size_t n = fread(kr_ram + (base & 0x00FFFFFFu), 1, (16u << 20) - (base & 0x00FFFFFFu), f);
-    int bad_image = !n || fgetc(f) != EOF || ferror(f);
-    fclose(f);
-    if (bad_image) {
-        fprintf(stderr, "katana-recomp: empty, unreadable or oversized boot executable\n");
-        SDL_Quit();
-        return 1;
+    if (player_mode) {
+        if (!base_given) base = kr_boot_base;
+        if ((base & 0x00FFFFFFu) + (uint64_t)boot_size > (16u << 20)) {
+            tell("the boot file does not fit in memory at %08x", (unsigned)base);
+            SDL_Quit();
+            return 1;
+        }
+        memcpy(kr_ram + (base & 0x00FFFFFFu), boot_image, boot_size);
+        free(boot_image);
+        boot_image = NULL;
+    } else {
+        FILE *f = fopen(boot, "rb");
+        if (!f) { perror(boot); SDL_Quit(); return 1; }
+        size_t n = fread(kr_ram + (base & 0x00FFFFFFu), 1, (16u << 20) - (base & 0x00FFFFFFu), f);
+        int bad_image = !n || fgetc(f) != EOF || ferror(f);
+        fclose(f);
+        if (bad_image) {
+            fprintf(stderr, "katana-recomp: empty, unreadable or oversized boot executable\n");
+            SDL_Quit();
+            return 1;
+        }
+        uint8_t digest[32];
+        kr_sha256(kr_ram + (base & 0x00FFFFFFu), n, digest);
+        if (n != kr_boot_bytes || memcmp(digest, kr_boot_sha256, sizeof digest))
+            fprintf(stderr, "katana-recomp: warning: %s is not the executable this build was made from\n", boot);
     }
 
     kr_ctx *c = &ctx;
@@ -1633,7 +1952,7 @@ int main(int argc, char **argv) {
     c->pr = 0xDEADBEEFu;
     kr_bios_install(c);
     if (!disc) fprintf(stderr, "katana-recomp: no disc given (--disc or KR_DISC)\n");
-    if (disc && (!kr_disc_open(disc) || kr_disc_read(45000u, 16u, kr_ram + 0x8000u) != 16u)) {
+    if (disc && ((!player_mode && !kr_disc_open(disc)) || kr_disc_read(45000u, 16u, kr_ram + 0x8000u) != 16u)) {
         fprintf(stderr, "katana-recomp: could not open the disc or read IP.BIN\n");
         SDL_Quit();
         return 1;

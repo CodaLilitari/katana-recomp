@@ -12,6 +12,11 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# CHD images are read through libchdr, built as one file (third_party/libchdr/README.md).
+CHD = ROOT / "third_party/libchdr"
+CHD_FLAGS = ["-DKR_WITH_CHD", "-I", CHD / "include"]
+CHD_OWN_FLAGS = ["-w", "-I", CHD / "deps/lzma-26.02/include", "-I", CHD / "deps/miniz-3.1.2",
+                 "-I", CHD / "deps/zstd-1.6.0"]
 
 
 def new_build(scratch: Path) -> Path:
@@ -39,15 +44,16 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     run(cmd, 90)
 
     flags = ["-std=c11", "-O1", "-DKR_TRACE", "-ffp-contract=off", "-fno-strict-aliasing",
-             "-I", ROOT / "runtime/include", "-I", gen]
+             "-I", ROOT / "runtime/include", "-I", gen, *CHD_FLAGS]
     flags.append("-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE")
     sources = (sorted(gen.glob("*.c")) + sorted((ROOT / "runtime/src").glob("*.c")) +
-               sorted((ROOT / "runtime/lib").glob("*.c")) + list(args.native))
+               sorted((ROOT / "runtime/lib").glob("*.c")) + list(args.native) + [CHD / "unity.c"])
     if len({src.stem for src in sources}) != len(sources):
         raise ValueError("two source files share a name; rename the --native one")
 
     def compile_one(src):
-        warnings = ["-w"] if src.parent == gen else ["-Wall", "-Wextra", "-Werror"]
+        warnings = (["-w"] if src.parent == gen else CHD_OWN_FLAGS if src.parent == CHD
+                    else ["-Wall", "-Wextra", "-Werror"])
         run([cc, *flags, *warnings, "-c", src, "-o", src.stem + ".o"], 240)
 
     print(f"Compiling {len(sources)} files with {cc} (-j {args.jobs})", flush=True)

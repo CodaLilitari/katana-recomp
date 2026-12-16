@@ -20,6 +20,7 @@ The output is derived from a game's code: it goes in generated/ and is never com
 
 from __future__ import annotations
 
+import hashlib
 import os
 from typing import Iterable
 
@@ -617,7 +618,14 @@ def emit_all(an: Analysis, outdir: str, overrides: dict[int, str] | None = None,
                 f.write(f"    {{ 0x{ret:08x}u, {fn} }},\n")
         else:
             f.write("    { 0, 0 },\n")
-        f.write(f"}};\nconst uint32_t kr_continuation_count = {len(continuations)}u;\n")
+        f.write(f"}};\nconst uint32_t kr_continuation_count = {len(continuations)}u;\n\n")
+        # What the code was made from, so that a program booting from a disc can check it.
+        digest = hashlib.sha256(an.binary.data).digest()
+        f.write("const uint8_t kr_boot_sha256[32] = {\n")
+        for row in range(0, 32, 16):
+            f.write("    " + " ".join(f"0x{b:02x}," for b in digest[row:row + 16]) + "\n")
+        f.write(f"}};\nconst uint32_t kr_boot_bytes = {len(an.binary.data)}u;\n")
+        f.write(f"const uint32_t kr_boot_base = 0x{an.binary.base:08x}u;\n")
     return [*paths, dispatch]
 
 

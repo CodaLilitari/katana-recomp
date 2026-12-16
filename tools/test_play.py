@@ -513,7 +513,10 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="kr-play-test-") as tmp:
         tmp = Path(tmp).resolve()
         exe = tmp / ("afterglow_play.exe" if os.name == "nt" else "afterglow_play")
-        sources = [ROOT / "tests/preview_demo.c",
+        names = tmp / "play_names.c"                      # as tools/play.py writes it
+        names.write_text('const char kr_play_name[] = "katana-recomp";\n'
+                         'const char kr_play_disc[] = "the Afterglow scene";\n', encoding="utf-8")
+        sources = [ROOT / "tests/preview_demo.c", names,
                    *[p for p in sorted((ROOT / "runtime/src").glob("*.c")) if p.name != "kr_headless.c"],
                    *sorted((ROOT / "runtime/lib").glob("*.c")),
                    *sorted((ROOT / "runtime/play").glob("*.c"))]

@@ -45,6 +45,19 @@ That is the built-in table. `--bindings FILE` changes it and can give the mouse 
 
 F5 saves the whole machine in `states/quick.state` and F9 loads it back, each at the next [safe point](state.md#safe-points), which comes after every vertical blank: the game goes on from exactly where it was, sound and picture included. `--states FOLDER` keeps the file somewhere else. `--load-state FILE` starts from a snapshot, and `--save-state N:FILE` writes one at the Nth frame's safe point; `KR_STATE_HASHES=FILE` writes each safe point's fingerprints as the [headless runner](state.md#the-headless-runner) does. A snapshot belongs to one build: another build, or the same one with other options, refuses it and says so. Memory units are not part of it, as a real one would not be. [state.md](state.md#the-play-build) has what the front end adds and how it is checked.
 
+## Player mode
+
+Started without a boot executable, the program is a game to hand to players. It runs as `kr_play [DISC] [options]`, or with nothing at all:
+
+1. **The disc.** A `.chd` or `.gdi` image ([disc-images.md](disc-images.md)) or a track folder, named on the command line (dropping an image on the program does this on Windows) or with `--disc`. Without one it takes the path in `disc.txt` beside the program, then the only image in the program's folder or in a `disc` folder there, and else opens a file dialog and keeps what was picked in `disc.txt`.
+2. **The check.** It reads IP.BIN and the boot file the disc names, and plays only if the boot file's SHA-256 is the one the build was made from (`kr_boot_sha256`). Otherwise it says which disc it found (from IP.BIN) and which it needs.
+3. **Options.** `options.txt` beside the program holds options as on the command line, any number to a line, `#` starting a note; paths in it are relative to the program's folder, and a bindings file or texture pack it names that is not there is left out. The command line comes after it and wins. Online, memory units named there are left out (every machine starts the same).
+4. **The log** goes to `last-run.log` beside the program, and what stops the program is also shown in a message box. `KR_PLAY_NO_BOXES=1` turns off the boxes and the dialog, for checks.
+
+`tools/play.py` makes such a program for players with `--name` (the window, the boxes), `--disc-name` (the disc named when the wrong one is given), `--define` (a game's own build switches) and `--gui` (on Windows, no console window). With a boot executable on the command line the program behaves as before, and only warns if that executable is not the one its code was made from.
+
+**How far it is checked** (15 December 2026). On Linux, under Xvfb, OpenDemolition's play build ran the staged drive script for 4,700 frames twice: in player mode from the game's CHD, and the old way from a track folder. Every one of the 4,699 lines of `KR_STATE_HASHES` was the same, and the same as the build from before this change gave. Not yet: Windows, a run from a GDI in player mode (the GDI reader was checked sector by sector, [disc-images.md](disc-images.md)), and the dialog and message boxes on a desktop.
+
 ## How it fits the runtime
 
 A front end attaches a [`kr_host`](../runtime/src/kr_host.h) before calling the boot entry. The device layer then calls back on the guest thread:

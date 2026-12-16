@@ -9,20 +9,25 @@ https://github.com/libsdl-org/SDL/releases (the "VC" one for Clang on Windows, t
 
     python -B tools/play.py ../dc-work/boot/1ST_READ.BIN --scratch ../dc-work/builds
 
-prints the path of the new kr_play executable. Run it with --disc TRACKS.
+prints the path of the new kr_play executable. Run it with a disc image (docs/play.md).
+
+For a program to hand to players, --name gives it a name (its window, its messages, the
+file it logs to), --disc-name says which disc it plays, --define sets a game's own build
+switches, and --gui makes a Windows program that opens no console window.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 
-from headless import ROOT, input_file, new_build, positive
+from headless import CHD, CHD_FLAGS, CHD_OWN_FLAGS, ROOT, input_file, new_build, positive
 
 
 def sdl_flags(args, windows):
@@ -52,6 +57,20 @@ def sdl_flags(args, windows):
     return ask("--cflags"), ask("--libs"), None
 
 
+def definition(value):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(=[^\s]*)?", value):
+        raise argparse.ArgumentTypeError(f"not NAME or NAME=VALUE: {value!r}")
+    return value
+
+
+def c_string(text):
+    """A C string literal of `text`, as UTF-8."""
+    out = []
+    for byte in text.encode("utf-8"):
+        out.append(f"\\{byte:03o}" if byte < 0x20 or byte >= 0x7F or byte in (0x22, 0x5C, 0x3F) else chr(byte))
+    return '"' + "".join(out) + '"'
+
+
 def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     windows = os.name == "nt" or "mingw" in cc.name.lower()
     cflags, libs, dll = sdl_flags(args, windows)
@@ -70,16 +89,22 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     # The same floating-point and aliasing rules as the headless build, without tracing.
     flags = ["-std=c11", args.opt, "-ffp-contract=off", "-fno-strict-aliasing",
              "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src", "-I", ROOT / "runtime/play",
-             "-I", gen, *cflags]
+             "-I", gen, *cflags, *CHD_FLAGS, *(f"-D{define}" for define in args.define)]
     flags.append("-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE")
+    # The program's name and the disc it plays, for its window and its messages.
+    names = work / "play_names.c"
+    names.write_text("/* written by tools/play.py */\n"
+                     f"const char kr_play_name[] = {c_string(args.name)};\n"
+                     f"const char kr_play_disc[] = {c_string(args.disc_name)};\n", encoding="utf-8")
     runtime = [p for p in sorted((ROOT / "runtime/src").glob("*.c")) if p.name != "kr_headless.c"]
     sources = (sorted(gen.glob("*.c")) + runtime + sorted((ROOT / "runtime/lib").glob("*.c")) +
-               sorted((ROOT / "runtime/play").glob("*.c")) + list(args.native))
+               sorted((ROOT / "runtime/play").glob("*.c")) + list(args.native) + [CHD / "unity.c", names])
     if len({src.stem for src in sources}) != len(sources):
         raise ValueError("two source files share a name; rename the --native one")
 
     def compile_one(src):
-        warnings = ["-w"] if src.parent == gen else ["-Wall", "-Wextra", "-Werror"]
+        warnings = (["-w"] if src.parent == gen else CHD_OWN_FLAGS if src.parent == CHD
+                    else ["-Wall", "-Wextra", "-Werror"])
         run([cc, *flags, *warnings, "-c", src, "-o", src.stem + ".o"], 900)
 
     print(f"Compiling {len(sources)} files with {cc} {args.opt} (-j {args.jobs})", flush=True)
@@ -94,7 +119,10 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
 
     (work / "objects.rsp").write_text("".join(src.stem + ".o\n" for src in sources), encoding="utf-8")
     exe = output_dir / ("kr_play.exe" if windows else "kr_play")
-    run([cc, "@objects.rsp", *libs, *(["-lws2_32"] if windows else ["-lm"]), "-o", exe], 120)   # online play: sockets
+    system = ["-lws2_32"] if windows else ["-lm"]                  # online play: sockets
+    if windows and args.gui:
+        system.append("-mwindows")                                  # no console window
+    run([cc, "@objects.rsp", *libs, *system, "-o", exe], 120)
     if dll and dll.is_file():
         shutil.copy2(dll, output_dir / dll.name)
     return exe
@@ -120,6 +148,14 @@ def main(argv=None):
     parser.add_argument("--pkg-config", default="pkg-config", help="pkg-config program (default: from PATH)")
     parser.add_argument("--sdl-cflags", help="explicit SDL3 compiler flags, replacing detection")
     parser.add_argument("--sdl-libs", help="explicit SDL3 linker flags, replacing detection")
+    parser.add_argument("--name", default="katana-recomp",
+                        help="the program's name: its window, its messages and its log (default: katana-recomp)")
+    parser.add_argument("--disc-name", default="the disc this build was made from",
+                        help="the disc it plays, as players know it, for messages about a wrong disc")
+    parser.add_argument("--define", action="append", default=[], metavar="NAME[=VALUE]", type=definition,
+                        help="a preprocessor definition for every file, such as a game's build switch (repeatable)")
+    parser.add_argument("--gui", action="store_true",
+                        help="on Windows, a program that opens no console window (its log is a file)")
     parser.add_argument("--discard-intermediates", action="store_true",
                         help="only retain the executable after compiling in a fresh temporary subdirectory")
     args = parser.parse_args(argv)

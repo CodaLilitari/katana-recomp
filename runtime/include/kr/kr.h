@@ -132,6 +132,14 @@ typedef struct kr_fn_entry {
     kr_fn fn;
 } kr_fn_entry;
 
+/* The executable the generated code was made from, as tools/recompile.py writes it into
+ * dispatch.c: its SHA-256, size and load address. A program that boots from a disc checks
+ * that the disc's boot file is this one before it runs it. */
+extern const uint8_t kr_boot_sha256[32];
+extern const uint32_t kr_boot_bytes, kr_boot_base;
+/* SHA-256 (FIPS 180-4) of `size` bytes. */
+void kr_sha256(const void *data, size_t size, uint8_t digest[32]);
+
 /* ---- memory ------------------------------------------------------------------------ */
 
 extern uint8_t *kr_ram;              /* 16 MB main RAM */

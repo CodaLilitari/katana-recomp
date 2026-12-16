@@ -15,8 +15,15 @@
 extern "C" {
 #endif
 
-int kr_disc_open(const char *dir);
+/* The disc: a CHD image (builds with KR_WITH_CHD), a GDI image, or a folder written by
+ * tools/dcdisc.py tracks (docs/disc-images.md). Returns 1 if it was opened; the disc
+ * before stays in place if not. kr_disc_cdda gives a folder of audio tracks for a folder
+ * disc; an image holds its own. */
+int kr_disc_open(const char *path);
 void kr_disc_cdda(const char *dir);
+/* A file in the root directory of the disc's ISO 9660 file system: 1, with its first
+ * sector and its size in bytes. Case does not matter, nor a version (";1"). */
+int kr_disc_find(const char *name, uint32_t *lba, uint32_t *size);
 
 /* Read 2048-byte sectors by LBA into host memory. Returns the number read. */
 uint32_t kr_disc_read(uint32_t lba, uint32_t count, uint8_t *dst);

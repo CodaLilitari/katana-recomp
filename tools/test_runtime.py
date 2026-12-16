@@ -2,6 +2,7 @@
 """Build and run the disc-free C11 tests with GCC or Clang in a temporary directory."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -41,9 +42,144 @@ SUITES = {
     "texpack": (),
     "host": CORE,
     "state": CORE,
+    "disc_image": ("mixer", "state", "sha256"),   # includes kr_disc.c itself, built with libchdr
 }
 LIBRARIES = {"files": ("files",), "trace": ("files", "backup"), "backup": ("backup",)}   # from runtime/lib
 PLAY = {"input": ("input",), "sprite": ("sprite",), "texpack": ("texpack",)}   # from runtime/play: no SDL
+CHD = ROOT / "third_party/libchdr"
+CHD_SUITES = {"disc_image"}       # built with KR_WITH_CHD and libchdr (third_party/libchdr/README.md)
+
+
+def write_disc_images(folder):
+    """A small GD-ROM as a GDI and as an uncompressed CHD, plus wrong ones, for test_disc_image.c.
+
+    Returns the SHA-256 of the boot file on it. The layout is the table at the top of the test.
+    """
+    folder.mkdir()
+    tracks = [(1, True, 0, 30, 20), (2, False, 30, 44970, 4), (3, True, 45000, 40, 40),
+              (4, False, 45040, 9, 9), (5, False, 45049, 6, 5), (6, True, 45055, 12, 12)]
+    boot = bytes((i * 13 + 5) & 0xFF for i in range(5000))
+
+    def record(name, extent, size, directory):
+        """An ISO 9660 directory record (ECMA-119 9.1)."""
+        body = bytes([0]) + struct.pack("<I", extent) + struct.pack(">I", extent)
+        body += struct.pack("<I", size) + struct.pack(">I", size) + bytes(7)
+        body += bytes([2 if directory else 0, 0, 0]) + struct.pack("<H", 1) + struct.pack(">H", 1)
+        body += bytes([len(name)]) + name + (b"\0" if len(name) % 2 == 0 else b"")
+        return bytes([len(body) + 1]) + body
+
+    def user_data(lba):
+        """The 2048 bytes of user data of a data sector, as the test expects them."""
+        if 45000 <= lba < 45040:
+            k = lba - 45000
+            sector = bytearray(2048)
+            if k == 0:
+                sector[0:16] = b"SEGA SEGAKATANA "
+                sector[0x60:0x70] = b"1ST_READ.BIN    "
+            elif k == 16:
+                sector[0:7] = b"\x01CD001\x01"
+                sector[156:156 + 34] = record(b"\0", 45018, 2048, True)
+            elif k == 17:
+                sector[0:7] = b"\xffCD001\x01"
+            elif k in (18, 19):
+                entries = [record(b"\0", 45000 + k, 2048, True), record(b"\1", 45018, 2048, True)]
+                if k == 18:
+                    entries += [record(b"1ST_READ.BIN;1", 45020, 5000, False), record(b"GAME", 45019, 2048, True),
+                                record(b"NOTES.;1", 45023, 3, False)]
+                at = 0
+                for entry in entries:
+                    sector[at:at + len(entry)] = entry
+                    at += len(entry)
+            elif 20 <= k <= 22:
+                part = boot[(k - 20) * 2048:(k - 19) * 2048]
+                sector[0:len(part)] = part
+            elif k == 23:
+                sector[0:3] = b"hi\n"
+            return bytes(sector)
+        return bytes((lba * 7 + i) & 0xFF for i in range(2048))
+
+    def raw_sector(lba):
+        return b"\0" + b"\xff" * 10 + b"\0" + bytes([0, 2, 0, 1]) + user_data(lba) + bytes(288)
+
+    def audio(number, k, big_endian=False):
+        out = bytearray()
+        for f in range(k * 588, (k + 1) * 588):
+            left = (f * 3 + number) & 0x7FFF
+            out += struct.pack(">hh" if big_endian else "<hh", left, -left)
+        return bytes(out)
+
+    # The GDI: raw data tracks but the last, which keeps only user data, and a non-ASCII name.
+    names = {1: "track01.bin", 2: "track02.raw", 3: "tráck 03.bin", 4: "track04.raw", 5: "track05.raw",
+             6: "track06.iso"}
+    lines = []
+    for number, data, lba, frames, kept in tracks:
+        width = 2048 if number == 6 else 2352
+        body = b"".join((user_data(lba + k) if width == 2048 else raw_sector(lba + k)) if data else audio(number, k)
+                        for k in range(kept))
+        (folder / names[number]).write_bytes(body)
+        lines.append(f'{number} {lba} {4 if data else 0} {width} "{names[number]}" 0')
+    (folder / "dísc.gdi").write_text(f"{len(tracks)}\n" + "\n".join(lines) + "\n", encoding="utf-8")
+
+    def gdi(name, text):
+        (folder / name).write_text(text, encoding="utf-8")
+    rest = "\n".join(lines[2:])
+    gdi("count.gdi", "6\n" + "\n".join(lines[:5]) + "\n")
+    (folder / "long01.bin").write_bytes(b"".join(raw_sector(k) for k in range(40)))
+    gdi("overlap.gdi", '6\n1 0 4 2352 long01.bin 0\n' + "\n".join(lines[1:]) + "\n")
+    gdi("audio2048.gdi", "6\n" + lines[0] + '\n2 30 0 2048 "track02.raw" 0\n' + rest + "\n")
+    gdi("missing.gdi", "6\n" + lines[0] + '\n2 30 0 2352 "gone.raw" 0\n' + rest + "\n")
+    gdi("order.gdi", "6\n" + lines[1] + "\n" + lines[0] + "\n" + rest + "\n")
+    (folder / "late.bin").write_bytes(b"".join(raw_sector(44990 + k) for k in range(20)))
+    gdi("straddle.gdi", "2\n" + lines[0] + '\n2 44990 4 2352 late.bin 0\n')
+    # Tracks 1 and 2 in one file, of different sector sizes.
+    shared = b"".join(user_data(k) for k in range(20)) + b"".join(audio(2, k) for k in range(4))
+    (folder / "shared.bin").write_bytes(shared)
+    gdi("shared.gdi", f'6\n1 0 4 2048 shared.bin 0\n2 30 0 2352 shared.bin {20 * 2048}\n' + rest + "\n")
+
+    # The CHD (version 5, uncompressed): every track's frames to where the next one starts,
+    # each run of frames padded to a multiple of 4; a hunk of zeros is left out of the file.
+    def chd(name, tag):
+        frames = []
+        meta = []
+        for number, data, lba, count, kept in tracks:
+            kind = "MODE1" if number == 6 else "MODE1_RAW" if data else "AUDIO"
+            for k in range(count):
+                if k >= kept:
+                    frames.append(None)
+                elif not data:
+                    frames.append(audio(number, k, big_endian=True) + bytes(96))
+                elif kind == "MODE1":
+                    frames.append(user_data(lba + k) + bytes(2448 - 2048))
+                else:
+                    frames.append(raw_sector(lba + k) + bytes(96))
+            frames += [None] * (-count % 4)
+            meta.append(f"TRACK:{number} TYPE:{kind} SUBTYPE:NONE FRAMES:{count} PAD:0 PREGAP:0 "
+                        f"PGTYPE:MODE1 PGSUB:NONE POSTGAP:0".encode() + b"\0")
+        hunk_bytes = 8 * 2448
+        hunks = [frames[i:i + 8] for i in range(0, len(frames), 8)]
+        map_offset = 124
+        meta_offset = map_offset + 4 * len(hunks)
+        blob = bytearray()
+        for i, text in enumerate(meta):
+            at = meta_offset + len(blob)
+            nxt = at + 16 + len(text) if i + 1 < len(meta) else 0
+            blob += tag + struct.pack(">I", 0x01000000 | len(text)) + struct.pack(">Q", nxt) + text
+        data_start = -(-(meta_offset + len(blob)) // hunk_bytes) * hunk_bytes
+        entries, stored = [], bytearray()
+        for hunk in hunks:
+            if all(f is None for f in hunk):
+                entries.append(0)
+                continue
+            entries.append((data_start + len(stored)) // hunk_bytes)
+            stored += b"".join(f if f is not None else bytes(2448) for f in hunk) + bytes(2448 * (8 - len(hunk)))
+        header = b"MComprHD" + struct.pack(">II", 124, 5) + bytes(16)
+        header += struct.pack(">QQQII", len(frames) * 2448, map_offset, meta_offset, hunk_bytes, 2448) + bytes(60)
+        body = header + b"".join(struct.pack(">I", e) for e in entries) + bytes(blob)
+        (folder / name).write_bytes(body + bytes(data_start - len(body)) + bytes(stored))
+    chd("disc.chd", b"CHGD")
+    chd("cd.chd", b"CHT2")
+    (folder / "broken.chd").write_bytes(b"MComprHD" + bytes(200))
+    return hashlib.sha256(boot).hexdigest()
 
 
 def check_trace(exe, tmp, env):
@@ -365,6 +501,15 @@ def main():
             sources += [ROOT / "runtime/play" / f"kr_{m}.c" for m in PLAY.get(name, ())]
             libs = [] if os.name == "nt" else ["-lm"]
             extra = ["-DKR_TRACE"] if name in ("trace", "maple_trace") else []
+            if name in CHD_SUITES:
+                chd = Path(tmp) / "libchdr.o"
+                if not chd.exists():
+                    subprocess.run([args.cc, "-std=c11", "-O1", "-w", "-D_DEFAULT_SOURCE", "-I", CHD / "include",
+                                    "-I", CHD / "deps/lzma-26.02/include", "-I", CHD / "deps/miniz-3.1.2",
+                                    "-I", CHD / "deps/zstd-1.6.0", "-c", CHD / "unity.c", "-o", chd],
+                                   check=True, cwd=tmp, timeout=120)
+                extra = ["-DKR_WITH_CHD", "-I", CHD / "include"]
+                libs = [chd, *libs]
             if name == "integer":
                 subprocess.run([sys.executable, "-I", "-B", ROOT / "tests/sh4_vectors.py"],
                                check=True, cwd=tmp, env=env, timeout=30)
@@ -406,7 +551,10 @@ def main():
                     (target / "disc.toc").write_text(body, encoding="ascii")
                     if "track01.iso" in body:
                         (target / "track01.iso").write_bytes(b"\x5a" * 2048)
-            if name == "trace":
+            if name == "disc_image":
+                boot = write_disc_images(Path(tmp) / "images")
+                subprocess.run([exe], check=True, cwd=tmp, env={**env, "KR_TEST_BOOT_SHA256": boot}, timeout=30)
+            elif name == "trace":
                 check_trace(exe, tmp, env)
             elif name == "files":                 # writes its own disc: keep it out of the others' way
                 (Path(tmp) / "files-disc").mkdir()
