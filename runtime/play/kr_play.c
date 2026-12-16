@@ -1124,7 +1124,7 @@ static int usage(const char *program) {
             "       [--scale N] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
-            "       [--host PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
+            "       [--host [ADDRESS:]PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
             "       %s [--bindings FILE] --print-bindings\n"
             "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
             "AUDIO holds the disc's music as written by tools/dcdisc.py audio (default: KR_CDDA,\n"
@@ -1144,9 +1144,10 @@ static int usage(const char *program) {
             "FOLDER/quick.state (--states, default states); --load-state starts from one, and\n"
             "--save-state writes one at the Nth frame's safe point.\n"
             "Online (docs/online.md): --host PORT hosts on that UDP port (7845 is the usual one, 0\n"
-            "picks a free one) for --online-players N (2 to 4, default 2) with --input-delay FRAMES\n"
-            "(1 to 30, default 3); --join HOST[:PORT] plays with a host, on port B, C or D. Every\n"
-            "player needs the same build and disc, and no memory units.\n",
+            "picks a free one; ADDRESS: listens on that address only, 127.0.0.1 for this machine)\n"
+            "for --online-players N (2 to 4, default 2) with --input-delay FRAMES (1 to 30, default\n"
+            "3); --join HOST[:PORT] plays with a host, on port B, C or D. Every player needs the\n"
+            "same build and disc, and no memory units.\n",
             program, program);
     return 2;
 }
@@ -1168,7 +1169,7 @@ static uint64_t code_identity(void) {
 /* Wait for the session to form: every player in, for the host; the host's welcome, for a guest. */
 static int go_online(int hosting, unsigned port, unsigned online_players, unsigned delay, const char *address) {
     char error[160];
-    net = hosting ? kr_net_host((unsigned short)port, online_players, delay, code_identity(), error, sizeof error)
+    net = hosting ? kr_net_host(address, (unsigned short)port, online_players, delay, code_identity(), error, sizeof error)
                   : kr_net_join(address, code_identity(), error, sizeof error);
     if (!net) {
         fprintf(stderr, "katana-recomp: online: %s\n", error);
@@ -1198,6 +1199,7 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
 int main(int argc, char **argv) {
     const char *boot = NULL, *disc = getenv("KR_DISC"), *memory = NULL, *join = NULL;
     int hosting = 0;
+    const char *host_address = NULL;
     unsigned host_port = KR_NET_DEFAULT_PORT, online_players = 2, input_delay = 3;
     uint32_t base = 0x8C010000u;
     unsigned scale = 2;
@@ -1230,10 +1232,18 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--frames") && value) { frame_limit = strtoull(value, NULL, 10); i++; }
         else if (!strcmp(a, "--load-address") && value) { base = (uint32_t)strtoul(value, NULL, 0); i++; }
         else if (!strcmp(a, "--states") && value) { state_folder = value; i++; }
-        else if (!strcmp(a, "--host") && value) {
+        else if (!strcmp(a, "--host") && value) {      /* [ADDRESS:]PORT */
+            static char where[256];
+            const char *colon = strrchr(value, ':'), *digits = colon ? colon + 1 : value;
             char *end;
-            unsigned long port = strtoul(value, &end, 10);
-            if (!*value || *end || port > 65535) return usage(argv[0]);
+            unsigned long port = strtoul(digits, &end, 10);
+            if (!*digits || *end || port > 65535 || (colon && ((size_t)(colon - value) >= sizeof where || colon == value)))
+                return usage(argv[0]);
+            if (colon) {
+                memcpy(where, value, (size_t)(colon - value));
+                where[colon - value] = 0;
+                host_address = where;
+            }
             hosting = 1;
             host_port = (unsigned)port;
             i++;
@@ -1348,7 +1358,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     kr_safe_points(on_safe_point, NULL);
-    if ((hosting || join) && !go_online(hosting, host_port, online_players, input_delay, join)) {
+    if ((hosting || join) && !go_online(hosting, host_port, online_players, input_delay, hosting ? host_address : join)) {
         if (net) kr_net_close(net);
         net = NULL;
         SDL_Quit();

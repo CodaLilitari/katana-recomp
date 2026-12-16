@@ -231,7 +231,7 @@ def check_online(run, exe, boot, tmp, env):
     def session(name, host_env, guest_env):
         log = tmp / f"{name}-host.log"
         with open(log, "w", encoding="utf-8") as out:
-            host = subprocess.Popen([*run, *common, "--host", "0", "--input-delay", "3"], cwd=tmp, stdout=out,
+            host = subprocess.Popen([*run, *common, "--host", "127.0.0.1:0", "--input-delay", "3"], cwd=tmp, stdout=out,
                                     stderr=subprocess.STDOUT, env={**env, **host_env})
             try:
                 port, deadline = None, time.time() + 60

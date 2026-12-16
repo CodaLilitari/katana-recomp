@@ -165,20 +165,31 @@ static int network_up(char *error, size_t size) {
     return 1;
 }
 
-static kr_net *open_socket(unsigned short port, char *error, size_t size) {
+static kr_net *open_socket(const char *address, unsigned short port, char *error, size_t size) {
     if (!network_up(error, size)) return NULL;
+    struct sockaddr_in any = {0};
+    any.sin_family = AF_INET;
+    any.sin_addr.s_addr = htonl(INADDR_ANY);
+    any.sin_port = htons(port);
+    if (address) {
+        struct addrinfo hints = {0}, *found = NULL;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        if (getaddrinfo(address, NULL, &hints, &found) || !found) {
+            snprintf(error, size, "cannot find %s", address);
+            return NULL;
+        }
+        any.sin_addr = ((const struct sockaddr_in *)(const void *)found->ai_addr)->sin_addr;
+        freeaddrinfo(found);
+    }
     kr_net *n = calloc(1, sizeof *n);
     if (!n) {
         snprintf(error, size, "out of memory");
         return NULL;
     }
     n->s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    struct sockaddr_in any = {0};
-    any.sin_family = AF_INET;
-    any.sin_addr.s_addr = htonl(INADDR_ANY);
-    any.sin_port = htons(port);
     if (n->s == NO_SOCKET || bind(n->s, (struct sockaddr *)&any, sizeof any)) {
-        snprintf(error, size, "cannot use UDP port %u", (unsigned)port);
+        snprintf(error, size, "cannot use UDP port %u%s%s", (unsigned)port, address ? " of " : "", address ? address : "");
         if (n->s != NO_SOCKET) close_socket(n->s);
         free(n);
         return NULL;
@@ -196,13 +207,13 @@ static kr_net *open_socket(unsigned short port, char *error, size_t size) {
     return n;
 }
 
-kr_net *kr_net_host(unsigned short port, unsigned players, unsigned delay, uint64_t identity,
+kr_net *kr_net_host(const char *address, unsigned short port, unsigned players, unsigned delay, uint64_t identity,
                     char *error, size_t size) {
     if (players < 2 || players > KR_NET_PORTS || delay < 1 || delay > 30) {
         snprintf(error, size, "2 to %u players and a delay of 1 to 30 frames", KR_NET_PORTS);
         return NULL;
     }
-    kr_net *n = open_socket(port, error, size);
+    kr_net *n = open_socket(address, port, error, size);
     if (!n) return NULL;
     n->hosting = 1;
     n->players = players;
@@ -243,7 +254,10 @@ kr_net *kr_net_join(const char *address, uint64_t identity, char *error, size_t 
         snprintf(error, size, "cannot find %s", host);
         return NULL;
     }
-    kr_net *n = open_socket(0, error, size);
+    /* To a host on this machine, from this machine's own address only: no firewall need ask. */
+    const struct sockaddr_in *to = (const struct sockaddr_in *)(const void *)found->ai_addr;
+    int loopback = (ntohl(to->sin_addr.s_addr) >> 24) == 127u;
+    kr_net *n = open_socket(loopback ? "127.0.0.1" : NULL, 0, error, size);
     if (!n) {
         freeaddrinfo(found);
         return NULL;

@@ -33,11 +33,12 @@ typedef struct {
 
 typedef struct kr_net kr_net;
 
-/* Host: listen on UDP port `port` (0 for any) for players - 1 others, with `delay` frames of
- * delay (1 to 30). Join: `address` is HOST or HOST:PORT. `identity` is what the machines must
- * share to play together (the build's code); the host refuses a player with another. NULL on
- * failure, with the reason in error. */
-kr_net *kr_net_host(unsigned short port, unsigned players, unsigned delay, uint64_t identity,
+/* Host: listen on UDP port `port` (0 for any) of `address` (NULL for every one of this machine's;
+ * 127.0.0.1 for this machine alone) for players - 1 others, with `delay` frames of delay (1 to
+ * 30). Join: `address` is HOST or HOST:PORT. `identity` is what the machines must share to play
+ * together (the build's code); the host refuses a player with another. NULL on failure, with the
+ * reason in error. */
+kr_net *kr_net_host(const char *address, unsigned short port, unsigned players, unsigned delay, uint64_t identity,
                     char *error, size_t size);
 kr_net *kr_net_join(const char *address, uint64_t identity, char *error, size_t size);
 

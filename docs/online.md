@@ -21,7 +21,7 @@ kr_play 1ST_READ.BIN --disc TRACKS --host 7845                 # the host: playe
 kr_play 1ST_READ.BIN --disc TRACKS --join 203.0.113.5:7845      # player two, port B
 ```
 
-`--online-players N` (2 to 4, default 2) and `--input-delay FRAMES` (1 to 30, default 3) go with `--host`; the others learn them when they join. Each machine plays one controller, port A for the host and B, C and D for the others in the order they join, with its own [bindings](input.md): the keyboard, the mouse or a gamepad, as alone. The game starts when everyone is in, from power-on on every machine at once. `--host 0` takes any free port and says which.
+`--online-players N` (2 to 4, default 2) and `--input-delay FRAMES` (1 to 30, default 3) go with `--host`; the others learn them when they join. Each machine plays one controller, port A for the host and B, C and D for the others in the order they join, with its own [bindings](input.md): the keyboard, the mouse or a gamepad, as alone. The game starts when everyone is in, from power-on on every machine at once. `--host 0` takes any free port and says which; `--host 127.0.0.1:7845` listens on this machine alone, which is enough to try it with two windows.
 
 - **The host's port** must be reachable: on a home network, forward that UDP port on the router to the host's machine. On one network nothing is needed. A relay server, so that nobody has to forward anything, is planned in its own repository.
 - **No memory units** (`--memory`) and no `--load-state` online: every machine has to start the same, and a unit is outside the machine's state. The front end refuses them.
