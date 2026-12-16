@@ -20,10 +20,12 @@ import os
 import re
 from pathlib import Path
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 import play
@@ -217,6 +219,76 @@ def check_read_back(run, exe, boot, tmp, env):
         if got != bytes(expected):
             wrong = sum(1 for i in range(0, len(got), 2) if got[i:i + 2] != expected[i:i + 2])
             return f"read back at scale {scale}: {wrong} of {width * height} pixels differ from the CPU preview"
+    return None
+
+
+def check_online(run, exe, boot, tmp, env):
+    """Two processes play online on this machine (docs/online.md): each one's presses reach both
+    games after the delay, the two give the same fingerprints at every frame, a machine whose game
+    differs is caught, and a stranger with another build is refused. Returns what is wrong, or None."""
+    common = [exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "60"]
+
+    def session(name, host_env, guest_env):
+        log = tmp / f"{name}-host.log"
+        with open(log, "w", encoding="utf-8") as out:
+            host = subprocess.Popen([*run, *common, "--host", "0", "--input-delay", "3"], cwd=tmp, stdout=out,
+                                    stderr=subprocess.STDOUT, env={**env, **host_env})
+            try:
+                port, deadline = None, time.time() + 60
+                while port is None and time.time() < deadline and host.poll() is None:
+                    found = re.search(r"hosting 2 players on UDP port (\d+)", log.read_text(encoding="utf-8"))
+                    port = found and int(found[1])
+                    time.sleep(0.05)
+                if port is None:
+                    return None, f"{name}: the host did not say its port\n{log.read_text(encoding='utf-8')}"
+                if name == "inputs":                      # a stranger with another build first
+                    stranger = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    stranger.settimeout(5)
+                    stranger.sendto(struct.pack("<IBBBBQ", 0x504E524B, 1, 1, 0, 0, 0x1234), ("127.0.0.1", port))
+                    try:
+                        answer = stranger.recv(64)
+                    except OSError:
+                        answer = b""
+                    stranger.close()
+                    if answer[:8] != struct.pack("<IBBBB", 0x504E524B, 1, 6, 0, 0):
+                        return None, f"another build was not refused: {answer!r}"
+                guest = subprocess.run([*run, *common, "--join", f"127.0.0.1:{port}"], cwd=tmp, capture_output=True,
+                                       text=True, env={**env, **guest_env}, timeout=120)
+                host.wait(timeout=60)
+            finally:
+                if host.poll() is None:
+                    host.kill()
+        return (host.returncode, log.read_text(encoding="utf-8"), guest.returncode, guest.stdout + guest.stderr), None
+
+    hashes = {side: tmp / f"online-{side}.txt" for side in ("host", "guest")}
+    result, wrong = session("inputs", {"KR_STATE_HASHES": str(hashes["host"]), "KR_LOG_INPUT": "1",
+                                       "KR_PLAY_INPUT": "10:+J,12:-J"},
+                            {"KR_STATE_HASHES": str(hashes["guest"]), "KR_LOG_INPUT": "1", "KR_PLAY_INPUT": "20:+K,22:-K"})
+    if wrong:
+        return wrong
+    host_status, host_log, guest_status, guest_log = result
+    want = ["frame 0 buttons 0000", "frame 0 port B buttons 0000", "frame 13 buttons 0004", "frame 15 buttons 0000",
+            "frame 23 port B buttons 0002", "frame 25 port B buttons 0000"]
+    for side, status, log in (("host", host_status, host_log), ("guest", guest_status, guest_log)):
+        got = re.findall(r"input: (frame \d+(?: port .)? buttons [0-9A-F]{4})", log)
+        if status or got != want or "60 frames" not in log:
+            return f"online, {side}: status {status}, inputs {got}\n{log}"
+    first, second = (hashes[s].read_text(encoding="ascii") for s in ("host", "guest"))
+    if first != second or len(first.splitlines()) < 50:
+        return f"online: the two machines' fingerprints differ ({len(first.splitlines())} and {len(second.splitlines())} lines)"
+    # The guest's game differs from frame 6: caught at the next fingerprint, on both sides.
+    result, wrong = session("differ", {}, {"AFTERGLOW_DIFFER": "1"})
+    if wrong:
+        return wrong
+    host_status, host_log, guest_status, guest_log = result
+    for side, status, log in (("host", host_status, host_log), ("guest", guest_status, guest_log)):
+        if status != 5 or "the games went out of step at frame 30" not in log:
+            return f"online, a game that differs, {side}: status {status}\n{log}"
+    # Online play takes no memory units.
+    result = subprocess.run([*common, "--host", "0", "--memory", "units"], cwd=tmp, capture_output=True, text=True,
+                            env=env, timeout=60)
+    if result.returncode != 2 or "online play takes no memory units" not in result.stderr:
+        return f"--host with --memory: status {result.returncode}\n{result.stderr}"
     return None
 
 
@@ -430,7 +502,7 @@ def main(argv=None):
                  "-Wextra", "-Werror",
                  "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src", "-I", ROOT / "runtime/play", *cflags,
                  "-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE"]
-        subprocess.run([cc, *flags, *sources, *libs, *([] if os.name == "nt" else ["-lm"]), "-o", exe],
+        subprocess.run([cc, *flags, *sources, *libs, *(["-lws2_32"] if os.name == "nt" else ["-lm"]), "-o", exe],
                        check=True, cwd=tmp, timeout=300)
         if dll and dll.is_file():
             shutil.copy2(dll, tmp / dll.name)
@@ -451,6 +523,7 @@ def main(argv=None):
         wrong_input = check_input(wrapper, exe, boot, tmp, env)
         wrong_states = check_states(wrapper, exe, boot, tmp, env)
         wrong_read_back = check_read_back(wrapper, exe, boot, tmp, env)
+        wrong_online = check_online(wrapper, exe, boot, tmp, env)
     print(f"{share:.4%} of pixels within {TOLERANCE}/255 of the CPU preview (largest difference {worst})")
     if share < REQUIRED:
         print(f"expected at least {REQUIRED:.1%}", file=sys.stderr)
@@ -472,6 +545,10 @@ def main(argv=None):
         print(wrong_read_back, file=sys.stderr)
         return 1
     print("Frame read-back test passed")
+    if wrong_online:
+        print(wrong_online, file=sys.stderr)
+        return 1
+    print("Online play test passed")
     return 0
 
 

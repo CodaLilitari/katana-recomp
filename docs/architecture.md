@@ -77,7 +77,7 @@ The [one-request CPU preview](preview.md) runs on the trace thread and reads the
 
 - The runtime controls time. Frames advance when the game waits for vertical blank (a library call), so a run is a pure function of the disc and the input stream: no wall-clock time, host thread order or uninitialised memory may reach game-visible state.
 - Save states are taken at a [safe point](state.md) after each vertical blank, where nothing generated is on the host's stack: the context, the memories, and the state of every device model and replacement library, each registered by the module that owns it. Recompiled code runs on the host stack, so a snapshot anywhere else is not possible; the safe point is the same unwinding the runtime already does after an interrupt, and making one does not change a run.
-- Online play builds on both: lockstep with input delay first, then rollback through GGPO (MIT-licensed) using the save states, with per-frame state hashes exchanged so desyncs are caught and logged.
+- Online play builds on both: [lockstep with input delay](online.md) first, which is in, then rollback using the save states, with fingerprints of the game exchanged so that machines going out of step are caught.
 
 ## What the runtime does without
 

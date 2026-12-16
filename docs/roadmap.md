@@ -81,10 +81,11 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 ## Phase 6: platform features
 
 - [x] [Keyboard, mouse and gamepads](input.md) through a table of bindings: a built-in one, a file per game, mouse buttons, wheel and steering, and presses shorter than a frame. Checked by staged input on Linux, and on Windows by computer use; not yet tried by a person or with a physical gamepad
-- [x] [Frames a game reads back](play.md#the-gpu-renderer) from video memory: the GPU's frame is written there when the game reads it
+- [x] [Frames a game reads back](play.md#the-gpu-renderer) from video memory: drawn again on the CPU and written there when the game reads it, the same on every machine
 - [x] [Two to four players](input.md#two-to-four-players): the [controller model](maple.md#ports-b-to-d) answers on ports A to D, and the bindings say which port the keyboard and each gamepad play
 - [ ] Vibration, changing bindings while the game runs, two people on one keyboard
 - [x] [Texture packs](play.md#texture-packs): textures written out as PNG images named by a digest of the decoded texture, and a pack's images, any size, drawn in their place with mipmaps
 - [x] A dump's list of how each texture is drawn, copies of read-back frames left out, images read in the background, and [a tool that makes a pack with an image model](play.md#upscaling-a-dump-with-a-model)
 - Resolution (an internal scale factor; above 1, [sprites keep the pixels they cover at scale 1](play.md#the-gpu-renderer)), widescreen and frame-pacing hooks
-- Netcode support: GGPO integration, state hashing, a relay for players behind NAT
+- [x] [Online play in lockstep](online.md): two to four machines over UDP, input delay, one host relaying, fingerprints compared every 30 frames
+- [ ] Rollback on the save states, joining a game in progress, a relay for players behind NAT

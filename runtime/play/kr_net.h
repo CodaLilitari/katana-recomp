@@ -1,0 +1,76 @@
+/* Online play in lockstep (docs/online.md).
+ *
+ * Every player runs the whole machine. A run is a pure function of the disc and the controller
+ * readings frame by frame (docs/state.md), so if every machine gives the game the same readings
+ * at the same frames, every machine plays the same game. Each player's own reading for frame F
+ * is taken at frame F - delay and sent to the others; a frame starts only once every player's
+ * reading for it is in. The delay hides the time the readings take to arrive.
+ *
+ * One player hosts: the others send to the host, and the host sends everything on to them, so
+ * only the host needs a port others can reach. UDP, with each packet carrying every reading the
+ * other side has not acknowledged yet, so a lost packet costs nothing but the next one. Every
+ * machine sends a fingerprint of the game's state every so often, and the host compares them:
+ * a difference means the machines no longer play the same game.
+ *
+ * No SDL here: the front end supplies its readings and draws the window.
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#ifndef KR_NET_H
+#define KR_NET_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define KR_NET_PORTS 4
+#define KR_NET_DEFAULT_PORT 7845
+
+/* One controller's reading, as kr_maple_set_port takes it. */
+typedef struct {
+    uint16_t buttons;
+    uint8_t x, y, left, right;
+} kr_net_pad;
+
+typedef struct kr_net kr_net;
+
+/* Host: listen on UDP port `port` (0 for any) for players - 1 others, with `delay` frames of
+ * delay (1 to 30). Join: `address` is HOST or HOST:PORT. `identity` is what the machines must
+ * share to play together (the build's code); the host refuses a player with another. NULL on
+ * failure, with the reason in error. */
+kr_net *kr_net_host(unsigned short port, unsigned players, unsigned delay, uint64_t identity,
+                    char *error, size_t size);
+kr_net *kr_net_join(const char *address, uint64_t identity, char *error, size_t size);
+
+/* The UDP port a host listens on (the one it was given, or the one the system chose). */
+unsigned short kr_net_listening(const kr_net *n);
+
+/* Whether every player has joined; until then players and the delay may be unknown to a guest. */
+int kr_net_ready(const kr_net *n);
+unsigned kr_net_port(const kr_net *n);          /* this machine's controller: 0 is port A */
+unsigned kr_net_players(const kr_net *n);
+unsigned kr_net_delay(const kr_net *n);
+
+/* This machine's reading for `frame` (frames count from 1; give frame F + delay at frame F). */
+void kr_net_local(kr_net *n, uint64_t frame, const kr_net_pad *pad);
+
+/* Every player's reading for `frame`, if all are in: 1 and pads filled, else 0. Frames up to the
+ * delay have no readings to wait for: nothing is pressed. */
+int kr_net_frame(kr_net *n, uint64_t frame, kr_net_pad pads[KR_NET_PORTS]);
+
+/* Receive, and send what is due, for up to ms milliseconds. 0 when the session is over (a player
+ * left, or nothing came for too long): kr_net_status says why. */
+int kr_net_poll(kr_net *n, unsigned ms);
+
+/* The game's fingerprint at `frame` (kr_state_hash with KR_STATE_GAME), for the host to compare. */
+void kr_net_fingerprint(kr_net *n, uint64_t frame, uint64_t hash);
+
+/* The frame at which the host found two fingerprints different, or 0. */
+uint64_t kr_net_desync(const kr_net *n);
+
+/* A line saying how the session stands, for a window title. */
+const char *kr_net_status(const kr_net *n);
+
+/* Tell the others this machine is leaving, and close. */
+void kr_net_close(kr_net *n);
+
+#endif

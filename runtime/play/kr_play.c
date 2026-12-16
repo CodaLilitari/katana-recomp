@@ -61,6 +61,7 @@
 #include "kr/kr_state.h"
 #include "kr_gl.h"
 #include "kr_input.h"
+#include "kr_net.h"
 #include "kr_host.h"
 #include "kr_texpack.h"
 
@@ -88,6 +89,7 @@ static uint64_t frame, frame_limit, requests, presented_requests;
 static uint64_t deadline, second_start, second_frames, second_requests;   /* host nanoseconds */
 static uint64_t last_fps, last_rendered;
 static int save_wanted, load_wanted;        /* F5 and F9: done at the next safe point */
+static kr_net *net;                          /* playing online (docs/online.md) */
 #define FRAME_NS (UINT64_C(1000000000) / 60u)
 static struct { uint64_t request; const char *path; } shots[MAX_SHOTS];
 static unsigned shot_count, shots_done, manual_shots;
@@ -492,6 +494,14 @@ static void finish(int status) {
         fprintf(stderr, "katana-recomp: %u requested frames were never reached\n", shot_count - shots_done);
         if (!status) status = 4;
     }
+    if (net) {
+        if (kr_net_desync(net)) {
+            fprintf(stderr, "katana-recomp: online: the games went out of step at frame %llu\n",
+                    (unsigned long long)kr_net_desync(net));
+            if (!status) status = 5;
+        }
+        kr_net_close(net);
+    }
     SDL_Quit();
     exit(status);
 }
@@ -687,6 +697,54 @@ static void play_staged(void) {
 }
 
 static void pace_audio(int fast);
+static void set_title(void);
+static void notice_for(const char *what, unsigned seconds);
+
+/* ---- online play (docs/online.md) -------------------------------------------------------------------
+ * This machine's controller reading for frame F + delay is taken at frame F and sent; frame F
+ * starts only once every player's reading for it is in, and every machine gives the game the
+ * same readings at the same frames. */
+static int online_waiting;
+static kr_net_pad last_online[KR_NET_PORTS];
+
+static void log_port(unsigned port, uint16_t buttons, uint8_t x, uint8_t y, uint8_t left, uint8_t right) {
+    char which[8] = "";
+    if (port) snprintf(which, sizeof which, " port %c", 'A' + port);
+    fprintf(stderr, "katana-recomp: input: frame %llu%s buttons %04X stick %02X %02X triggers %02X %02X\n",
+            (unsigned long long)virtual_frame(), which, (unsigned)buttons, (unsigned)x, (unsigned)y,
+            (unsigned)left, (unsigned)right);
+}
+
+static void online_input(const kr_input_state *mine) {
+    kr_net_pad pad = {mine->buttons, mine->x, mine->y, mine->left, mine->right}, pads[KR_NET_PORTS];
+    kr_net_local(net, frame + kr_net_delay(net), &pad);
+    kr_net_poll(net, 0);                              /* on its way at once */
+    uint64_t since = SDL_GetTicksNS();
+    while (!kr_net_frame(net, frame, pads)) {
+        if (!kr_net_poll(net, 2)) {
+            fprintf(stderr, "katana-recomp: online: %s\n", kr_net_status(net));
+            finish(3);
+        }
+        SDL_PumpEvents();
+        if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_GetKeyboardState(NULL)[SDL_SCANCODE_ESCAPE]) finish(0);
+        if (!online_waiting && SDL_GetTicksNS() - since > UINT64_C(500000000)) {
+            online_waiting = 1;
+            notice_for("waiting for the others", 600);
+        }
+    }
+    if (online_waiting) {
+        online_waiting = 0;
+        set_title();
+    }
+    for (unsigned port = 0; port < kr_net_players(net); port++) {
+        const kr_net_pad *r = &pads[port];
+        kr_maple_set_port(port, r->buttons, r->x, r->y, r->left, r->right);
+        if (log_input && memcmp(r, &last_online[port], sizeof *r))
+            log_port(port, r->buttons, r->x, r->y, r->left, r->right);
+        last_online[port] = *r;
+    }
+    pace_audio(0);
+}
 
 static void read_input(void) {
     SDL_Event e;
@@ -703,7 +761,7 @@ static void read_input(void) {
             } else if (e.key.scancode == SDL_SCANCODE_F5) {
                 save_wanted = 1;                      /* at the next safe point */
             } else if (e.key.scancode == SDL_SCANCODE_F9) {
-                load_wanted = 1;
+                load_wanted = !net;                   /* online, every machine would have to load it */
             } else if (e.key.scancode == SDL_SCANCODE_F10) {
                 hold_mouse(!mouse_held);
             } else if (e.key.scancode == SDL_SCANCODE_F11) {
@@ -762,6 +820,10 @@ static void read_input(void) {
 
     kr_input_state now[KR_INPUT_PORTS];
     kr_input_ports(now);
+    if (net) {
+        online_input(&now[0]);
+        return;
+    }
     int fast = 0;
     for (int port = 0; port < players; port++) {
         const kr_input_state *s = &now[port];
@@ -884,19 +946,25 @@ static char notice[48];
 static uint64_t notice_until;               /* host nanoseconds */
 
 static void set_title(void) {
-    char title[160];
+    char title[256];
     int n = snprintf(title, sizeof title, "katana-recomp  |  %llu fps, %llu rendered", (unsigned long long)last_fps,
                      (unsigned long long)last_rendered);
+    if (net && n > 0 && (size_t)n < sizeof title)
+        n += snprintf(title + n, sizeof title - (size_t)n, "  |  online: %s", kr_net_status(net));
     if (notice[0] && SDL_GetTicksNS() < notice_until && n > 0 && (size_t)n < sizeof title)
         snprintf(title + n, sizeof title - (size_t)n, "  |  %s", notice);
     SDL_SetWindowTitle(window, title);
 }
 
+static void notice_for(const char *what, unsigned seconds) {
+    snprintf(notice, sizeof notice, "%s", what);
+    notice_until = SDL_GetTicksNS() + (uint64_t)seconds * UINT64_C(1000000000);
+    set_title();
+}
+
 static void say(const char *what, const char *path) {
     fprintf(stderr, "katana-recomp: state: %s %s at safe point %llu\n", what, path, (unsigned long long)safe_points);
-    snprintf(notice, sizeof notice, "%s", what);
-    notice_until = SDL_GetTicksNS() + UINT64_C(3000000000);
-    set_title();
+    notice_for(what, 3);
 }
 
 /* A state file is replaced whole or not at all. */
@@ -964,6 +1032,15 @@ static void on_safe_point(kr_ctx *c, void *user) {
             say("loaded", quick);
         } else {
             say("nothing this build can load in", quick);
+        }
+    }
+    if (net) {
+        if (frame % 30u == 0) kr_net_fingerprint(net, frame, kr_state_hash(c, KR_STATE_GAME));
+        static uint64_t told;
+        if (kr_net_desync(net) && kr_net_desync(net) != told) {
+            told = kr_net_desync(net);
+            fprintf(stderr, "katana-recomp: online: the games went out of step at frame %llu\n", (unsigned long long)told);
+            notice_for("out of step with the others", 30);
         }
     }
     if (state_hashes) {
@@ -1047,6 +1124,7 @@ static int usage(const char *program) {
             "       [--scale N] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
+            "       [--host PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
             "       %s [--bindings FILE] --print-bindings\n"
             "TRACKS is a directory written by tools/dcdisc.py tracks (default: KR_DISC).\n"
             "AUDIO holds the disc's music as written by tools/dcdisc.py audio (default: KR_CDDA,\n"
@@ -1064,13 +1142,63 @@ static int usage(const char *program) {
             "Always: F5 = save the game's state, F9 = load it back, F10 = let go of or take the\n"
             "mouse, F11 = full screen, F12 = save the frame, Esc = quit. A state is kept in\n"
             "FOLDER/quick.state (--states, default states); --load-state starts from one, and\n"
-            "--save-state writes one at the Nth frame's safe point.\n",
+            "--save-state writes one at the Nth frame's safe point.\n"
+            "Online (docs/online.md): --host PORT hosts on that UDP port (7845 is the usual one, 0\n"
+            "picks a free one) for --online-players N (2 to 4, default 2) with --input-delay FRAMES\n"
+            "(1 to 30, default 3); --join HOST[:PORT] plays with a host, on port B, C or D. Every\n"
+            "player needs the same build and disc, and no memory units.\n",
             program, program);
     return 2;
 }
 
+/* What two machines must share to play together: the code, as the dispatch tables give it. */
+extern const kr_fn_entry kr_fn_table[];
+extern const uint32_t kr_fn_count;
+extern const kr_fn_entry kr_continuation_table[];
+extern const uint32_t kr_continuation_count;
+
+static uint64_t code_identity(void) {
+    uint64_t h = UINT64_C(0xCBF29CE484222325);
+    for (uint32_t i = 0; i < kr_fn_count; i++) h = (h ^ kr_fn_table[i].addr) * UINT64_C(0x100000001B3);
+    for (uint32_t i = 0; i < kr_continuation_count; i++)
+        h = (h ^ kr_continuation_table[i].addr) * UINT64_C(0x100000001B3);
+    return h;
+}
+
+/* Wait for the session to form: every player in, for the host; the host's welcome, for a guest. */
+static int go_online(int hosting, unsigned port, unsigned online_players, unsigned delay, const char *address) {
+    char error[160];
+    net = hosting ? kr_net_host((unsigned short)port, online_players, delay, code_identity(), error, sizeof error)
+                  : kr_net_join(address, code_identity(), error, sizeof error);
+    if (!net) {
+        fprintf(stderr, "katana-recomp: online: %s\n", error);
+        return 0;
+    }
+    if (hosting)
+        fprintf(stderr, "katana-recomp: online: hosting %u players on UDP port %u\n", online_players,
+                (unsigned)kr_net_listening(net));
+    uint64_t shown = 0;
+    while (!kr_net_ready(net)) {
+        if (!kr_net_poll(net, 20)) {
+            fprintf(stderr, "katana-recomp: online: %s\n", kr_net_status(net));
+            return 0;
+        }
+        SDL_PumpEvents();
+        if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_GetKeyboardState(NULL)[SDL_SCANCODE_ESCAPE]) return 0;
+        if (SDL_GetTicksNS() - shown > UINT64_C(500000000)) {
+            set_title();
+            shown = SDL_GetTicksNS();
+        }
+    }
+    fprintf(stderr, "katana-recomp: online: %s\n", kr_net_status(net));
+    set_title();
+    return 1;
+}
+
 int main(int argc, char **argv) {
-    const char *boot = NULL, *disc = getenv("KR_DISC"), *memory = NULL;
+    const char *boot = NULL, *disc = getenv("KR_DISC"), *memory = NULL, *join = NULL;
+    int hosting = 0;
+    unsigned host_port = KR_NET_DEFAULT_PORT, online_players = 2, input_delay = 3;
     uint32_t base = 0x8C010000u;
     unsigned scale = 2;
     int print_bindings = 0;
@@ -1102,6 +1230,25 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--frames") && value) { frame_limit = strtoull(value, NULL, 10); i++; }
         else if (!strcmp(a, "--load-address") && value) { base = (uint32_t)strtoul(value, NULL, 0); i++; }
         else if (!strcmp(a, "--states") && value) { state_folder = value; i++; }
+        else if (!strcmp(a, "--host") && value) {
+            char *end;
+            unsigned long port = strtoul(value, &end, 10);
+            if (!*value || *end || port > 65535) return usage(argv[0]);
+            hosting = 1;
+            host_port = (unsigned)port;
+            i++;
+        }
+        else if (!strcmp(a, "--join") && value) { join = value; i++; }
+        else if (!strcmp(a, "--online-players") && value) {
+            online_players = (unsigned)strtoul(value, NULL, 10);
+            if (online_players < 2 || online_players > KR_NET_PORTS) return usage(argv[0]);
+            i++;
+        }
+        else if (!strcmp(a, "--input-delay") && value) {
+            input_delay = (unsigned)strtoul(value, NULL, 10);
+            if (input_delay < 1 || input_delay > 30) return usage(argv[0]);
+            i++;
+        }
         else if (!strcmp(a, "--load-state") && value) { start_state = value; i++; }
         else if (!strcmp(a, "--save-state") && value) {
             char *end;
@@ -1129,7 +1276,12 @@ int main(int argc, char **argv) {
         kr_input_print(stdout);
         return 0;
     }
-    if (!boot || scale < 1 || scale > 8) return usage(argv[0]);
+    if (!boot || scale < 1 || scale > 8 || (hosting && join)) return usage(argv[0]);
+    if ((hosting || join) && (memory || start_state)) {
+        fprintf(stderr, "katana-recomp: online play takes no memory units and no state to start from: every "
+                        "machine has to start the same\n");
+        return 2;
+    }
     log_input = getenv("KR_LOG_INPUT") != NULL;
     staged = getenv("KR_PLAY_INPUT");
     players = kr_input_players();
@@ -1196,13 +1348,20 @@ int main(int argc, char **argv) {
         return 1;
     }
     kr_safe_points(on_safe_point, NULL);
-    for (int port = 1; port < players; port++) kr_maple_connect((unsigned)port, 1);
+    if ((hosting || join) && !go_online(hosting, host_port, online_players, input_delay, join)) {
+        if (net) kr_net_close(net);
+        net = NULL;
+        SDL_Quit();
+        return 3;
+    }
+    unsigned connected = net ? kr_net_players(net) : (unsigned)players;   /* online: one controller each */
+    for (unsigned port = 1; port < connected; port++) kr_maple_connect(port, 1);
     if (memory) {
         SDL_CreateDirectory(memory);            /* if it is not there yet */
         if (kr_maple_memory_folder(memory) < 0)
             fprintf(stderr, "katana-recomp: playing without a memory unit: %s cannot be used\n", memory);
     }
-    if (players > 1) {
+    if (!net && players > 1) {
         static const char *const ports[] = {"", "A and B", "A, B and C", "A to D"};
         fprintf(stderr, "katana-recomp: %d controllers, in ports %s; the keyboard and mouse drive port %c\n",
                 players, ports[players - 1], 'A' + kr_input_keyboard_port());

@@ -94,7 +94,7 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
 
     (work / "objects.rsp").write_text("".join(src.stem + ".o\n" for src in sources), encoding="utf-8")
     exe = output_dir / ("kr_play.exe" if windows else "kr_play")
-    run([cc, "@objects.rsp", *libs, *([] if windows else ["-lm"]), "-o", exe], 120)
+    run([cc, "@objects.rsp", *libs, *(["-lws2_32"] if windows else ["-lm"]), "-o", exe], 120)   # online play: sockets
     if dll and dll.is_file():
         shutil.copy2(dll, output_dir / dll.name)
     return exe

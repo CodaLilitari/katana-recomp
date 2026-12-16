@@ -339,6 +339,7 @@ static void start(kr_ctx *c) {
 again:
     if (c->r[8] % 3256u == 0) kr_write32(c, 0x005F8014u, 1);
     if (c->r[8] == 5000u && getenv("AFTERGLOW_READ_BACK")) read_back(c, getenv("AFTERGLOW_READ_BACK"));
+    if (c->r[8] == 20000u && getenv("AFTERGLOW_DIFFER")) kr_write32(c, 0x8C200000u, 1);   /* a machine that differs */
     c->r[8]++;
     KR_POLL_AT(1024, AGAIN);
     goto again;
