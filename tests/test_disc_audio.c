@@ -148,9 +148,22 @@ static void test_reset_and_long_intervals(kr_ctx *c) {
     assert(command(c, 20, 4, 4, 15) == 2);
     kr_cycles = UINT64_MAX - SECOND;
     expect_state(c, 3, 0x11);
+    /* -1 (0xFFFFFFFF) is also indefinite repeat (as passed by Shinobi gdFsDaPlay). */
+    kr_cycles = 0;
+    assert(command(c, 20, 4, 4, UINT32_MAX) == 2);
+    kr_cycles = 100 * SECOND;
+    expect_state(c, 3, 0x11);
     assert(command(c, 20, 2, 3, 0) == 2);
     kr_cycles = UINT64_MAX;
     expect_state(c, 1, 0x13);
+}
+
+static void test_firmware_version(kr_ctx *c) {
+    memset(kr_ram + (Q & 0xFFFFFFu), 0xA5, 32);
+    assert(command(c, 40, Q, 0, 0) == 2);
+    assert(strcmp((const char *)(kr_ram + (Q & 0xFFFFFFu)), "GDC Version 1.00 1998-09-25") == 0);
+    assert(kr_read8(c, Q + 28) == 0xA5);
+    assert(command(c, 40, 0x00100000u, 0, 0) == UINT32_MAX);
 }
 
 /* What the drive plays reaches the mixer, sample for sample. tools/test_runtime.py writes
@@ -272,6 +285,7 @@ int main(void) {
     test_rejections(&c);
     test_reopen(&c);
     test_reset_and_long_intervals(&c);
+    test_firmware_version(&c);
     puts("CDDA transport tests passed");
     return 0;
 }

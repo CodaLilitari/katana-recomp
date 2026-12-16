@@ -279,6 +279,7 @@ enum {
     CMD_PIOREAD = 16, CMD_DMAREAD = 17, CMD_GETTOC = 18, CMD_GETTOC2 = 19,
     CMD_PLAY = 20, CMD_PLAY2 = 21, CMD_PAUSE = 22, CMD_RELEASE = 23, CMD_INIT = 24,
     CMD_SEEK = 27, CMD_STOP = 33, CMD_GETSCD = 34, CMD_GETSES = 35,
+    CMD_GETVER = 40,
 };
 
 static struct request { uint32_t id; int32_t result; uint32_t status[4]; } active;
@@ -773,6 +774,9 @@ static void audio_update(void) {
 }
 
 static int32_t play_tracks(uint32_t first, uint32_t last, uint32_t repeat) {
+    /* Shinobi gdFsDaPlay passes -1 (0xFFFFFFFF) for indefinite repeat in some
+     * titles (observed in Mortal Kombat Gold at 0x8C05FD30 -> 0x8C043208). */
+    if (repeat == 0xFFFFFFFFu) repeat = 15u;
     if (!first || last > 99 || last < first || repeat > 15) return FAILED;
     uint32_t start = 0, end = 0;
     for (uint32_t n = first; n <= last; n++) {
@@ -941,6 +945,18 @@ static int32_t run_command(kr_ctx *c, uint32_t cmd, uint32_t params, uint32_t st
     case CMD_SEEK:
         audio_clear();
         return COMPLETED;
+    case CMD_GETVER: {
+        /* GDC firmware version string (28 bytes with NUL). Shinobi gdFsInit
+         * parses digits at offsets 12, 14 and 15 into (M<<16)|(m1<<8)|m2 and
+         * enables GDC >= 1.01 Q-channel subcode polling when >= 0x00010001.
+         * Report 1.00 while CMD_GETSCD models only byte 1 (audio state). */
+        if (!params) return FAILED;
+        uint32_t buf = rd(c, params);
+        static const char version[] = "GDC Version 1.00 1998-09-25";
+        if (!kr_is_ram(buf) || (buf & 0x00FFFFFFu) + sizeof version > (16u << 20)) return FAILED;
+        for (uint32_t i = 0; i < sizeof version; i++) kr_write8(c, buf + i, (uint8_t)version[i]);
+        return COMPLETED;
+    }
     }
     fprintf(stderr, "katana-recomp: gdrom command %u not implemented (params %08x)\n", cmd, params);
     return FAILED;

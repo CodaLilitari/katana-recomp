@@ -175,6 +175,9 @@ static void test_sound_response_line(kr_ctx *c) {
     kr_write32(c, ack, 0x20);
     assert(!kr_read32(c, external) && !kr_read32(c, pending));
     assert(!(kr_read32(c, SB_ISTNRM) & (1u << 30)));
+    /* AICA DSP MPRO zero-init writes are silently accepted. */
+    for (uint32_t a = 0xA0703400u; a < 0xA0703C00u; a += 4u)
+        kr_write32(c, a, 0);
 }
 
 /* A list as Katana's peripheral library builds it once a memory unit is in port A: the

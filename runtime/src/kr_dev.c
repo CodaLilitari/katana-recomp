@@ -88,6 +88,8 @@ uint32_t kr_vram64_to_32(uint32_t off);
 #define AICA_MCIPD 0x007028B8u
 #define AICA_MCIRE 0x007028BCu
 #define AICA_ARM_CONTROL 0x00702C00u
+#define AICA_DSP_MPRO_START 0x00703400u
+#define AICA_DSP_MPRO_END 0x00703C00u
 #define LINES 525u
 #define CYCLES_PER_FRAME KR_FRAME_CYCLES
 #define CYCLES_PER_LINE (CYCLES_PER_FRAME / LINES)
@@ -837,6 +839,9 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
         sync_sound_irq();
         return 1;
     }
+    /* AICA DSP microprogram RAM (MPRO, 128 x 128-bit words): acSystemInit and
+     * acSystemShutdown zero this range on startup/teardown; DSP is unmodelled. */
+    if (p >= AICA_DSP_MPRO_START && p < AICA_DSP_MPRO_END) return 1;
     if (p >= 0x00800000u && p < 0x00A00000u &&
         kr_aica_write(p - 0x00800000u, size, v)) return 1;
     if (size != 4) return 0;

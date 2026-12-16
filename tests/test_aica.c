@@ -244,9 +244,9 @@ static void boot_audio64(void) {
 static void send_packet(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3);
 
 /* AUDIO64 1.80c.2 (Mortal Kombat Gold) publishes the same first-free word
- * as 1.90h.2 but keeps its response ring at 0x14A8 and its playback
- * positions at 0x14F0. Recognition publishes the workspace and clears the
- * positions; markers then land in the 1.80c.2 response ring. */
+ * as 1.90h.2, keeps its response ring at 0x14A8 and playback positions at
+ * 0x14F0, and clears dirty sound RAM (such as MANATEE.DRV's "SEGA" fill)
+ * from the request ring and doorbell on reset release. */
 static void test_audio64_180c_layout(void) {
     fresh_ram(0);
     kr_cycles = 0;
@@ -257,9 +257,11 @@ static void test_audio64_180c_layout(void) {
     put32(IF_RESPONSE, 0x14A8u);
     put32(IF_POSITIONS, 0x14F0u);
     memset(ram + 0x14F0u, 0xA5, 256);
+    memset(ram + 0xB200u, 'S', 32 * ENTRY_SIZE + 4);
     kr_aica_control_write(0);
     assert(get32(IF_FIRST_FREE) == 0x30040u);
     for (unsigned i = 0; i < 64; i++) assert(get32(0x14F0u + i * 4u) == 0);
+    for (unsigned i = 0; i < 32 * ENTRY_SIZE + 4; i++) assert(ram[0xB200u + i] == 0);
 
     /* Gold's host writes 0xFF in request byte 1; the driver dispatches on
      * byte 0 alone, so these must still open, key on and arm channel 12. */
@@ -278,14 +280,27 @@ static void test_audio64_180c_layout(void) {
     assert(kr_aica_pending() == 0x20);
 }
 
-/* Gold's CRI host reads stream positions from the 1.80c.2 voice structs
- * (area 0x13600, structs at +0x400, 64 bytes each, position
- * at +24 in each 32-byte half), not from the positions buffer. Recognition
- * clears those fields and reads in the struct range publish the same
- * position as the buffer; other struct bytes stay the driver's. The
- * 1.90h.2 layout does not enable this. */
-static void test_audio64_180c_voice_structs(void) {
-    const uint32_t structs = 0x13600u + 0x400u;
+/* Forward declarations for mixer-sink tests below. */
+static void hear(const int16_t *frames, unsigned count, void *user);
+static void listen(unsigned samples);
+static int16_t heard[2 * 2048];
+static unsigned heard_frames;
+
+/* Dummy CD-DA source for verifying 0x3E CD send defaults. */
+static unsigned cd_tone(int16_t *frames, unsigned count, void *user) {
+    (void)user;
+    for (unsigned i = 0; i < count; i++) {
+        frames[2u * i] = 0x1000;
+        frames[2u * i + 1u] = 0x0800;
+    }
+    return count;
+}
+
+/* In AUDIO64 1.80c.2, 0xAD carries 4-bit direct send (DISDL) in byte 3 and
+ * ignores byte 10 (which Gold leaves zero); 0x96 sets DISDL, 0x95 sets DSP
+ * effect send only without muting the direct output, and 0x3E enables CD-DA
+ * direct sends at full level (15, 15). */
+static void test_audio64_180c_mixer_send(void) {
     fresh_ram(0);
     kr_cycles = 0;
     producer = 0;
@@ -294,37 +309,104 @@ static void test_audio64_180c_voice_structs(void) {
     put32(IF_REQUEST, 0xB200u);
     put32(IF_RESPONSE, 0x14A8u);
     put32(IF_POSITIONS, 0x14F0u);
-    memset(ram + structs, 0xA5, 64u * 64u);
     kr_aica_control_write(0);
-    assert(get32(IF_FIRST_FREE) == 0x30040u);
+    kr_mixer_set_sink(hear, NULL);
+    kr_mixer_cd(cd_tone, NULL);
+    send_packet(0x0000FF3Eu, 0, 0, 0);
+    listen(2);
+    /* 0x3E pan is 0x0F (right) for ch0 and 0x1F (left) for ch1, both full send. */
+    assert(heard[0] == 0x0800 && heard[1] == 0x1000);
+    kr_mixer_cd(NULL, NULL);
     for (unsigned i = 0; i < 64; i++) {
-        assert(get32(structs + i * 64u + 24u) == 0);
-        assert(get32(structs + i * 64u + 56u) == 0);
+        ram[0x40000u + 2u * i] = 0x00;
+        ram[0x40001u + 2u * i] = 0x20;
     }
-    assert(get32(structs + 12 * 64u) == 0xA5A5A5A5u);
+    send_packet(0x0003FF90u, 0x00040000u, 128, 0);
+    /* 0xAD with byte 3 = 15 (full DISDL), byte 4 = 16 (center), byte 10 = 0. */
+    send_packet(0x0F03FFADu, 0x00000010u, 0x00000000u, 0);
+    listen(4);
+    assert(heard_frames == 4 && heard[0] == 0x2000 && heard[1] == 0x2000);
+    /* 0x95 (DSP effect send only in 1.80c.2) must not mute direct send. */
+    send_packet(0x0003FF95u, 0, 0, 0);
+    listen(2);
+    assert(heard[0] == 0x2000 && heard[1] == 0x2000);
+    /* 0x96 with byte 3 = 14 drops direct send by one 3 dB step (~0.708). */
+    send_packet(0x0E03FF96u, 0, 0, 0);
+    listen(2);
+    assert(heard[0] > 5780 && heard[0] < 5820 && heard[1] == heard[0]);
+    kr_mixer_set_sink(NULL, NULL);
+}
 
-    send_packet(0x000CFF90u, 0x8B820u, 0x1000u, 0x00007803u);
-    send_packet(0x00FFFF9Cu, 0, 0x1000, 0);
-    kr_cycles = (KR_CPU_HZ * 4096u - 1u) / 22050u;
-    kr_aica_before_read(structs + 12 * 64u + 24u, 4);
-    kr_aica_before_read(0x14F0u + 12 * 4u, 4);
-    assert(get32(structs + 12 * 64u + 24u) == 4095);
-    assert(get32(structs + 12 * 64u + 56u) == 4095);
-    assert(get32(structs + 12 * 64u + 24u) == get32(0x14F0u + 12 * 4u));
-    assert(get32(structs + 13 * 64u + 24u) == 0);
+/* MANATEE.DRV (1999.03.18): reset release zeroes 0x13000..0x17FFF, sets
+ * 0x13474 = 0xFF, 0x13408 = 0x18000 and 0xF8 = "SEGA". Byte writes to
+ * doorbell 0x13400 drain the 32-slot ring at 0x13200; PCM streams read
+ * their ring buffers from 0x14180 + bank*8, publish status/loops/total/pos
+ * in samples at 0x13A00 + ch*32, and mix through kr_mixer. */
+static void test_manatee_pcm_stream(void) {
+    fresh_ram(0x53);
+    kr_cycles = 0;
+    kr_aica_control_write(1);
+    put32(0xC4u, 0x13600u);
+    put32(IF_DOORBELL, 0x13400u);
+    put32(IF_REQUEST, 0x13200u);
+    put32(IF_FIRST_FREE, 0);
+    kr_aica_control_write(0);
+    assert(ram[0x13400u] == 0 && ram[0x13474u] == 0xFFu);
+    assert(get32(0x13408u) == 0x18000u);
+    assert(get32(0xF8u) == 0x41474553u);
+    assert(get32(0x13A00u + 24u) == 0);
 
-    /* Gold's host rewrites interface header words after the load, which
-     * invalidates the transport; the recognized struct area must survive
-     * that (the voices themselves are reset, so the position restarts). */
-    assert(kr_aica_write(IF_DOORBELL, 4, 0xB400u) == 0);
-    put32(structs + 12 * 64u + 24u, 0xA5A5A5A5u);
-    kr_aica_before_read(structs + 12 * 64u + 24u, 4);
-    assert(get32(structs + 12 * 64u + 24u) == 0);
+    /* Populate banks 0x0E (right, +0x1000) and 0x0F (left, +0x2000), 64 PCM16 samples each. */
+    put32(0x14180u + 0x0Fu * 8u, 0x40000u);
+    put32(0x14180u + 0x0Fu * 8u + 4u, 128u);
+    put32(0x14180u + 0x0Eu * 8u, 0x40100u);
+    put32(0x14180u + 0x0Eu * 8u + 4u, 128u);
+    for (unsigned i = 0; i < 64; i++) {
+        ram[0x40000u + 2u * i] = 0x00;
+        ram[0x40001u + 2u * i] = 0x20;
+        ram[0x40100u + 2u * i] = 0x00;
+        ram[0x40101u + 2u * i] = 0x10;
+    }
 
+    kr_mixer_set_sink(hear, NULL);
+    /* Slot 0: 0x2E reset; 1-2: 0x25 full vol L/R; 3-4: 0x26 stereo pan; 5: 0x21 stereo PCM16 start. */
+    put32(0x13200u + 0 * 16u, 0x0000002Eu);
+    put32(0x13200u + 1 * 16u, 0xFF200025u);
+    put32(0x13200u + 2 * 16u, 0xFF100025u);
+    put32(0x13200u + 2 * 16u + 4u, 0xFF000000u);
+    put32(0x13200u + 3 * 16u, 0x80200026u);
+    put32(0x13200u + 4 * 16u, 0x00100026u);
+    put32(0x13200u + 4 * 16u + 4u, 0x80000000u);
+    put32(0x13200u + 5 * 16u, 0x00800021u);
+    put32(0x13200u + 5 * 16u + 4u, 0x0F000000u);
+    put32(0x13200u + 5 * 16u + 8u, 0x0000000Eu);
+    assert(kr_aica_write(0x13400u, 1, 1) == 1);
+    assert(ram[0x13400u] == 0);
+    for (unsigned i = 0; i < 6; i++) assert(ram[0x13200u + i * 16u] == 0);
+    assert(ram[0x13A00u] == 1 && ram[0x13A20u] == 1);
+
+    listen(100);                                      /* 100 samples = 1 wrap + 36 */
+    assert(heard_frames == 100 && heard[0] == 0x2000 && heard[1] == 0x1000);
+    kr_aica_before_read(0x13A00u + 24u, 4);
+    kr_aica_before_read(0x13A20u + 24u, 4);
+    assert(get32(0x13A00u + 12u) == 1u);
+    assert(get32(0x13A00u + 20u) == 100u);
+    assert(get32(0x13A00u + 24u) == 36u);
+    assert(get32(0x13A20u + 24u) == 36u);
+
+    /* Stop port 0 via 0x22. */
+    put32(0x13200u, 0x00000022u);
+    assert(kr_aica_write(0x13400u, 1, 1) == 1);
+    assert(ram[0x13A00u] == 0 && ram[0x13A20u] == 0);
+    listen(200);
+    assert(!kr_mixer_playing(0) && !kr_mixer_playing(1) && heard[2 * 199] == 0);
+    kr_mixer_set_sink(NULL, NULL);
+
+    /* AUDIO64 1.90h.2 does not touch Manatee's 0x13A00 voice structs. */
     boot_audio64();
-    memset(ram + structs, 0xA5, 64u * 64u);
-    kr_aica_before_read(structs + 12 * 64u + 24u, 4);
-    assert(get32(structs + 12 * 64u + 24u) == 0xA5A5A5A5u);
+    memset(ram + 0x13A00u, 0xA5, 64u);
+    kr_aica_before_read(0x13A00u + 24u, 4);
+    assert(get32(0x13A00u + 24u) == 0xA5A5A5A5u);
 }
 
 static void send_packet(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
@@ -745,7 +827,8 @@ int main(void) {
     test_same_address_driver_reload_reinitialises_ring();
     test_reset_and_workspace();
     test_audio64_180c_layout();
-    test_audio64_180c_voice_structs();
+    test_audio64_180c_mixer_send();
+    test_manatee_pcm_stream();
     test_stereo_cursor();
     test_pitch_and_loop();
     test_invalid_channels_and_spans();

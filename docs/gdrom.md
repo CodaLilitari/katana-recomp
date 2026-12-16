@@ -19,7 +19,7 @@ Set `KR_LOG_GDROM=1` to trace submissions, declined commands and reads. [The dis
 
 ## Track clock
 
-Command 20 starts the inclusive range of audio tracks supplied by the guest. A request must stay in one density area and name contiguous tracks in the mounted map. Gaps, data tracks and invalid repeat counts fail without restarting the previous track. The runtime treats 0 as one pass, 1 through 14 as additional passes and 15 as indefinite. The [command list](https://kos-docs.dreamcast.wiki/group__gdrom__syscalls.html) and [track and subcode fields](https://kos-docs.dreamcast.wiki/syscalls_8h_source.html) give the interface. Finite repeat semantics and treatment of pregaps need comparison with a physical drive.
+Command 20 starts the inclusive range of audio tracks supplied by the guest. A request must stay in one density area and name contiguous tracks in the mounted map. Gaps, data tracks and invalid repeat counts fail without restarting the previous track. The runtime treats 0 as one pass, 1 through 14 as additional passes and 15 (or `0xFFFFFFFF` / `-1`, as passed by Shinobi `gdFsDaPlay` in Mortal Kombat Gold) as indefinite. The [command list](https://kos-docs.dreamcast.wiki/group__gdrom__syscalls.html) and [track and subcode fields](https://kos-docs.dreamcast.wiki/syscalls_8h_source.html) give the interface. Finite repeat semantics and treatment of pregaps need comparison with a physical drive.
 
 Elapsed virtual CPU cycles determine the position at [75 frames per second](https://www.13thmonkey.org/documentation/SCSI/mmc5r04.pdf#page=98). Polling never advances the clock. Command 22 freezes the elapsed cycle count, including fractions of a sector. Command 23 resumes a paused track. A new valid play request replaces the old one. Stop, seek, initialization and reset clear the transport. Aborting a request discards the result only.
 
@@ -32,7 +32,7 @@ The same clock positions the samples. When the [mixer](aica.md#the-mixer) is on 
 | Paused | 1 | `0x12` |
 | Finished | 1 | `0x13` |
 
-The drive returns its previous idle value of 1 outside active playback. Only the audio state is modeled in the 14-byte response. The other bytes are zero. Track, index and time fields, play by sector (21) and firmware version (40) remain open. The [transport tests](../tests/test_disc_audio.c) check both polling interfaces at exact boundaries, including a one-sector track and pause across a fractional sector.
+The drive returns its previous idle value of 1 outside active playback. Only the audio state is modeled in the 14-byte response. The other bytes are zero. Command 40 (`CMD_GETVER`) writes the 28-byte version string `"GDC Version 1.00 1998-09-25"` (NUL-terminated) to `params[0]`; reporting 1.00 matches the status-only `CMD_GETSCD` model (Shinobi `gdFsInit` enables GDC ≥ 1.01 Q-channel track/FAD polling when the parsed version is `>= 0x00010001`). Track, index and time fields and play by sector (21) remain open. The [transport tests](../tests/test_disc_audio.c) check both polling interfaces at exact boundaries, including a one-sector track, pause across a fractional sector, `repeat = 0xFFFFFFFF` and command 40.
 
 ## Mounting a track map
 

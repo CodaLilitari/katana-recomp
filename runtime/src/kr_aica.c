@@ -13,13 +13,24 @@
 #include <string.h>
 
 #define AICA_RAM_SIZE       (2u << 20)
+#define IF_VOICE_AREA       0xC4u
 #define IF_DOORBELL         0xC8u
 #define IF_REQUEST_RING     0xD0u
 #define IF_RESPONSE         0xE4u
 #define IF_POSITIONS        0xE8u
 #define IF_FIRST_FREE       0xECu
 #define IF_END              0xF0u
+#define IF_MANATEE_READY    0xF8u
 #define CHANNELS            64u
+#define MANATEE_CHANNELS    16u
+#define MANATEE_VOICE_AREA  0x13600u
+#define MANATEE_DOORBELL    0x13400u
+#define MANATEE_RING        0x13200u
+#define MANATEE_STRUCTS     0x13A00u
+#define MANATEE_BANK_TABLE  0x14180u
+#define MANATEE_WORK_START  0x13000u
+#define MANATEE_WORK_SIZE   0x5000u
+#define MANATEE_SEGA        0x41474553u
 #define RESPONSE_BYTES      64u
 #define SOUND_IRQ           0x20u
 #define RING_ENTRIES        32u
@@ -31,7 +42,7 @@
 typedef struct {
     uint64_t tick;
     uint32_t position, phase, step;
-    uint32_t length, start, end, marker;
+    uint32_t length, start, end, marker, loops;
     int loop, playing;
 } voice;
 
@@ -50,8 +61,14 @@ static struct sound_interface {
     unsigned unknown_diagnostics;
     int interface_valid;
     int clear_on_doorbell;
+    int is_180c;
+    int is_manatee;
     uint8_t cd_volume[2];
     uint8_t cd_pan[2];
+    uint8_t manatee_vol[MANATEE_CHANNELS];
+    uint8_t manatee_pan[MANATEE_CHANNELS];
+    uint8_t manatee_base_pan[MANATEE_CHANNELS];
+    uint8_t manatee_atten[MANATEE_CHANNELS];
 } aica;
 
 static int log_requests;
@@ -126,7 +143,10 @@ static void advance(voice *v) {
     }
     if (next >= v->end) {
         if (v->loop) {
-            next = v->start + (next - v->end) % (v->end - v->start);
+            uint64_t span = v->end - v->start;
+            uint64_t over = next - v->end;
+            v->loops += (uint32_t)(over / span + 1u);
+            next = v->start + over % span;
         } else {
             next = v->end;
             v->playing = 0;
@@ -135,32 +155,35 @@ static void advance(voice *v) {
     v->position = (uint32_t)next;
 }
 
-/* Voice structs (AUDIO64 1.80c.2): the driver keeps one 64-byte struct per
- * voice past a 0x400-byte area header, and a host reads the playback
- * position at +24 in each 32-byte half. Mortal Kombat Gold's CRI host reads
- * positions there rather than from the positions buffer above: for this
- * driver version it addresses area 0x13600 (measured in its stream object)
- * as area+0x400+voice*64+half*32+24. Publish there too, or the host reads
- * the uploaded driver's static bytes as a position. */
-#define VOICE_STRUCT_SKIP   0x400u
-#define VOICE_STRUCT_SIZE   64u
-#define VOICE_STRUCT_POS    24u
+/* Manatee (MANATEE.DRV 1999.03.18) voice status structs: sixteen 32-byte
+ * entries (8 stereo ports, left then right) starting at 0x13A00
+ * (area 0x13600 + 0x400). Measured at driver 0x65D8-0x6684:
+ *   +0x00 (byte): status (bit 0 = playing)
+ *   +0x0C (u32):  ring-buffer loop count
+ *   +0x14 (u32):  total samples played (loops * length + position)
+ *   +0x18 (u32):  current sample index within ring buffer */
+#define MANATEE_STRUCT_SIZE 32u
+
+static void publish_manatee_voice(unsigned ch) {
+    voice *v = &aica.voices[ch];
+    uint32_t base = MANATEE_STRUCTS + ch * MANATEE_STRUCT_SIZE;
+    aica.ram[base] = v->playing ? 1u : 0u;
+    wrote(aica.ram + base, 1);
+    if (v->playing) {
+        store32(aica.ram + base + 12u, v->loops);
+        store32(aica.ram + base + 20u, v->loops * v->length + v->position);
+        store32(aica.ram + base + 24u, v->position);
+    }
+}
 
 void kr_aica_before_read(uint32_t off, uint32_t size) {
-    /* The recognized layout survives interface invalidation: Gold's host
-     * rewrites interface header words right after the driver loads, which
-     * invalidates the transport, but the driver (and its struct area) has
-     * not changed. Publish still reseeds the fields on each load. */
-    uint32_t structs = aica.voice_area ? aica.voice_area + VOICE_STRUCT_SKIP : 0;
-    if (structs && !aica.reset && size && size <= 4u &&
-        off >= structs && off < structs + CHANNELS * VOICE_STRUCT_SIZE) {
-        unsigned channel = (off - structs) / VOICE_STRUCT_SIZE;
-        voice *v = &aica.voices[channel];
-        advance(v);
-        store32(aica.ram + structs + channel * VOICE_STRUCT_SIZE +
-                VOICE_STRUCT_POS, v->position);
-        store32(aica.ram + structs + channel * VOICE_STRUCT_SIZE +
-                VOICE_STRUCT_POS + 32u, v->position);
+    if (aica.is_manatee && !aica.reset && size && size <= 4u &&
+        off >= MANATEE_STRUCTS &&
+        off < MANATEE_STRUCTS + MANATEE_CHANNELS * MANATEE_STRUCT_SIZE) {
+        unsigned ch = (off - MANATEE_STRUCTS) / MANATEE_STRUCT_SIZE;
+        advance(&aica.voices[ch]);
+        publish_manatee_voice(ch);
+        return;
     }
     if (!aica.positions || off < aica.positions ||
         off >= aica.positions + CHANNELS * 4u || !size || size > 4u) return;
@@ -207,8 +230,11 @@ static void invalidate_interface(void) {
     aica.pending = 0;
     aica.armed = aica.ready = 0;
     aica.positions = 0;
+    aica.voice_area = 0;
     aica.interface_valid = 0;
     aica.clear_on_doorbell = 1;
+    aica.is_180c = 0;
+    aica.is_manatee = 0;
     memset(aica.voices, 0, sizeof aica.voices);
 }
 
@@ -225,53 +251,77 @@ uint32_t kr_aica_control_read(void) {
  *   AUDIO64 1.80c.2 (20,732 bytes): response 0x14A8, positions 0x14F0
  *
  * Both publish 0x30040 (1.80c.2: stores of the literal at driver
- * 0x144-0x154, to 0xEC and its own 0xB408).
+ * 0x144-0x154, to 0xEC and its own 0xB408) and drain the request ring on
+ * startup so reloading over dirty sound RAM (such as after MANATEE.DRV's
+ * sdMemClear "SEGA" fill) leaves every slot free.
  * Do not assume other drivers share a table or allocation boundary. */
-static const struct { uint32_t response, positions, first_free;
-                      uint32_t voice_area; }
+static const struct { uint32_t response, positions, first_free; }
     audio64_layouts[] = {
-        { 0xBECu,  0xC34u,  0x30040u, 0 },
-        { 0x14A8u, 0x14F0u, 0x30040u, 0x13600u },
+        { 0xBECu,  0xC34u,  0x30040u },
+        { 0x14A8u, 0x14F0u, 0x30040u },
     };
 
 void kr_aica_control_write(uint32_t value) {
     unsigned was_reset = aica.reset;
     aica.reset = value & 1u;
     if (aica.reset) {
+        if (kr_mixer_active()) {
+            kr_mixer_render(audio_tick());
+            for (unsigned i = 0; i < CHANNELS; i++) {
+                if (kr_mixer_playing(i)) kr_mixer_key_off(i);
+                kr_mixer_close(i);
+            }
+        }
         invalidate_interface();
         return;
     }
     if (!was_reset || !aica.ram) return;
     uint8_t *ram = aica.ram;
+    /* MANATEE.DRV (1999.03.18, 33,536-byte ARM binary): header at 0xC4..0xD0
+     * places its status block at 0x13600, doorbell at 0x13400, ring at 0x13200
+     * and leaves 0xEC zero. On release (driver 0x043C and 0x0170-0x0184) it
+     * zeroes 0x13000..0x17FFF, sets 0x13474 = 0xFF, 0x13408 = 0x18000 and
+     * writes "SEGA" to 0x00F8. */
+    if (load32(ram + IF_VOICE_AREA) == MANATEE_VOICE_AREA &&
+        load32(ram + IF_DOORBELL) == MANATEE_DOORBELL &&
+        load32(ram + IF_REQUEST_RING) == MANATEE_RING &&
+        load32(ram + IF_FIRST_FREE) == 0) {
+        memset(ram + MANATEE_WORK_START, 0, MANATEE_WORK_SIZE);
+        wrote(ram + MANATEE_WORK_START, MANATEE_WORK_SIZE);
+        ram[0x13474u] = 0xFFu;
+        wrote(ram + 0x13474u, 1);
+        store32(ram + 0x13408u, 0x18000u);
+        store32(ram + IF_MANATEE_READY, MANATEE_SEGA);
+        aica.is_manatee = 1;
+        aica.doorbell = MANATEE_DOORBELL;
+        aica.ring = MANATEE_RING;
+        aica.voice_area = MANATEE_VOICE_AREA;
+        aica.interface_valid = 1;
+        memset(aica.manatee_vol, 0x80, sizeof aica.manatee_vol);
+        memset(aica.manatee_pan, 0x80, sizeof aica.manatee_pan);
+        memset(aica.manatee_base_pan, 0, sizeof aica.manatee_base_pan);
+        memset(aica.manatee_atten, 0, sizeof aica.manatee_atten);
+        return;
+    }
     if (load32(ram + IF_DOORBELL) != 0xB400u ||
         load32(ram + IF_REQUEST_RING) != 0xB200u ||
         load32(ram + IF_FIRST_FREE) != 0) return;
-    uint32_t first_free = 0, voice_area = 0;
+    uint32_t first_free = 0;
     for (unsigned i = 0; i < sizeof audio64_layouts / sizeof *audio64_layouts; i++)
         if (load32(ram + IF_RESPONSE) == audio64_layouts[i].response &&
             load32(ram + IF_POSITIONS) == audio64_layouts[i].positions) {
             first_free = audio64_layouts[i].first_free;
-            voice_area = audio64_layouts[i].voice_area;
         }
     if (!first_free) return;
     store32(ram + IF_FIRST_FREE, first_free);
     aica.responses = load32(ram + IF_RESPONSE);
     aica.positions = load32(ram + IF_POSITIONS);
+    aica.is_180c = aica.responses == 0x14A8u;
     memset(ram + aica.positions, 0, CHANNELS * 4u);
     wrote(ram + aica.positions, CHANNELS * 4u);
-    aica.voice_area = voice_area;
-    if (voice_area) {
-        uint32_t structs = voice_area + VOICE_STRUCT_SKIP;
-        if (structs >= IF_END && (structs & 3u) == 0 &&
-            structs <= AICA_RAM_SIZE - CHANNELS * VOICE_STRUCT_SIZE) {
-            for (unsigned i = 0; i < CHANNELS; i++) {
-                store32(ram + structs + i * VOICE_STRUCT_SIZE +
-                        VOICE_STRUCT_POS, 0);
-                store32(ram + structs + i * VOICE_STRUCT_SIZE +
-                        VOICE_STRUCT_POS + 32u, 0);
-            }
-        } else aica.voice_area = 0;
-    }
+    memset(ram + 0xB200u, 0, RING_SIZE);
+    wrote(ram + 0xB200u, RING_SIZE);
+    store32(ram + 0xB400u, 0);
 }
 
 static void open_voice(voice *v, const uint8_t *packet) {
@@ -384,7 +434,16 @@ static void mix_request(uint16_t command, const uint8_t packet[RING_ENTRY_SIZE])
     switch (command) {
     case 0x35: kr_mixer_cd_send((packet[2] & 0x7Fu) >> 3, (packet[3] & 0x7Fu) >> 3); break;
     case 0x36: kr_mixer_cd_pan(driver_cd_pan(packet[2]), driver_cd_pan(packet[3])); break;
-    case 0x3E: mix_cd_defaults(); break;
+    case 0x3E:
+        /* AUDIO64 1.80c.2 (0x3D00) writes 0x1F0F/0x1F1F (direct send 15,15);
+         * 1.90h.2 (0x3454) leaves both sends off (0,0) until 0x35 arrives. */
+        if (aica.is_180c) {
+            kr_mixer_cd_send(15, 15);
+            kr_mixer_cd_pan(0x0F, 0x1F);
+        } else {
+            mix_cd_defaults();
+        }
+        break;
     case 0x90:
         kr_mixer_open(channel, sound_offset(load32(packet + 4)), load32(packet + 8), packet[12],
                       (unsigned)packet[13] << 8 | packet[14]);
@@ -392,7 +451,12 @@ static void mix_request(uint16_t command, const uint8_t packet[RING_ENTRY_SIZE])
     case 0x91: kr_mixer_close(channel); break;
     case 0x30: kr_mixer_loop_points(channel, load32(packet + 4) & 0xFFFFu, load32(packet + 8) & 0xFFFFu); break;
     case 0x94: kr_mixer_key_off(channel); break;
-    case 0x96: kr_mixer_level(channel, packet[3]); break;
+    case 0x96:
+        /* AUDIO64 1.80c.2 (0x4720) writes 4-bit direct send (DISDL), leaving
+         * TL at 0; 1.90h.2 (0x4078) writes 8-bit TL attenuation. */
+        if (aica.is_180c) kr_mixer_send(channel, packet[3] & 15u);
+        else kr_mixer_level(channel, packet[3]);
+        break;
     case 0x97: kr_mixer_pan(channel, driver_pan(packet[3])); break;
     case 0xAC: kr_mixer_pitch(channel, load32(packet + 8), load32(packet + 4)); break;
     case 0x93: {                       /* play one channel */
@@ -401,12 +465,22 @@ static void mix_request(uint16_t command, const uint8_t packet[RING_ENTRY_SIZE])
         kr_mixer_key_on(channel, load32(packet + 8) & 1u);
         break;
     }
-    case 0x95: kr_mixer_send(channel, packet[5]); break;    /* the direct send; bytes 3 and 4 feed an effect bus that is not modelled */
-    case 0xAD: {                       /* level, pan, send, loop points and key-on in one request */
+    case 0x95:
+        /* 1.80c.2 (0x46D0) writes DSP effect send only (unmodelled); 1.90h.2
+         * (0x4010) carries direct send in byte 5. */
+        if (!aica.is_180c) kr_mixer_send(channel, packet[5]);
+        break;
+    case 0xAD: {                       /* level/send, pan, loop points and key-on in one request */
         uint32_t loop = load32(packet + 12);
-        kr_mixer_level(channel, packet[3]);
-        kr_mixer_pan(channel, driver_pan(packet[4]));
-        kr_mixer_send(channel, packet[10]);
+        if (aica.is_180c) {
+            /* 1.80c.2 (0x4868): byte 3 is 4-bit DISDL, byte 4 is pan; byte 10 is unused. */
+            kr_mixer_send(channel, packet[3] & 15u);
+            kr_mixer_pan(channel, driver_pan(packet[4]));
+        } else {
+            kr_mixer_level(channel, packet[3]);
+            kr_mixer_pan(channel, driver_pan(packet[4]));
+            kr_mixer_send(channel, packet[10]);
+        }
         if (loop) kr_mixer_loop_points(channel, loop & 0xFFFFu, loop >> 16);
         kr_mixer_key_on(channel, loop != 0);
         break;
@@ -508,6 +582,168 @@ static void complete_request(const uint8_t packet[RING_ENTRY_SIZE]) {
     }
 }
 
+/* ---- Manatee (MANATEE.DRV 1999.03.18) PCM stream protocol -------------------------------- */
+
+/* Measured at driver 0x7D20-0x7D40: TL = clamp(atten + 256 - 2 * vol, 0, 255). */
+static unsigned manatee_tl(unsigned atten, unsigned vol) {
+    int tl = (int)atten + 256 - 2 * (int)vol;
+    return tl < 0 ? 0u : tl > 255 ? 255u : (unsigned)tl;
+}
+
+/* Measured at driver 0x7D60-0x7D90 with tables 0x7CF4 (DIPAN -> linear 0..31)
+ * and 0x7CD4 (linear 0..31 -> DIPAN). */
+static unsigned manatee_dipan(unsigned base_dipan, unsigned pan) {
+    int base_lin = base_dipan < 16u ? 16 + (int)base_dipan : 31 - (int)base_dipan;
+    int lin = base_lin + (int)(pan >> 2) - 32;
+    if (lin < 0) lin = 0;
+    if (lin > 31) lin = 31;
+    return lin < 16 ? (unsigned)(31 - lin) : (unsigned)(lin - 16);
+}
+
+static void manatee_start_half(unsigned ch, unsigned bank, unsigned fmt,
+                               unsigned atten, unsigned pitch, unsigned base_dipan) {
+    uint32_t entry = MANATEE_BANK_TABLE + bank * 8u;
+    if (entry + 8u > AICA_RAM_SIZE) return;
+    uint32_t addr = load32(aica.ram + entry);
+    uint32_t bytes = load32(aica.ram + entry + 4u);
+    if (!addr || !bytes || addr >= AICA_RAM_SIZE || bytes > AICA_RAM_SIZE - addr) return;
+
+    unsigned mix_fmt;
+    uint32_t samples;
+    if (fmt == 0u) {
+        if (bytes > 0x1F000u) bytes = 0x1F000u;
+        samples = bytes / 2u;
+        mix_fmt = KR_MIXER_PCM16;
+    } else if (fmt == 1u) {
+        if (bytes > 0xF000u) bytes = 0xF000u;
+        samples = bytes;
+        mix_fmt = KR_MIXER_PCM8;
+    } else {
+        if (bytes > 0x7000u) bytes = 0x7000u;
+        samples = bytes * 2u;
+        mix_fmt = KR_MIXER_ADPCM_STREAM;
+    }
+    if (!samples) return;
+
+    voice *v = &aica.voices[ch];
+    memset(v, 0, sizeof *v);
+    v->length = v->end = samples;
+    v->step = pitch_step(pitch >> 11, pitch);
+    v->loop = 1;
+    v->tick = audio_tick();
+    v->playing = 1;
+    aica.manatee_base_pan[ch] = (uint8_t)base_dipan;
+    aica.manatee_atten[ch] = (uint8_t)atten;
+    publish_manatee_voice(ch);
+
+    if (kr_mixer_active()) {
+        kr_mixer_open(ch, addr, bytes, mix_fmt, pitch);
+        kr_mixer_level(ch, manatee_tl(atten, aica.manatee_vol[ch]));
+        kr_mixer_pan(ch, manatee_dipan(base_dipan, aica.manatee_pan[ch]));
+        kr_mixer_send(ch, 15u);
+        kr_mixer_key_on(ch, 1);
+    }
+}
+
+static void complete_manatee_request(const uint8_t packet[RING_ENTRY_SIZE]) {
+    uint8_t command = packet[0];
+    if (kr_mixer_active()) kr_mixer_render(audio_tick());
+    switch (command) {
+    case 0x21: {                       /* PCM stream start (driver 0x5560 / 0x79BC) */
+        unsigned port = packet[2] & 7u;
+        unsigned fmt = (packet[2] >> 4) & 3u;
+        int stereo = (packet[2] & 0x80u) != 0;
+        unsigned atten = packet[3];
+        unsigned pitch = (unsigned)packet[4] | ((unsigned)packet[5] << 8);
+        manatee_start_half(port * 2u, packet[7], fmt, atten, pitch, stereo ? 0x1Fu : 0x00u);
+        if (stereo)
+            manatee_start_half(port * 2u + 1u, packet[8], fmt, atten, pitch, 0x0Fu);
+        break;
+    }
+    case 0x22: {                       /* PCM stream stop (driver 0x5638) */
+        unsigned port = packet[2] & 7u;
+        for (unsigned half = 0; half < 2u; half++) {
+            unsigned ch = port * 2u + half;
+            voice *v = &aica.voices[ch];
+            advance(v);
+            v->playing = 0;
+            publish_manatee_voice(ch);
+            if (kr_mixer_active()) kr_mixer_key_off(ch);
+        }
+        break;
+    }
+    case 0x25: {                       /* PCM volume (driver 0x567C / 0x6E14) */
+        unsigned port = packet[2] & 7u;
+        if (packet[2] & 0x20u) {
+            unsigned ch = port * 2u;
+            aica.manatee_vol[ch] = packet[3];
+            if (aica.voices[ch].playing && kr_mixer_active())
+                kr_mixer_level(ch, manatee_tl(aica.manatee_atten[ch], packet[3]));
+        }
+        if (packet[2] & 0x10u) {
+            unsigned ch = port * 2u + 1u;
+            aica.manatee_vol[ch] = packet[7];
+            if (aica.voices[ch].playing && kr_mixer_active())
+                kr_mixer_level(ch, manatee_tl(aica.manatee_atten[ch], packet[7]));
+        }
+        break;
+    }
+    case 0x26: {                       /* PCM pan (driver 0x56B0 / 0x6E9C) */
+        unsigned port = packet[2] & 7u;
+        if (packet[2] & 0x20u) {
+            unsigned ch = port * 2u;
+            aica.manatee_pan[ch] = packet[3];
+            if (aica.voices[ch].playing && kr_mixer_active())
+                kr_mixer_pan(ch, manatee_dipan(aica.manatee_base_pan[ch], packet[3]));
+        }
+        if (packet[2] & 0x10u) {
+            unsigned ch = port * 2u + 1u;
+            aica.manatee_pan[ch] = packet[7];
+            if (aica.voices[ch].playing && kr_mixer_active())
+                kr_mixer_pan(ch, manatee_dipan(aica.manatee_base_pan[ch], packet[7]));
+        }
+        break;
+    }
+    case 0x2E: {                       /* PCM parameter reset (driver 0x5890 / 0x80E0) */
+        unsigned first = packet[2] == 0xFFu ? 0u : (packet[2] & 7u) * 2u;
+        unsigned count = packet[2] == 0xFFu ? MANATEE_CHANNELS : 2u;
+        for (unsigned ch = first; ch < first + count; ch++) {
+            aica.manatee_vol[ch] = 0x80u;
+            aica.manatee_pan[ch] = 0x80u;
+        }
+        break;
+    }
+    default:
+        if (aica.unknown_diagnostics < UNKNOWN_DIAG_LIMIT) {
+            aica.unknown_diagnostics++;
+            fprintf(stderr, "katana-recomp: unhandled Manatee request %02x\n",
+                    (unsigned)command);
+        }
+        break;
+    }
+}
+
+static void consume_manatee_requests(void) {
+    /* Driver 0x4948-0x498C: scan all 32 slots from 0, clear byte 0 of each
+     * consumed slot, then clear doorbell byte at 0x13400. */
+    for (unsigned slot = 0; slot < RING_ENTRIES; slot++) {
+        uint8_t *entry = aica.ram + aica.ring + slot * RING_ENTRY_SIZE;
+        if (entry[0] == 0) continue;
+        uint8_t packet[RING_ENTRY_SIZE];
+        memcpy(packet, entry, RING_ENTRY_SIZE);
+        if (log_requests) {
+            fprintf(stderr, "katana-recomp: manatee request cycle=%llu", (unsigned long long)kr_cycles);
+            for (unsigned i = 0; i < RING_ENTRY_SIZE; i += 4) fprintf(stderr, " %08x", load32(packet + i));
+            fputc('\n', stderr);
+        }
+        complete_manatee_request(packet);
+        entry[0] = 0;
+        wrote(entry, 1);
+    }
+    aica.ram[aica.doorbell] = 0;
+    wrote(aica.ram + aica.doorbell, 1);
+}
+
 static void consume_requests(void) {
     if (aica.clear_on_doorbell) {
         /* Initially entry 0 is the producer's first slot and every later slot is
@@ -581,6 +817,13 @@ int kr_aica_write(uint32_t off, uint32_t size, uint32_t v) {
         (off < IF_REQUEST_RING + 4u && off + size > IF_REQUEST_RING) ||
         (off < IF_POSITIONS + 4u && off + size > IF_POSITIONS)) {
         invalidate_interface();
+        return 0;
+    }
+    if (aica.is_manatee) {
+        if (off == aica.doorbell && (size == 1u || size == 4u) && (v & 0xFFu) != 0) {
+            consume_manatee_requests();
+            return 1;
+        }
         return 0;
     }
     if (size != 4u || v != DOORBELL_VALUE) return 0;
