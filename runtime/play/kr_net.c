@@ -47,6 +47,8 @@ typedef int sock_t;
 #include <string.h>
 
 #define MAGIC 0x504E524Bu            /* "KRNP" */
+#define RELAY_MAGIC 0x4C52524Bu      /* "KRRL" */
+#define RELAY_DEFAULT_PORT 7847u
 #define VERSION 1u
 #define RING 512u                    /* frames of readings kept for each port */
 #define PER_BLOCK 48u                /* readings of one port in one packet, at most */
@@ -94,6 +96,11 @@ struct kr_net {
     uint64_t lag_last;                  /* when the last held packet goes: a line keeps its order */
     struct held *held;
     unsigned held_first, held_count;
+    int relay;
+    uint32_t relay_room;
+    uint64_t relay_ping;
+    struct sockaddr_storage relay_addr;
+    socklen_t relay_len;
 };
 
 #define HELD 1024u
@@ -342,6 +349,83 @@ kr_net *kr_net_join(const char *address, uint64_t identity, char *error, size_t 
     return n;
 }
 
+static void send_relay_reg(kr_net *n, uint64_t now) {
+    uint8_t reg[12];
+    put32(reg, RELAY_MAGIC);
+    put32(reg + 4, n->relay_room);
+    reg[8] = (uint8_t)(n->hosting ? 0u : 1u);
+    reg[9] = 0;
+    reg[10] = 0;
+    reg[11] = 0;
+    send_now(n, &n->relay_addr, n->relay_len, reg, sizeof reg);
+    n->relay_ping = now;
+}
+
+kr_net *kr_net_relay(const char *relay_address, uint32_t room_code, int is_host, unsigned delay, uint64_t identity,
+                     char *error, size_t size) {
+    if (is_host && (delay < 1 || delay > 30)) {
+        snprintf(error, size, "delay must be 1 to 30 frames");
+        return NULL;
+    }
+    char host[256];
+    const char *colon = strrchr(relay_address, ':');
+    unsigned long port = RELAY_DEFAULT_PORT;
+    size_t length = colon ? (size_t)(colon - relay_address) : strlen(relay_address);
+    if (colon) {
+        char *end;
+        port = strtoul(colon + 1, &end, 10);
+        if (!colon[1] || *end || !port || port > 65535) {
+            snprintf(error, size, "%s: not HOST or HOST:PORT", relay_address);
+            return NULL;
+        }
+    }
+    if (!length || length >= sizeof host) {
+        snprintf(error, size, "%s: not HOST or HOST:PORT", relay_address);
+        return NULL;
+    }
+    memcpy(host, relay_address, length);
+    host[length] = 0;
+    if (!network_up(error, size)) return NULL;
+    struct addrinfo hints = {0}, *found = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    char service[8];
+    snprintf(service, sizeof service, "%lu", port);
+    if (getaddrinfo(host, service, &hints, &found) || !found) {
+        snprintf(error, size, "cannot find relay %s", host);
+        return NULL;
+    }
+    const struct sockaddr_in *to = (const struct sockaddr_in *)(const void *)found->ai_addr;
+    int loopback = (ntohl(to->sin_addr.s_addr) >> 24) == 127u;
+    kr_net *n = open_socket(loopback ? "127.0.0.1" : NULL, 0, error, size);
+    if (!n) {
+        freeaddrinfo(found);
+        return NULL;
+    }
+    memcpy(&n->relay_addr, found->ai_addr, found->ai_addrlen);
+    n->relay_len = (socklen_t)found->ai_addrlen;
+    freeaddrinfo(found);
+    n->relay = 1;
+    n->relay_room = room_code;
+    n->identity = identity;
+    if (is_host) {
+        n->hosting = 1;
+        n->players = 2;
+        n->delay = delay;
+        start_rings(n);
+        snprintf(n->status, sizeof n->status, "relay room %04u: waiting for opponent", (unsigned)room_code);
+    } else {
+        n->hosting = 0;
+        n->peers[0].address = n->relay_addr;
+        n->peers[0].length = n->relay_len;
+        n->peers[0].joined = 1;
+        n->peers[0].heard = n->started;
+        snprintf(n->status, sizeof n->status, "relay room %04u: joining", (unsigned)room_code);
+    }
+    send_relay_reg(n, n->started);
+    return n;
+}
+
 unsigned short kr_net_listening(const kr_net *n) { return n->listening; }
 int kr_net_ready(const kr_net *n) { return n->ready; }
 unsigned kr_net_port(const kr_net *n) { return n->port; }
@@ -457,6 +541,8 @@ static int behind(const kr_net *n, const peer *to, unsigned to_port) {
 static void welcome(kr_net *n, unsigned port);
 
 static void send_due(kr_net *n, uint64_t now) {
+    if (n->relay && (now - n->relay_ping >= (n->ready ? 2000u : 250u)))
+        send_relay_reg(n, now);
     if (n->hosting) {
         if (!n->ready) {                        /* those who have joined wait: tell them so */
             if (now - n->hello >= 1000u) {

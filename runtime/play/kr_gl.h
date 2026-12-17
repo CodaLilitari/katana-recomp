@@ -88,4 +88,15 @@ typedef struct {
 
 void kr_gl_texture_hooks_set(const kr_gl_texture_hooks *hooks);
 
+/* 2D overlay drawing into the internal FBO (virtual 640x480 space, centred in --wide). */
+void kr_gl_overlay_snapshot(void);
+void kr_gl_overlay_restore(void);
+void kr_gl_overlay_repack_vertical(float split_src_y, float top_dst_h, float bot_dst_y);
+unsigned kr_gl_overlay_texture(unsigned width, unsigned height, const uint32_t *rgba);
+void kr_gl_overlay_rect(float x, float y, float w, float h, uint32_t rgba);
+void kr_gl_overlay_blit(unsigned tex_id, float x, float y, float w, float h, uint32_t tint_rgba);
+void kr_gl_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,
+                           float u0, float v0, float u1, float v1, uint32_t tint_rgba);
+void kr_gl_window_to_virtual(int win_w, int win_h, float mx, float my, float *vx, float *vy);
+
 #endif

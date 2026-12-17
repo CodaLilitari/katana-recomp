@@ -13,6 +13,7 @@
 #include "kr/kr.h"
 #include "kr/kr_files.h"
 #include "kr/kr_backup.h"
+#include "kr/kr_overlay.h"
 #include "kr/kr_state.h"
 #include "kr/kr_aica.h"
 #include "kr/kr_mixer.h"
@@ -660,3 +661,42 @@ int main(int argc, char **argv) {
     fprintf(stderr, "entry point returned\n");
     return state_report() ? 0 : 1;
 }
+
+/* ---- headless stubs for kr_overlay.h -------------------------------------------------------------- */
+int kr_overlay_is_player(void) { return 0; }
+int kr_overlay_classic_mode(void) {
+    const char *e = getenv("KR_ENHANCED_HEADLESS");
+    return !(e && e[0] && e[0] != '0');
+}
+int kr_overlay_is_online(void) { return 0; }
+unsigned kr_overlay_net_rtt(void) { return 0; }
+unsigned kr_overlay_net_port(void) { return 0; }
+const char *kr_overlay_net_status(void) { return ""; }
+uint64_t kr_overlay_code_identity(void) { return 0; }
+void kr_overlay_register(void (*on_draw)(void),
+                         int (*on_event)(const kr_overlay_event *ev),
+                         int (*is_modal)(void)) {
+    (void)on_draw; (void)on_event; (void)is_modal;
+}
+void kr_overlay_repack_vertical(float a, float b, float c) { (void)a; (void)b; (void)c; }
+void kr_overlay_rect(float x, float y, float w, float h, uint32_t rgba) {
+    (void)x; (void)y; (void)w; (void)h; (void)rgba;
+}
+void kr_overlay_frame(float x, float y, float w, float h, float t, uint32_t rgba) {
+    (void)x; (void)y; (void)w; (void)h; (void)t; (void)rgba;
+}
+void kr_overlay_text(float x, float y, float s, uint32_t rgba, const char *t) {
+    (void)x; (void)y; (void)s; (void)rgba; (void)t;
+}
+void kr_overlay_text_centered(float cx, float y, float s, uint32_t rgba, const char *t) {
+    (void)cx; (void)y; (void)s; (void)rgba; (void)t;
+}
+unsigned kr_overlay_create_texture(unsigned w, unsigned h, const uint32_t *rgba) {
+    (void)w; (void)h; (void)rgba;
+    return 0;
+}
+void kr_overlay_blit(unsigned tex, float x, float y, float w, float h, uint32_t rgba) {
+    (void)tex; (void)x; (void)y; (void)w; (void)h; (void)rgba;
+}
+void kr_overlay_launch_online(const kr_online_launch_req *req) { (void)req; }
+void kr_overlay_leave_online(void) {}

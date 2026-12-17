@@ -323,6 +323,13 @@ static struct {
     unsigned read_backs;
     int probing;
     double probe_x, probe_y;
+
+    /* Lazy 2D overlay pipeline (allocated only when a game registers overlays). */
+    GLuint ov_prog, ov_vao, ov_vbo, ov_white;
+    GLint ov_u_tint, ov_u_tex;
+    GLuint ov_backup_fbo, ov_backup_tex;
+    unsigned ov_backup_w, ov_backup_h;
+    int ov_has_backup;
 } g;
 
 static uint32_t reg(uint32_t offset) { return *kr_holly_ptr(0x005F8000u + offset); }
@@ -1462,4 +1469,211 @@ int kr_gl_read_rgb(uint8_t *out) {
     }
     free(rgba);
     return 1;
+}
+
+/* ---- 2D overlay rendering (kr_overlay.h) ---------------------------------------------------------- */
+
+static const char ov_vert_src[] =
+    "#version 330 core\n"
+    "layout(location = 0) in vec2 a_pos;\n"
+    "layout(location = 1) in vec2 a_uv;\n"
+    "out vec2 v_uv;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+    "    v_uv = a_uv;\n"
+    "}\n";
+
+static const char ov_frag_src[] =
+    "#version 330 core\n"
+    "in vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec4 u_tint;\n"
+    "out vec4 o_color;\n"
+    "void main() {\n"
+    "    o_color = texture(u_tex, v_uv) * u_tint;\n"
+    "}\n";
+
+static int ov_ensure_pipeline(void) {
+    if (!g.ready) return 0;
+    if (g.ov_prog) return 1;
+    GLuint vs = compile(GL_VERTEX_SHADER, ov_vert_src);
+    GLuint fs = compile(GL_FRAGMENT_SHADER, ov_frag_src);
+    if (!vs || !fs) return 0;
+    g.ov_prog = gl.CreateProgram();
+    gl.AttachShader(g.ov_prog, vs);
+    gl.AttachShader(g.ov_prog, fs);
+    gl.LinkProgram(g.ov_prog);
+    GLint ok = 0;
+    gl.GetProgramiv(g.ov_prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        g.ov_prog = 0;
+        return 0;
+    }
+    g.ov_u_tint = gl.GetUniformLocation(g.ov_prog, "u_tint");
+    g.ov_u_tex = gl.GetUniformLocation(g.ov_prog, "u_tex");
+    gl.GenVertexArrays(1, &g.ov_vao);
+    gl.GenBuffers(1, &g.ov_vbo);
+    gl.BindVertexArray(g.ov_vao);
+    gl.BindBuffer(GL_ARRAY_BUFFER, g.ov_vbo);
+    gl.EnableVertexAttribArray(0);
+    gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (const void *)0);
+    gl.EnableVertexAttribArray(1);
+    gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (const void *)(2 * sizeof(float)));
+    gl.BindVertexArray(g.vao);
+
+    uint32_t white = 0xFFFFFFFFu;
+    gl.GenTextures(1, &g.ov_white);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, g.ov_white);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    return 1;
+}
+
+static int ov_ensure_backup(void) {
+    if (!g.ready || !g.width || !g.height) return 0;
+    if (g.ov_backup_fbo && g.ov_backup_w == g.width && g.ov_backup_h == g.height) return 1;
+    if (!g.ov_backup_fbo) gl.GenFramebuffers(1, &g.ov_backup_fbo);
+    g.ov_backup_tex = target(g.ov_backup_tex, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, g.width, g.height);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.ov_backup_fbo);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.ov_backup_tex, 0);
+    GLenum st = gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    if (st != GL_FRAMEBUFFER_COMPLETE) return 0;
+    g.ov_backup_w = g.width;
+    g.ov_backup_h = g.height;
+    return 1;
+}
+
+void kr_gl_overlay_snapshot(void) {
+    if (!ov_ensure_backup()) return;
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.fbo);
+    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g.ov_backup_fbo);
+    gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, 0, 0, (GLint)g.width, (GLint)g.height,
+                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    g.ov_has_backup = 1;
+}
+
+void kr_gl_overlay_restore(void) {
+    if (!g.ready || !g.ov_has_backup || g.ov_backup_w != g.width || g.ov_backup_h != g.height) return;
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.ov_backup_fbo);
+    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g.fbo);
+    gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, 0, 0, (GLint)g.width, (GLint)g.height,
+                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+}
+
+void kr_gl_overlay_repack_vertical(float split_src_y, float top_dst_h, float bot_dst_y) {
+    if (!g.ready || !g.width || !g.height) return;
+    if (!g.ov_has_backup) kr_gl_overlay_snapshot();
+    if (!g.ov_has_backup || g.ov_backup_w != g.width || g.ov_backup_h != g.height) return;
+    float gh = g.grid_height ? (float)g.grid_height : 480.0f;
+    GLint h = (GLint)g.height, w = (GLint)g.width;
+    /* Virtual Y runs top-down [0..gh]; OpenGL FBO Y runs bottom-up [0..h]. */
+    GLint src_split = h - (GLint)(split_src_y / gh * (float)h + 0.5f);
+    GLint dst_top_lo = h - (GLint)(top_dst_h / gh * (float)h + 0.5f);
+    GLint dst_bot_hi = h - (GLint)(bot_dst_y / gh * (float)h + 0.5f);
+    if (src_split < 0) src_split = 0;
+    if (src_split > h) src_split = h;
+    if (dst_top_lo < 0) dst_top_lo = 0;
+    if (dst_top_lo > h) dst_top_lo = h;
+    if (dst_bot_hi < 0) dst_bot_hi = 0;
+    if (dst_bot_hi > h) dst_bot_hi = h;
+
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    gl.Clear(GL_COLOR_BUFFER_BIT);
+
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.ov_backup_fbo);
+    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g.fbo);
+    /* Top band: [0..split_src_y] -> [0..top_dst_h] */
+    if (src_split < h && dst_top_lo < h)
+        gl.BlitFramebuffer(0, src_split, w, h, 0, dst_top_lo, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    /* Bottom band: [split_src_y..gh] -> [bot_dst_y..gh] */
+    if (src_split > 0 && dst_bot_hi > 0)
+        gl.BlitFramebuffer(0, 0, w, src_split, 0, 0, w, dst_bot_hi, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+}
+
+unsigned kr_gl_overlay_texture(unsigned width, unsigned height, const uint32_t *rgba) {
+    if (!g.ready || !width || !height || !rgba) return 0;
+    GLuint id = 0;
+    gl.GenTextures(1, &id);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, id);
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return (unsigned)id;
+}
+
+void kr_gl_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,
+                           float u0, float v0, float u1, float v1, uint32_t tint_rgba) {
+    if (!ov_ensure_pipeline() || !g.width || !g.height) return;
+    float vw = g.view_width ? (float)g.view_width : 640.0f;
+    float gh = g.grid_height ? (float)g.grid_height : 480.0f;
+    float x0 = ((x + g.pad_x) / vw) * 2.0f - 1.0f;
+    float x1 = ((x + w + g.pad_x) / vw) * 2.0f - 1.0f;
+    float y0 = 1.0f - (y / gh) * 2.0f;
+    float y1 = 1.0f - ((y + h) / gh) * 2.0f;
+    float verts[24] = {
+        x0, y0, u0, v0,
+        x1, y0, u1, v0,
+        x0, y1, u0, v1,
+        x0, y1, u0, v1,
+        x1, y0, u1, v0,
+        x1, y1, u1, v1,
+    };
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    gl.Viewport(0, 0, (GLsizei)g.width, (GLsizei)g.height);
+    gl.Disable(GL_DEPTH_TEST);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.Enable(GL_BLEND);
+    gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    gl.UseProgram(g.ov_prog);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindSampler(0, 0);
+    gl.BindTexture(GL_TEXTURE_2D, tex_id ? (GLuint)tex_id : g.ov_white);
+    gl.Uniform1i(g.ov_u_tex, 0);
+    gl.Uniform4f(g.ov_u_tint,
+                 (float)((tint_rgba >> 24) & 255u) / 255.0f,
+                 (float)((tint_rgba >> 16) & 255u) / 255.0f,
+                 (float)((tint_rgba >> 8) & 255u) / 255.0f,
+                 (float)(tint_rgba & 255u) / 255.0f);
+    gl.BindVertexArray(g.ov_vao);
+    gl.BindBuffer(GL_ARRAY_BUFFER, g.ov_vbo);
+    gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sizeof verts, verts, GL_STREAM_DRAW);
+    gl.DrawArrays(GL_TRIANGLES, 0, 6);
+    gl.BindVertexArray(g.vao);
+    gl.UseProgram(g.program);
+}
+
+void kr_gl_overlay_rect(float x, float y, float w, float h, uint32_t rgba) {
+    kr_gl_overlay_blit_uv(0, x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, rgba);
+}
+
+void kr_gl_overlay_blit(unsigned tex_id, float x, float y, float w, float h, uint32_t tint_rgba) {
+    kr_gl_overlay_blit_uv(tex_id, x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, tint_rgba);
+}
+
+void kr_gl_window_to_virtual(int win_w, int win_h, float mx, float my, float *vx, float *vy) {
+    if (!g.ready || win_w <= 0 || win_h <= 0 || !g.view_width || !g.grid_height) {
+        if (vx) *vx = 0.0f;
+        if (vy) *vy = 0.0f;
+        return;
+    }
+    int w = win_w, h = win_h;
+    if ((long long)w * g.grid_height > (long long)h * g.view_width) w = (int)((long long)h * g.view_width / g.grid_height);
+    else h = (int)((long long)w * g.grid_height / g.view_width);
+    int x = (win_w - w) / 2, y = (win_h - h) / 2;
+    float nx = w > 0 ? (mx - (float)x) / (float)w : 0.0f;
+    float ny = h > 0 ? (my - (float)y) / (float)h : 0.0f;
+    if (vx) *vx = nx * (float)g.view_width - g.pad_x;
+    if (vy) *vy = ny * (float)g.grid_height;
 }

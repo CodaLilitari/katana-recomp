@@ -42,6 +42,12 @@ kr_net *kr_net_host(const char *address, unsigned short port, unsigned players, 
                     char *error, size_t size);
 kr_net *kr_net_join(const char *address, uint64_t identity, char *error, size_t size);
 
+/* Relay / lobby room mode: both host (is_host=1) and guest (is_host=0) register with the UDP
+ * relay at `relay_address` (HOST or HOST:PORT) under `room_code`; the relay forwards standard
+ * KRNP packets verbatim once paired, enabling play across NAT without port forwarding. */
+kr_net *kr_net_relay(const char *relay_address, uint32_t room_code, int is_host, unsigned delay, uint64_t identity,
+                     char *error, size_t size);
+
 /* The UDP port a host listens on (the one it was given, or the one the system chose). */
 unsigned short kr_net_listening(const kr_net *n);
 

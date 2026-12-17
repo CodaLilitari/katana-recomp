@@ -64,6 +64,7 @@
 #include "kr/kr_files.h"
 #include "kr/kr_maple.h"
 #include "kr/kr_mixer.h"
+#include "kr/kr_overlay.h"
 #include "kr/kr_state.h"
 #include "kr_gl.h"
 #include "kr_input.h"
@@ -76,8 +77,16 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#include <process.h>
 #include <wchar.h>
+#else
+#include <unistd.h>
 #endif
+
+int kr_overlay_has_callbacks(void);
+int kr_overlay_is_modal(void);
+int kr_overlay_dispatch_event(const kr_overlay_event *ev);
+void kr_overlay_run_draw(void);
 
 void kr_runtime_init(void);
 void kr_bios_install(kr_ctx *c);
@@ -97,6 +106,18 @@ static uint64_t deadline, second_start, second_frames, second_requests;   /* hos
 static uint64_t last_fps, last_rendered;
 static int save_wanted, load_wanted;        /* F5 and F9: done at the next safe point */
 static kr_net *net;                          /* playing online (docs/online.md) */
+static int classic_mode;                     /* --classic or KR_CLASSIC_MODE=1 */
+static int modal_text_active;                /* SDL_StartTextInput active for modal overlay */
+static char saved_exe[2048];                 /* argv[0] for clean online relaunch */
+static char saved_disc[2048];                /* active disc path */
+static char saved_boot[2048];                /* active boot path (non-player mode) */
+static char saved_bindings[2048];            /* active bindings path */
+static char saved_textures[2048];            /* active texture pack path */
+static unsigned saved_scale = 2, saved_msaa;
+static int saved_wide;
+static int online_relaunch_pending;
+static kr_online_launch_req online_relaunch_req;
+static int leave_online_pending;
 
 /* ---- rollback (docs/online.md#rollback) ------------------------------------------------------------
  * With --rollback N a frame waits for no one: a reading of the others that is not in yet is
@@ -161,7 +182,8 @@ static void tell(const char *format, ...) {
 static int takes_value(const char *a) {
     static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
         "--cdda", "--ramp", "--scale", "--msaa", "--frames", "--load-address", "--states", "--host", "--join",
-        "--online-players", "--input-delay", "--rollback", "--load-state", "--save-state", "--probe", "--shot"};
+        "--relay", "--room", "--online-players", "--input-delay", "--rollback", "--load-state", "--save-state",
+        "--probe", "--shot"};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
         if (!strcmp(a, all[i])) return 1;
     return 0;
@@ -1101,10 +1123,159 @@ static uint64_t first_wrong(void) {
     return wrong;
 }
 
+static void execute_relaunch(const kr_online_launch_req *req) {
+    char *argv_new[32];
+    int n = 0;
+    char port_buf[16], room_buf[16], delay_buf[16], rb_buf[16], scale_buf[16], msaa_buf[16];
+    argv_new[n++] = saved_exe;
+    if (saved_boot[0]) {
+        argv_new[n++] = saved_boot;
+        if (saved_disc[0]) { argv_new[n++] = "--disc"; argv_new[n++] = saved_disc; }
+    } else if (saved_disc[0]) {
+        argv_new[n++] = saved_disc;
+    }
+    if (saved_bindings[0]) { argv_new[n++] = "--bindings"; argv_new[n++] = saved_bindings; }
+    if (saved_textures[0]) { argv_new[n++] = "--textures"; argv_new[n++] = saved_textures; }
+    snprintf(scale_buf, sizeof scale_buf, "%u", saved_scale ? saved_scale : 2u);
+    argv_new[n++] = "--scale"; argv_new[n++] = scale_buf;
+    if (saved_msaa) {
+        snprintf(msaa_buf, sizeof msaa_buf, "%u", saved_msaa);
+        argv_new[n++] = "--msaa"; argv_new[n++] = msaa_buf;
+    }
+    if (saved_wide) argv_new[n++] = "--wide";
+    if (fullscreen) argv_new[n++] = "--fullscreen";
+    if (!vsync) argv_new[n++] = "--no-vsync";
+    if (mute) argv_new[n++] = "--mute";
+    if (classic_mode) argv_new[n++] = "--classic";
+    if (req) {
+        if (req->mode == KR_ONLINE_HOST) {
+            snprintf(port_buf, sizeof port_buf, "%u", (unsigned)(req->port ? req->port : KR_NET_DEFAULT_PORT));
+            argv_new[n++] = "--host"; argv_new[n++] = port_buf;
+            snprintf(delay_buf, sizeof delay_buf, "%u", req->delay ? req->delay : 2u);
+            argv_new[n++] = "--input-delay"; argv_new[n++] = delay_buf;
+        } else if (req->mode == KR_ONLINE_JOIN) {
+            argv_new[n++] = "--join"; argv_new[n++] = (char *)req->addr;
+        } else if (req->mode == KR_ONLINE_RELAY) {
+            argv_new[n++] = "--relay"; argv_new[n++] = (char *)req->addr;
+            snprintf(room_buf, sizeof room_buf, "%u", (unsigned)req->room);
+            argv_new[n++] = "--room"; argv_new[n++] = room_buf;
+            if (req->relay_host) {
+                argv_new[n++] = "--relay-host";
+                snprintf(delay_buf, sizeof delay_buf, "%u", req->delay ? req->delay : 2u);
+                argv_new[n++] = "--input-delay"; argv_new[n++] = delay_buf;
+            }
+        }
+        if (req->rollback) {
+            snprintf(rb_buf, sizeof rb_buf, "%u", req->rollback);
+            argv_new[n++] = "--rollback"; argv_new[n++] = rb_buf;
+        }
+    }
+    argv_new[n] = NULL;
+    if (net) { kr_net_close(net); net = NULL; }
+    if (audio) { SDL_DestroyAudioStream(audio); audio = NULL; }
+    if (window) { SDL_DestroyWindow(window); window = NULL; }
+    SDL_Quit();
+#ifdef _WIN32
+    _spawnvp(_P_NOWAIT, saved_exe, (const char *const *)argv_new);
+    _exit(0);
+#else
+    execvp(saved_exe, argv_new);
+    perror("execvp");
+    _exit(1);
+#endif
+}
+
+static unsigned map_overlay_key(SDL_Scancode sc) {
+    switch (sc) {
+    case SDL_SCANCODE_UP: return KR_OVK_UP;
+    case SDL_SCANCODE_DOWN: return KR_OVK_DOWN;
+    case SDL_SCANCODE_LEFT: return KR_OVK_LEFT;
+    case SDL_SCANCODE_RIGHT: return KR_OVK_RIGHT;
+    case SDL_SCANCODE_RETURN:
+    case SDL_SCANCODE_KP_ENTER: return KR_OVK_CONFIRM;
+    case SDL_SCANCODE_ESCAPE: return KR_OVK_BACK;
+    case SDL_SCANCODE_BACKSPACE: return KR_OVK_BACKSPACE;
+    case SDL_SCANCODE_TAB: return KR_OVK_TAB;
+    case SDL_SCANCODE_DELETE: return KR_OVK_DELETE;
+    case SDL_SCANCODE_F5: return KR_OVK_F5;
+    case SDL_SCANCODE_F6: return KR_OVK_F6;
+    default: return KR_OVK_NONE;
+    }
+}
+
 static void read_input(void) {
     SDL_Event e;
+    int modal = kr_overlay_is_modal();
+    if (modal && !modal_text_active && window) {
+        SDL_StartTextInput(window);
+        modal_text_active = 1;
+        kr_input_release_all();
+    } else if (!modal && modal_text_active && window) {
+        SDL_StopTextInput(window);
+        modal_text_active = 0;
+    }
     play_staged();
     while (SDL_PollEvent(&e)) {
+        if (modal) {
+            if (e.type == SDL_EVENT_QUIT) { finish(0); break; }
+            if (e.type == SDL_EVENT_KEY_DOWN) {
+                if (e.key.scancode == SDL_SCANCODE_F11) {
+                    fullscreen = !fullscreen;
+                    SDL_SetWindowFullscreen(window, fullscreen);
+                    continue;
+                }
+                if (e.key.scancode == SDL_SCANCODE_F12) {
+                    char name[64];
+                    snprintf(name, sizeof name, "katana-frame-%03u.ppm", ++manual_shots);
+                    if (save_ppm(name)) fprintf(stderr, "katana-recomp: saved %s\n", name);
+                    continue;
+                }
+                unsigned k = map_overlay_key(e.key.scancode);
+                if (k != KR_OVK_NONE) {
+                    kr_overlay_event ev = {.type = KR_EV_KEY_DOWN, .key = k};
+                    kr_overlay_dispatch_event(&ev);
+                }
+            } else if (e.type == SDL_EVENT_TEXT_INPUT) {
+                kr_overlay_event ev = {.type = KR_EV_TEXT};
+                SDL_strlcpy(ev.text, e.text.text, sizeof ev.text);
+                kr_overlay_dispatch_event(&ev);
+            } else if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                int ww = 0, wh = 0;
+                SDL_GetWindowSize(window, &ww, &wh);
+                float vx = 0, vy = 0;
+                kr_gl_window_to_virtual(ww, wh,
+                    e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.x : e.button.x,
+                    e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.y : e.button.y, &vx, &vy);
+                kr_overlay_event ev = {
+                    .type = e.type == SDL_EVENT_MOUSE_MOTION ? KR_EV_MOUSE_MOVE : KR_EV_MOUSE_DOWN,
+                    .mouse_x = vx, .mouse_y = vy,
+                    .mouse_btn = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? (int)e.button.button : 0
+                };
+                kr_overlay_dispatch_event(&ev);
+            } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                unsigned k = KR_OVK_NONE;
+                switch (e.gbutton.button) {
+                case SDL_GAMEPAD_BUTTON_DPAD_UP: k = KR_OVK_UP; break;
+                case SDL_GAMEPAD_BUTTON_DPAD_DOWN: k = KR_OVK_DOWN; break;
+                case SDL_GAMEPAD_BUTTON_DPAD_LEFT: k = KR_OVK_LEFT; break;
+                case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: k = KR_OVK_RIGHT; break;
+                case SDL_GAMEPAD_BUTTON_SOUTH:
+                case SDL_GAMEPAD_BUTTON_START: k = KR_OVK_CONFIRM; break;
+                case SDL_GAMEPAD_BUTTON_EAST:
+                case SDL_GAMEPAD_BUTTON_BACK: k = KR_OVK_BACK; break;
+                default: break;
+                }
+                if (k != KR_OVK_NONE) {
+                    kr_overlay_event ev = {.type = KR_EV_PAD_BTN, .key = k};
+                    kr_overlay_dispatch_event(&ev);
+                }
+            } else if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
+                add_pad(e.gdevice.which);
+            } else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) {
+                remove_pad(e.gdevice.which);
+            }
+            continue;
+        }
         switch (e.type) {
         case SDL_EVENT_QUIT:
             finish(0);
@@ -1175,6 +1346,13 @@ static void read_input(void) {
 
     kr_input_state now[KR_INPUT_PORTS];
     kr_input_ports(now);
+    if (modal) {
+        /* While modal overlay is open, keep game pads neutral so the menu behind stays still. */
+        for (int port = 0; port < players; port++)
+            kr_maple_set_port((unsigned)port, 0, 128, 128, 0, 0);
+        pace_audio(0);
+        return;
+    }
     if (net) {
         if (rollback) rollback_input(&now[0]);
         else online_input(&now[0]);
@@ -1482,7 +1660,20 @@ static void on_vblank(kr_ctx *c) {
         return;
     }
     read_input();
+    if (online_relaunch_pending) {
+        online_relaunch_pending = 0;
+        execute_relaunch(&online_relaunch_req);
+    }
+    if (leave_online_pending) {
+        leave_online_pending = 0;
+        execute_relaunch(NULL);
+    }
     readers_take_in();                          /* images read in the background */
+
+    if (kr_overlay_has_callbacks() && kr_overlay_is_modal()) {
+        kr_gl_overlay_restore();
+        kr_overlay_run_draw();
+    }
 
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
@@ -1529,6 +1720,10 @@ static void on_render(int incomplete) {
     /* --probe lists the polygons under one pixel for the frames being saved. */
     kr_gl_probe(shooting && probe_x >= 0 ? probe_x : -1, probe_y);
     kr_gl_render(incomplete);
+    if (kr_overlay_has_callbacks()) {
+        kr_gl_overlay_snapshot();
+        kr_overlay_run_draw();
+    }
     for (unsigned i = 0; i < shot_count; i++) {
         if (shots[i].request != requests || shots[i].done) continue;
         if (rollback) {                         /* kept until its frame is final, drawn again if it is played again */
@@ -1608,14 +1803,35 @@ static uint64_t code_identity(void) {
     for (uint32_t i = 0; i < kr_fn_count; i++) h = (h ^ kr_fn_table[i].addr) * UINT64_C(0x100000001B3);
     for (uint32_t i = 0; i < kr_continuation_count; i++)
         h = (h ^ kr_continuation_table[i].addr) * UINT64_C(0x100000001B3);
+    if (classic_mode) h ^= UINT64_C(0x434C415353494301);
     return h;
 }
 
+int kr_overlay_is_player(void) { return 1; }
+int kr_overlay_classic_mode(void) { return classic_mode; }
+int kr_overlay_is_online(void) { return net != NULL; }
+unsigned kr_overlay_net_rtt(void) { return net ? kr_net_rtt(net) : 0; }
+unsigned kr_overlay_net_port(void) { return net ? kr_net_port(net) : 0; }
+const char *kr_overlay_net_status(void) { return net ? kr_net_status(net) : ""; }
+uint64_t kr_overlay_code_identity(void) { return code_identity(); }
+void kr_overlay_launch_online(const kr_online_launch_req *req) {
+    if (!req) return;
+    online_relaunch_req = *req;
+    online_relaunch_pending = 1;
+}
+void kr_overlay_leave_online(void) {
+    leave_online_pending = 1;
+}
+
 /* Wait for the session to form: every player in, for the host; the host's welcome, for a guest. */
-static int go_online(int hosting, unsigned port, unsigned online_players, unsigned delay, const char *address) {
+static int go_online(int hosting, unsigned port, unsigned online_players, unsigned delay, const char *address,
+                     const char *relay, uint32_t room, int relay_host) {
     char error[160];
-    net = hosting ? kr_net_host(address, (unsigned short)port, online_players, delay, code_identity(), error, sizeof error)
-                  : kr_net_join(address, code_identity(), error, sizeof error);
+    if (relay)
+        net = kr_net_relay(relay, room, relay_host, delay, code_identity(), error, sizeof error);
+    else
+        net = hosting ? kr_net_host(address, (unsigned short)port, online_players, delay, code_identity(), error, sizeof error)
+                      : kr_net_join(address, code_identity(), error, sizeof error);
     if (!net) {
         tell("online: %s", error);
         return 0;
@@ -1657,13 +1873,17 @@ static void log_to(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    const char *boot = NULL, *disc = getenv("KR_DISC"), *memory = NULL, *join = NULL;
-    int hosting = 0, memory_from_file = 0, base_given = 0;
+    const char *boot = NULL, *disc = getenv("KR_DISC"), *memory = NULL, *join = NULL, *relay = NULL;
+    int hosting = 0, relay_host = 0, memory_from_file = 0, base_given = 0;
     const char *host_address = NULL;
     unsigned host_port = KR_NET_DEFAULT_PORT, online_players = 2, input_delay = 3;
+    uint32_t relay_room = 1000u;
     uint32_t base = 0x8C010000u;
     unsigned scale = 2, msaa = 0;
     int wide = 0, print_bindings = 0;
+    const char *classic_env = getenv("KR_CLASSIC_MODE");
+    if (classic_env && classic_env[0] && classic_env[0] != '0') classic_mode = 1;
+    if (argc > 0 && argv[0]) SDL_strlcpy(saved_exe, argv[0], sizeof saved_exe);
     /* Player mode when no argument is a boot executable: options.txt first, then the command line. */
     player_mode = 1;
     for (int i = 1; i < argc; i++) {
@@ -1696,17 +1916,24 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(a, "--fullscreen")) fullscreen = 1;
         else if (!strcmp(a, "--wide")) wide = 1;
+        else if (!strcmp(a, "--classic")) classic_mode = 1;
+        else if (!strcmp(a, "--relay-host")) relay_host = 1;
         else if (!strcmp(a, "--unthrottled")) unthrottled = 1;
         else if (!strcmp(a, "--no-vsync")) vsync = 0;
         else if (!strcmp(a, "--mute")) mute = 1;
         else if (!strcmp(a, "--print-bindings")) print_bindings = 1;
         else if (!strcmp(a, "--bindings") && value) {
             if (!kr_input_load(value)) return 2;         /* it has said what is wrong, and where */
+            SDL_strlcpy(saved_bindings, value, sizeof saved_bindings);
             i++;
         }
         else if (!strcmp(a, "--disc") && value) { disc = value; i++; }
         else if (!strcmp(a, "--memory") && value) { memory = value; memory_from_file = in_file; i++; }
-        else if (!strcmp(a, "--textures") && value) { texture_pack = value; i++; }
+        else if (!strcmp(a, "--textures") && value) {
+            texture_pack = value;
+            SDL_strlcpy(saved_textures, value, sizeof saved_textures);
+            i++;
+        }
         else if (!strcmp(a, "--dump-textures") && value) { texture_dumps = value; i++; }
         else if (!strcmp(a, "--wait-for-textures")) wait_for_textures = 1;
         else if (!strcmp(a, "--cdda") && value) { kr_disc_cdda(value); i++; }
@@ -1745,6 +1972,8 @@ int main(int argc, char **argv) {
             i++;
         }
         else if (!strcmp(a, "--join") && value) { join = value; i++; }
+        else if (!strcmp(a, "--relay") && value) { relay = value; i++; }
+        else if (!strcmp(a, "--room") && value) { relay_room = (uint32_t)strtoul(value, NULL, 10); i++; }
         else if (!strcmp(a, "--online-players") && value) {
             online_players = (unsigned)strtoul(value, NULL, 10);
             if (online_players < 2 || online_players > KR_NET_PORTS) return usage(argv[0]);
@@ -1789,12 +2018,15 @@ int main(int argc, char **argv) {
         kr_input_print(stdout);
         return 0;
     }
-    if (scale < 1 || scale > 8 || (hosting && join)) return usage(argv[0]);
-    if ((hosting || join) && memory_from_file) {
+    if (scale < 1 || scale > 8 || (hosting && join) || (relay && (hosting || join))) return usage(argv[0]);
+    saved_scale = scale;
+    saved_msaa = msaa;
+    saved_wide = wide;
+    if ((hosting || join || relay) && memory_from_file) {
         fprintf(stderr, "katana-recomp: online: no memory units, whatever options.txt says\n");
         memory = NULL;
     }
-    if ((hosting || join) && (memory || start_state)) {
+    if ((hosting || join || relay) && (memory || start_state)) {
         fprintf(stderr, "katana-recomp: online play takes no memory units and no state to start from: every "
                         "machine has to start the same\n");
         return 2;
@@ -1896,8 +2128,12 @@ int main(int argc, char **argv) {
         SDL_Quit();
         return 1;
     }
+    if (disc) SDL_strlcpy(saved_disc, disc, sizeof saved_disc);
+    if (boot) SDL_strlcpy(saved_boot, boot, sizeof saved_boot);
     kr_safe_points(on_safe_point, NULL);
-    if ((hosting || join) && !go_online(hosting, host_port, online_players, input_delay, hosting ? host_address : join)) {
+    if ((hosting || join || relay) &&
+        !go_online(hosting, host_port, online_players, input_delay, hosting ? host_address : join,
+                   relay, relay_room, relay_host)) {
         if (net) kr_net_close(net);
         net = NULL;
         SDL_Quit();

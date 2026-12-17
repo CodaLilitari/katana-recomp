@@ -1,0 +1,92 @@
+/* Optional 2D game overlay, modal UI routing, and dynamic online session handoff.
+ *
+ * Designed for game-specific native enhancements (in-game Online lobbies, expanded roster
+ * portraits, HUD badges) without altering deterministic game state or baseline builds.
+ * In headless builds, all drawing functions are safe no-ops and classic mode defaults on.
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#ifndef KR_OVERLAY_H
+#define KR_OVERLAY_H
+
+#include <stdint.h>
+
+enum {
+    KR_EV_KEY_DOWN = 1,
+    KR_EV_TEXT     = 2,
+    KR_EV_MOUSE_DOWN = 3,
+    KR_EV_MOUSE_MOVE = 4,
+    KR_EV_PAD_BTN  = 5
+};
+
+enum {
+    KR_OVK_NONE = 0,
+    KR_OVK_UP,
+    KR_OVK_DOWN,
+    KR_OVK_LEFT,
+    KR_OVK_RIGHT,
+    KR_OVK_CONFIRM,
+    KR_OVK_BACK,
+    KR_OVK_BACKSPACE,
+    KR_OVK_TAB,
+    KR_OVK_DELETE,
+    KR_OVK_F5,
+    KR_OVK_F6
+};
+
+typedef struct {
+    int type;
+    unsigned key;
+    char text[32];
+    float mouse_x;   /* virtual 640x480 space (may be <0 or >640 in --wide) */
+    float mouse_y;
+    int mouse_btn;
+} kr_overlay_event;
+
+enum {
+    KR_ONLINE_HOST  = 1,
+    KR_ONLINE_JOIN  = 2,
+    KR_ONLINE_RELAY = 3
+};
+
+typedef struct {
+    int mode;              /* KR_ONLINE_HOST, KR_ONLINE_JOIN, KR_ONLINE_RELAY */
+    int relay_host;        /* for KR_ONLINE_RELAY: 1 = P1/host, 0 = P2/guest */
+    char addr[256];        /* HOST:PORT for join/relay, or bind addr for host ("" = any) */
+    unsigned short port;   /* UDP port for KR_ONLINE_HOST */
+    uint32_t room;         /* room code for KR_ONLINE_RELAY */
+    unsigned delay;        /* input delay frames (1..30) */
+    unsigned rollback;     /* rollback window frames (0..30) */
+} kr_online_launch_req;
+
+/* Runtime environment queries. */
+int kr_overlay_is_player(void);
+int kr_overlay_classic_mode(void);
+int kr_overlay_is_online(void);
+unsigned kr_overlay_net_rtt(void);
+unsigned kr_overlay_net_port(void);
+const char *kr_overlay_net_status(void);
+uint64_t kr_overlay_code_identity(void);
+
+/* Register game overlay callbacks (drawn after kr_gl_render into the internal FBO). */
+void kr_overlay_register(void (*on_draw)(void),
+                         int (*on_event)(const kr_overlay_event *ev),
+                         int (*is_modal)(void));
+
+/* 2D drawing primitives in virtual 640x480 coordinates (centred automatically in --wide).
+ * Colours are 0xRRGGBBAA (big-endian red/green/blue/alpha). */
+void kr_overlay_repack_vertical(float split_src_y, float top_dst_h, float bot_dst_y);
+void kr_overlay_rect(float x, float y, float w, float h, uint32_t rgba);
+void kr_overlay_frame(float x, float y, float w, float h, float thickness, uint32_t rgba);
+void kr_overlay_text(float x, float y, float scale, uint32_t rgba, const char *text);
+void kr_overlay_text_centered(float cx, float y, float scale, uint32_t rgba, const char *text);
+unsigned kr_overlay_create_texture(unsigned w, unsigned h, const uint32_t *rgba);
+void kr_overlay_blit(unsigned tex_id, float x, float y, float w, float h, uint32_t tint_rgba);
+
+/* Relaunch into a clean, bit-identical deterministic online rollback session. */
+void kr_overlay_launch_online(const kr_online_launch_req *req);
+
+/* Return to offline play if currently online (relaunch without --host/--join/--relay). */
+void kr_overlay_leave_online(void);
+
+#endif
