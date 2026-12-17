@@ -66,6 +66,7 @@ uint8_t *kr_vram_ptr(void);
     X(void, AttachShader, (GLuint, GLuint)) \
     X(void, BindBuffer, (GLenum, GLuint)) \
     X(void, BindFramebuffer, (GLenum, GLuint)) \
+    X(void, BindRenderbuffer, (GLenum, GLuint)) \
     X(void, BindSampler, (GLuint, GLuint)) \
     X(void, BindTexture, (GLenum, GLuint)) \
     X(void, BindVertexArray, (GLuint)) \
@@ -87,10 +88,12 @@ uint8_t *kr_vram_ptr(void);
     X(void, DrawArrays, (GLenum, GLint, GLsizei)) \
     X(void, Enable, (GLenum)) \
     X(void, EnableVertexAttribArray, (GLuint)) \
+    X(void, FramebufferRenderbuffer, (GLenum, GLenum, GLenum, GLuint)) \
     X(void, FramebufferTexture2D, (GLenum, GLenum, GLenum, GLuint, GLint)) \
     X(void, GenBuffers, (GLsizei, GLuint *)) \
     X(void, GenerateMipmap, (GLenum)) \
     X(void, GenFramebuffers, (GLsizei, GLuint *)) \
+    X(void, GenRenderbuffers, (GLsizei, GLuint *)) \
     X(void, GenSamplers, (GLsizei, GLuint *)) \
     X(void, GenTextures, (GLsizei, GLuint *)) \
     X(void, GenVertexArrays, (GLsizei, GLuint *)) \
@@ -106,6 +109,7 @@ uint8_t *kr_vram_ptr(void);
     X(void, LinkProgram, (GLuint)) \
     X(void, PixelStorei, (GLenum, GLint)) \
     X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)) \
+    X(void, RenderbufferStorageMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei)) \
     X(void, SamplerParameterf, (GLuint, GLenum, GLfloat)) \
     X(void, SamplerParameteri, (GLuint, GLenum, GLint)) \
     X(void, Scissor, (GLint, GLint, GLsizei, GLsizei)) \
@@ -136,7 +140,7 @@ static const char vertex_source[] =
     "layout(location = 2) in vec4 a_base;\n"       /* bytes B, G, R, A */
     "layout(location = 3) in vec4 a_offset;\n"
     "layout(location = 4) in vec4 a_rect;\n"       /* a sprite's texture rectangle: u, v low, then high */
-    "uniform vec3 u_view;\n"                       /* 2/width, 2/height, position bias */
+    "uniform vec4 u_view;\n"                       /* 2/view_width, 2/height, position bias, wide pad_x */
     "uniform vec2 u_uv_scale;\n"
     "out vec2 v_uv;\n"
     "out vec4 v_base;\n"
@@ -144,7 +148,7 @@ static const char vertex_source[] =
     "flat out vec4 v_rect;\n"
     "void main() {\n"
     "    float w = 1.0 / a_position.z;\n"
-    "    vec2 p = (a_position.xy + u_view.z) * u_view.xy;\n"
+    "    vec2 p = vec2(a_position.x + u_view.w + u_view.z, a_position.y + u_view.z) * u_view.xy;\n"
     "    gl_Position = vec4((p.x - 1.0) * w, (1.0 - p.y) * w, 0.0, w);\n"
     "    v_uv = a_uv * u_uv_scale;\n"
     "    v_rect = a_rect * u_uv_scale.xyxy;\n"
@@ -277,12 +281,17 @@ typedef struct {
 
 static struct {
     int ready;
-    unsigned scale, width, height;           /* internal frame: the tile grid's size times scale */
+    unsigned scale, width, height;           /* internal frame: view_width x grid_height times scale */
     unsigned grid_width, grid_height;        /* the tile grid in pixels, 640 x 480 for most games */
+    unsigned view_width;                     /* grid_width in 4:3, or widened 16:9 width (854 for 480p) */
+    float pad_x;                             /* horizontal margin on each side in grid pixels */
+    unsigned requested_msaa, samples;        /* multisample anti-aliasing sample count (0 = off) */
+    int wide;                                /* 16:9 unstretched wide view */
     kr_recorder *recorder;
     uint32_t alpha_ref, half_offset;
 
     GLuint program, vao, vbo, fbo, color, depth, fog_table, white;
+    GLuint msaa_fbo, msaa_color, msaa_depth;
     GLuint samplers[2][2][3][3];             /* [mipmaps][linear][wrap s][wrap t] */
     float anisotropy;                        /* for the mipmapped ones: 1 is none */
     GLint u_view, u_uv_scale, u_flags, u_shading, u_fog, u_alpha_ref;
@@ -379,7 +388,15 @@ static GLuint target(GLuint id, GLenum internal, GLenum format, GLenum type, uns
 static int resize(unsigned grid_width, unsigned grid_height) {
     g.grid_width = grid_width;
     g.grid_height = grid_height;
-    g.width = grid_width * g.scale;
+    g.view_width = grid_width;
+    g.pad_x = 0.0f;
+    if (g.wide && grid_width * 9u < grid_height * 16u) {
+        unsigned w16 = (grid_height * 16u + 4u) / 9u;
+        if ((w16 - grid_width) & 1u) w16++;
+        g.view_width = w16;
+        g.pad_x = 0.5f * (float)(w16 - grid_width);
+    }
+    g.width = g.view_width * g.scale;
     g.height = grid_height * g.scale;
     g.color = target(g.color, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, g.width, g.height);
     g.depth = target(g.depth, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, g.width, g.height);
@@ -390,10 +407,34 @@ static int resize(unsigned grid_width, unsigned grid_height) {
         fprintf(stderr, "katana-recomp: cannot create the %u x %u frame\n", g.width, g.height);
         return 0;
     }
+    if (g.samples > 1) {
+        if (!g.msaa_fbo) gl.GenFramebuffers(1, &g.msaa_fbo);
+        if (!g.msaa_color) gl.GenRenderbuffers(1, &g.msaa_color);
+        if (!g.msaa_depth) gl.GenRenderbuffers(1, &g.msaa_depth);
+        gl.BindRenderbuffer(GL_RENDERBUFFER, g.msaa_color);
+        gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, (GLsizei)g.samples, GL_RGBA8, (GLsizei)g.width,
+                                          (GLsizei)g.height);
+        gl.BindRenderbuffer(GL_RENDERBUFFER, g.msaa_depth);
+        gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, (GLsizei)g.samples, GL_DEPTH_COMPONENT32F,
+                                          (GLsizei)g.width, (GLsizei)g.height);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, g.msaa_fbo);
+        gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, g.msaa_color);
+        gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g.msaa_depth);
+        if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            fprintf(stderr, "katana-recomp: MSAA %ux framebuffer incomplete; falling back to no MSAA\n", g.samples);
+            g.samples = 0;
+            gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+        }
+    }
     gl.Viewport(0, 0, (GLsizei)g.width, (GLsizei)g.height);
     gl.ClearColor(0, 0, 0, 1);
     gl.Clear(GL_COLOR_BUFFER_BIT);
     return 1;
+}
+
+void kr_gl_configure(unsigned msaa, int wide) {
+    g.requested_msaa = msaa;
+    g.wide = wide != 0;
 }
 
 int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
@@ -450,6 +491,13 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     gl.VertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(vertex), (const void *)offsetof(vertex, rect));
 
     g.scale = scale;
+    g.samples = 0;
+    if (g.requested_msaa > 1) {
+        GLint max_samples = 0;
+        gl.GetIntegerv(0x8D57 /* GL_MAX_SAMPLES */, &max_samples);
+        if (max_samples >= 2)
+            g.samples = g.requested_msaa <= (unsigned)max_samples ? g.requested_msaa : (unsigned)max_samples;
+    }
     gl.GenFramebuffers(1, &g.fbo);
     if (!resize(640, 480)) return 0;
 
@@ -509,9 +557,11 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     kr_state_block("renderer-kept-frames", g.kept, sizeof g.kept, KR_STATE_GAME);
     kr_state_block("renderer-kept-age", &g.kept_age, sizeof g.kept_age, KR_STATE_GAME);
     g.ready = 1;
-    fprintf(stderr, "katana-recomp: OpenGL %s on %s, %u x %u, %s %gx\n", (const char *)gl.GetString(GL_VERSION),
-            (const char *)gl.GetString(GL_RENDERER), g.width, g.height, "anisotropic filtering of pack images",
-            (double)g.anisotropy);
+    fprintf(stderr, "katana-recomp: OpenGL %s on %s, %u x %u%s%s, %s %gx\n", (const char *)gl.GetString(GL_VERSION),
+            (const char *)gl.GetString(GL_RENDERER), g.width, g.height,
+            g.wide ? " (16:9)" : "",
+            g.samples == 8 ? " MSAA 8x" : g.samples == 4 ? " MSAA 4x" : g.samples == 2 ? " MSAA 2x" : "",
+            "anisotropic filtering of pack images", (double)g.anisotropy);
     return 1;
 }
 
@@ -912,7 +962,7 @@ static int add_background(const kr_triangle *plane, unsigned width, unsigned hei
     if (!isfinite(area) || area == 0) return 0;
     kr_vertex corner[4];
     for (unsigned i = 0; i < 4; i++) {
-        double x = (i & 1) ? width : 0, y = (i & 2) ? height : 0;
+        double x = (i & 1) ? ((double)width + (double)g.pad_x) : -(double)g.pad_x, y = (i & 2) ? height : 0;
         double wb = ((x - v[0].x) * (v[2].y - v[0].y) - (y - v[0].y) * (v[2].x - v[0].x)) / area;
         double wc = ((v[1].x - v[0].x) * (y - v[0].y) - (v[1].y - v[0].y) * (x - v[0].x)) / area;
         double w[3] = {1 - wb - wc, wb, wc};
@@ -1028,8 +1078,11 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
         if (b->ymax * TILE + TILE - 1 < y1) y1 = b->ymax * TILE + TILE - 1;
     }
     if (x0 > x1 || y0 > y1) return;
-    gl.Scissor((GLint)(x0 * g.scale), (GLint)(g.height - (y1 + 1) * g.scale),
-               (GLsizei)((x1 - x0 + 1) * g.scale), (GLsizei)((y1 - y0 + 1) * g.scale));
+    GLint sx0 = (g.wide && x0 == 0) ? 0 : (GLint)((x0 + (unsigned)g.pad_x) * g.scale);
+    GLint sx1 = (g.wide && x1 >= g.grid_width - 1) ? (GLint)g.width : (GLint)((x1 + 1 + (unsigned)g.pad_x) * g.scale);
+    if (sx1 <= sx0) return;
+    gl.Scissor(sx0, (GLint)(g.height - (y1 + 1) * g.scale),
+               (GLsizei)(sx1 - sx0), (GLsizei)((y1 - y0 + 1) * g.scale));
 
     int flags = 0;
     float u_scale = 1.0f;
@@ -1171,7 +1224,8 @@ static void render(int incomplete, int seen) {
     }
 
     /* Draw. */
-    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.samples > 1 ? g.msaa_fbo : g.fbo);
+    if (g.samples > 1) gl.Enable(0x809D /* GL_MULTISAMPLE */);
     gl.Viewport(0, 0, (GLsizei)g.width, (GLsizei)g.height);
     gl.Disable(GL_SCISSOR_TEST);
     gl.Disable(GL_CULL_FACE);
@@ -1187,8 +1241,8 @@ static void render(int incomplete, int seen) {
     gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g.vertex_count * sizeof(vertex)), g.vertices, GL_STREAM_DRAW);
 
     /* HALF_OFFSET bit 0 clear means pixels are sampled at their top-left corner. */
-    gl.Uniform3f(g.u_view, 2.0f / (float)g.grid_width, 2.0f / (float)g.grid_height,
-                 (g.half_offset & 1u) ? 0.0f : 0.5f);
+    gl.Uniform4f(g.u_view, 2.0f / (float)g.view_width, 2.0f / (float)g.grid_height,
+                 (g.half_offset & 1u) ? 0.0f : 0.5f, g.pad_x);
     gl.Uniform1f(g.u_alpha_ref, (float)g.alpha_ref);
     rgb(g.u_fog_ram, reg(0xB0));
     rgb(g.u_fog_vert, reg(0xB4));
@@ -1225,6 +1279,13 @@ static void render(int incomplete, int seen) {
     gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     gl.DepthMask(GL_TRUE);
     gl.BindSampler(0, 0);
+    if (g.samples > 1) {
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.msaa_fbo);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g.fbo);
+        gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, 0, 0, (GLint)g.width, (GLint)g.height,
+                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    }
     g.stats.triangles += g.count;
     g.stats.frames++;
 }
@@ -1370,8 +1431,8 @@ void kr_gl_present(int window_width, int window_height) {
     if (!g.ready || window_width <= 0 || window_height <= 0) return;
     /* The largest rectangle of the frame's shape that fits, centred. */
     int w = window_width, h = window_height;
-    if ((long long)w * g.grid_height > (long long)h * g.grid_width) w = (int)((long long)h * g.grid_width / g.grid_height);
-    else h = (int)((long long)w * g.grid_height / g.grid_width);
+    if ((long long)w * g.grid_height > (long long)h * g.view_width) w = (int)((long long)h * g.view_width / g.grid_height);
+    else h = (int)((long long)w * g.grid_height / g.view_width);
     int x = (window_width - w) / 2, y = (window_height - h) / 2;
     gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     gl.Disable(GL_SCISSOR_TEST);

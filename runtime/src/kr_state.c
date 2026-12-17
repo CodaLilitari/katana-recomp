@@ -8,6 +8,7 @@
  */
 #include "kr/kr_state.h"
 
+#include <fenv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -222,6 +223,7 @@ int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size) {
     }
     if (at != end) return 0;
     *c = saved;
+    fesetround((c->fpscr & KR_FPSCR_RM) == 1 ? FE_TOWARDZERO : FE_TONEAREST);
     for (unsigned i = 0; i < part_count; i++) {
         const part *p = &parts[i];
         if (p->has_code) p->code.load(p->code.user, data[i + 1], (size_t)sizes[i + 1], 1);
@@ -505,6 +507,7 @@ int kr_state_rewind(kr_ctx *c, uint64_t id) {
         at += n;
     }
     *c = cp->ctx;
+    fesetround((c->fpscr & KR_FPSCR_RM) == 1 ? FE_TOWARDZERO : FE_TONEAREST);
     cp->undo_count = 0;                     /* what came after it is gone */
     ring_count = target + 1u;
     return 1;

@@ -160,7 +160,7 @@ static void tell(const char *format, ...) {
  * value is a path, which options.txt gives relative to the program's folder. */
 static int takes_value(const char *a) {
     static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
-        "--cdda", "--ramp", "--scale", "--frames", "--load-address", "--states", "--host", "--join",
+        "--cdda", "--ramp", "--scale", "--msaa", "--frames", "--load-address", "--states", "--host", "--join",
         "--online-players", "--input-delay", "--rollback", "--load-state", "--save-state", "--probe", "--shot"};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
         if (!strcmp(a, all[i])) return 1;
@@ -1559,7 +1559,7 @@ static int usage(const char *program) {
     fprintf(stderr,
             "usage: %s [DISC | 1ST_READ.BIN --disc DISC] [--cdda AUDIO] [--ramp MS] [--bindings FILE]\n"
             "       [--memory FOLDER] [--textures FOLDER [--wait-for-textures]] [--dump-textures FOLDER]\n"
-            "       [--scale N] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
+            "       [--scale N] [--msaa 0|2|4|8] [--wide] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
             "       [--host [ADDRESS:]PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
@@ -1662,8 +1662,8 @@ int main(int argc, char **argv) {
     const char *host_address = NULL;
     unsigned host_port = KR_NET_DEFAULT_PORT, online_players = 2, input_delay = 3;
     uint32_t base = 0x8C010000u;
-    unsigned scale = 2;
-    int print_bindings = 0;
+    unsigned scale = 2, msaa = 0;
+    int wide = 0, print_bindings = 0;
     /* Player mode when no argument is a boot executable: options.txt first, then the command line. */
     player_mode = 1;
     for (int i = 1; i < argc; i++) {
@@ -1695,6 +1695,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strcmp(a, "--fullscreen")) fullscreen = 1;
+        else if (!strcmp(a, "--wide")) wide = 1;
         else if (!strcmp(a, "--unthrottled")) unthrottled = 1;
         else if (!strcmp(a, "--no-vsync")) vsync = 0;
         else if (!strcmp(a, "--mute")) mute = 1;
@@ -1717,6 +1718,13 @@ int main(int argc, char **argv) {
             i++;
         }
         else if (!strcmp(a, "--scale") && value) { scale = (unsigned)strtoul(value, NULL, 10); i++; }
+        else if (!strcmp(a, "--msaa") && value) {
+            char *end;
+            unsigned long s = strtoul(value, &end, 10);
+            if (!*value || *end || (s != 0 && s != 2 && s != 4 && s != 8)) return usage(argv[0]);
+            msaa = (unsigned)s;
+            i++;
+        }
         else if (!strcmp(a, "--frames") && value) { frame_limit = strtoull(value, NULL, 10); i++; }
         else if (!strcmp(a, "--load-address") && value) { base = (uint32_t)strtoul(value, NULL, 0); base_given = 1; i++; }
         else if (!strcmp(a, "--states") && value) { state_folder = value; i++; }
@@ -1840,7 +1848,7 @@ int main(int argc, char **argv) {
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
-    window = SDL_CreateWindow(kr_play_name, (int)(640u * (scale > 2 ? 2 : scale)),
+    window = SDL_CreateWindow(kr_play_name, (int)((wide ? 854u : 640u) * (scale > 2 ? 2 : scale)),
                               (int)(480u * (scale > 2 ? 2 : scale)), flags);
     SDL_GLContext gl = window ? SDL_GL_CreateContext(window) : NULL;
     if (!gl) {
@@ -1851,6 +1859,7 @@ int main(int argc, char **argv) {
     /* Pacing follows the virtual clock. Waiting for the display as well only removes
      * tearing; the deadline below already accounts for the time a swap takes. */
     SDL_GL_SetSwapInterval(vsync && !unthrottled ? 1 : 0);
+    kr_gl_configure(msaa, wide);
     if (!kr_gl_init(load_gl, scale) || (texture_pack && !open_pack())) {
         SDL_Quit();
         return 1;

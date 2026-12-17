@@ -7,6 +7,7 @@
 #include "kr/kr.h"
 #include "kr/kr_state.h"
 
+#include <fenv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -636,6 +637,31 @@ static void test_ring_run(kr_ctx *c) {
     puts("A run rewound through checkpoints goes on as it went");
 }
 
+static void test_fpscr_rounding(kr_ctx *c) {
+    /* Verify host FPU rounding mode is restored alongside FPSCR.RM on both load and rewind. */
+    CHECK(kr_state_load(c, start, start_size));
+    kr_set_fpscr(c, 0x00040001u);            /* RM=1: FE_TOWARDZERO */
+    CHECK(fegetround() == FE_TOWARDZERO);
+    size_t sz = kr_state_size();
+    uint8_t *snap = malloc(sz);
+    CHECK(snap && kr_state_save(c, snap, sz) == sz);
+    CHECK(kr_state_ring(4));
+    CHECK(kr_state_checkpoint(c, 1));
+
+    kr_set_fpscr(c, 0x00040000u);            /* RM=0: FE_TONEAREST */
+    CHECK(fegetround() == FE_TONEAREST);
+    CHECK(kr_state_checkpoint(c, 2));
+    CHECK(kr_state_rewind(c, 1));
+    CHECK((c->fpscr & KR_FPSCR_RM) == 1u && fegetround() == FE_TOWARDZERO);
+
+    kr_set_fpscr(c, 0x00040000u);
+    CHECK(fegetround() == FE_TONEAREST);
+    CHECK(kr_state_load(c, snap, sz));
+    CHECK((c->fpscr & KR_FPSCR_RM) == 1u && fegetround() == FE_TOWARDZERO);
+    CHECK(kr_state_ring(0));
+    free(snap);
+}
+
 int main(void) {
     kr_runtime_init();
     kr_state_block("test-game", game_block, sizeof game_block, KR_STATE_GAME);
@@ -660,6 +686,7 @@ int main(void) {
     test_interrupts(c);
     test_checkpoints(c);
     test_ring_run(c);
+    test_fpscr_rounding(c);
     free(start);
     puts("Save state tests passed");
     return 0;

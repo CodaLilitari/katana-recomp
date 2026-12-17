@@ -36,6 +36,13 @@ void kr_maple_set_port_analog(unsigned port, uint8_t x, uint8_t y, uint8_t left_
 void kr_maple_connect(unsigned port, int connected);
 int kr_maple_connected(unsigned port);
 
+/* Read the live controller state for port (0 to 3 for A to D), combining host input,
+ * KR_MAPLE_SCRIPT and KR_MAPLE_START exactly as a Maple Get Condition frame does. For a
+ * native controller library (pd*) that bypasses Maple DMA polling. Returns 1 if the port
+ * has a controller connected, 0 otherwise (filling released/centred defaults). */
+int kr_maple_port_read(unsigned port, uint16_t *buttons, uint8_t *x, uint8_t *y,
+                       uint8_t *left_trigger, uint8_t *right_trigger);
+
 /* Plug a memory unit into expansion socket 1 or 2 of a port's controller, kept in the file
  * at path: a 128 KiB image, read now and written a block at a time as the game saves. A
  * missing file is created, formatted. A NULL path pulls the unit out. Returns 0, or -1

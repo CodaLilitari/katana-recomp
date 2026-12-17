@@ -307,6 +307,43 @@ int kr_maple_connected(unsigned port) {
     return port == 0 || host_connected[port] || port < env_ports || (script_ports >> port & 1u);
 }
 
+int kr_maple_port_read(unsigned port, uint16_t *buttons, uint8_t *x, uint8_t *y,
+                       uint8_t *left_trigger, uint8_t *right_trigger) {
+    if (!kr_maple_connected(port)) {
+        if (buttons) *buttons = 0;
+        if (x) *x = 128;
+        if (y) *y = 128;
+        if (left_trigger) *left_trigger = 0;
+        if (right_trigger) *right_trigger = 0;
+        return 0;
+    }
+    uint16_t sample = host[port].buttons;
+    uint8_t sx = host[port].x, sy = host[port].y, sl = host[port].left, sr = host[port].right;
+    if (start_once < 0) load_inputs();
+    if (script_count) {
+        sample |= scripted_buttons(port);
+        if (scripted_change && script[scripted_change - 1].analog) {
+            sx = script[scripted_change - 1].x;
+            sy = script[scripted_change - 1].y;
+            sl = script[scripted_change - 1].left;
+            sr = script[scripted_change - 1].right;
+        }
+    }
+    if (start_once && port == 0) {
+        sample |= MAPLE_START;
+#ifdef KR_TRACE
+        fprintf(stderr, "katana-recomp: Maple Start supplied on port A\n");
+#endif
+        start_once = 0;
+    }
+    if (buttons) *buttons = sample;
+    if (x) *x = sx;
+    if (y) *y = sy;
+    if (left_trigger) *left_trigger = sl;
+    if (right_trigger) *right_trigger = sr;
+    return 1;
+}
+
 static void put_be16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v >> 8);
     p[1] = (uint8_t)v;
@@ -710,25 +747,9 @@ void kr_maple_frame(kr_ctx *c, uint32_t desc) {
             break;
         }
 
-        uint16_t sample = host[port].buttons;
-        uint8_t x = host[port].x, y = host[port].y, left = host[port].left, right = host[port].right;
-        if (start_once < 0) load_inputs(); /* standalone use without runtime init */
-        if (script_count) {
-            sample |= scripted_buttons(port);
-            if (scripted_change && script[scripted_change - 1].analog) {
-                x = script[scripted_change - 1].x;         /* a change that names them sets them */
-                y = script[scripted_change - 1].y;
-                left = script[scripted_change - 1].left;
-                right = script[scripted_change - 1].right;
-            }
-        }
-        if (start_once && port == 0) {
-            sample |= MAPLE_START;
-#ifdef KR_TRACE
-            fprintf(stderr, "katana-recomp: Maple Start supplied on port A\n");
-#endif
-            start_once = 0;                /* exactly one scripted poll */
-        }
+        uint16_t sample = 0;
+        uint8_t x = 128, y = 128, left = 0, right = 0;
+        kr_maple_port_read(port, &sample, &x, &y, &left, &right);
         respond(c, recv, request, 0x08, 3);
         kr_write32(c, recv + 4, MAPLE_FUNCTION);
         /* Condition bytes in order: buttons (two), right trigger, left trigger, then

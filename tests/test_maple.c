@@ -772,6 +772,29 @@ static void test_memory_units_from_environment(kr_ctx *c) {
     remove("B2.bin");
 }
 
+static void test_port_read(void) {
+    uint16_t buttons = 0xFFFF;
+    uint8_t x = 0, y = 0, l = 0, r = 0;
+
+    kr_maple_connect(1, 0);
+    kr_maple_reset();
+    kr_maple_set_port(0, 0x0084u, 200u, 40u, 180u, 250u);
+    assert(kr_maple_port_read(0, &buttons, &x, &y, &l, &r) == 1);
+    assert(buttons == 0x0084u && x == 200u && y == 40u && l == 180u && r == 250u);
+
+    /* Disconnected port returns 0 and neutral defaults. */
+    assert(kr_maple_port_read(1, &buttons, &x, &y, &l, &r) == 0);
+    assert(buttons == 0 && x == 128u && y == 128u && l == 0 && r == 0);
+
+    /* Connected port B with host input. */
+    kr_maple_connect(1, 1);
+    kr_maple_set_port(1, 0x0002u, 64u, 192u, 90u, 10u);
+    assert(kr_maple_port_read(1, &buttons, &x, &y, &l, &r) == 1);
+    assert(buttons == 0x0002u && x == 64u && y == 192u && l == 90u && r == 10u);
+    kr_maple_connect(1, 0);
+    kr_maple_reset();
+}
+
 int main(void) {
     kr_ctx c = {0};
     test_standalone_input(&c);
@@ -800,6 +823,7 @@ int main(void) {
     test_memory_unit_writes(&c);
     test_memory_unit_sockets(&c);
     test_memory_units_from_environment(&c);
+    test_port_read();
     puts("Maple controller and memory unit tests passed");
     return 0;
 }

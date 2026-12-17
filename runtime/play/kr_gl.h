@@ -23,6 +23,11 @@ typedef struct {
     const char *last_error;             /* why the latest failed request had no scene */
 } kr_gl_stats;
 
+/* Optional rendering enhancements, called before kr_gl_init: msaa is 0 (off) or 2/4/8
+ * multisample anti-aliasing; wide widens the horizontal render canvas to 16:9 around the
+ * centred 4:3 coordinate space so 3D geometry fills widescreen while 2D HUD stays unstretched. */
+void kr_gl_configure(unsigned msaa, int wide);
+
 /* Resolve OpenGL entry points with load (a wrapper around SDL_GL_GetProcAddress) on the
  * current context and create the renderer. scale multiplies the internal resolution,
  * which is the game's tile grid (640 x 480 for most games). Returns 0 and prints the
