@@ -129,16 +129,21 @@ static void test_start_and_mount(kr_ctx *c) {
     /* The first service finds the unit and asks for its size; the second reports it. */
     assert(serve(c) == 0);
     assert(kr_backup_busy());
+    assert(call(c, kr_backup_stat, 0, 0, 0, 0) == KR_BACKUP_BUSY);
     assert(call(c, kr_backup_info, 0, INFO, 0, 0) == KR_BACKUP_BUSY);
     expect_finished(c, 0, KR_BACKUP_SIZE, 15, 1);
     assert(!kr_backup_busy());
+    assert(call(c, kr_backup_stat, 0, 0, 0, 0) == 0);
+    assert(call(c, kr_backup_stat, 8, 0, 0, 0) == 0);
     assert(serve(c) == 0);
 
     /* Not mounted yet: everything is refused. */
     assert(call(c, kr_backup_info, 0, INFO, 0, 0) == KR_BACKUP_NOT_READY);
     assert(call(c, kr_backup_find_first, 0, FOUND, 0, 0) == KR_BACKUP_NOT_READY);
+    assert(call(c, kr_backup_exists, 0, NAME, 0, 0) == KR_BACKUP_NOT_READY);
     assert(call(c, kr_backup_unmount, 0, 0, 0, 0) == KR_BACKUP_NOT_READY);
     assert(call(c, kr_backup_info, 8, INFO, 0, 0) == KR_BACKUP_NOT_READY);
+    assert(call(c, kr_backup_exists, 8, NAME, 0, 0) == KR_BACKUP_NOT_READY);
 
     /* The work area: 15 blocks and 32 bytes, or it is refused at once. */
     assert(call(c, kr_backup_mount, 0, AREA, 7711, 0) == KR_BACKUP_NO_AREA);
@@ -169,14 +174,19 @@ static void test_save(kr_ctx *c) {
 
     /* Six blocks, read back after: the highest free blocks, chained downwards. */
     put_name(NAME, "SWDEMOLI.TIO");
+    assert(call(c, kr_backup_exists, 0, NAME, 0, 0) == KR_BACKUP_NOT_FOUND);
     static const uint8_t date[8] = {0xD0, 0x07, 1, 1, 0, 0, 9, 6};     /* 2000-01-01 00:00:09, Saturday */
     for (unsigned i = 0; i < 8u; i++) kr_write8(c, DATE + i, date[i]);
     fill(DATA, 6, 1);
     assert(save(c, 0, NAME, 6, 0x80000000u) == 0);
     kr_write8(c, DATE + 6, 33);              /* the date was taken with the request */
+    assert(call(c, kr_backup_stat, 0, 0, 0, 0) == KR_BACKUP_BUSY);
+    assert(call(c, kr_backup_exists, 0, NAME, 0, 0) == KR_BACKUP_BUSY);
     assert(save(c, 0, NAME, 6, 0) == KR_BACKUP_BUSY);
     assert(call(c, kr_backup_find_first, 0, FOUND, 0, 0) == KR_BACKUP_BUSY);
     expect_finished(c, 0, KR_BACKUP_SAVE, 0, 12);
+    assert(call(c, kr_backup_stat, 0, 0, 0, 0) == 0);
+    assert(call(c, kr_backup_exists, 0, NAME, 0, 0) == 0);
 
     uint8_t *u = unit_a1();
     static const uint8_t expected[32] = {0x33, 0x00, 0xC7, 0x00, 'S', 'W', 'D', 'E', 'M', 'O', 'L', 'I',
@@ -271,6 +281,7 @@ static void test_replace_and_delete(kr_ctx *c) {
     expect_finished(c, 0, KR_BACKUP_DELETE, 0, 1);
     for (unsigned i = 0; i < 32u; i++) assert(entry(u, 0)[i] == 0);
     test_info(c, 198, 128);
+    assert(call(c, kr_backup_exists, 0, NAME, 0, 0) == KR_BACKUP_NOT_FOUND);
     assert(call(c, kr_backup_delete, 0, NAME, 0, 0) == 0);
     expect_finished(c, 0, KR_BACKUP_DELETE, KR_BACKUP_NOT_FOUND, 1);
 
@@ -363,6 +374,7 @@ static void test_units_and_drives(kr_ctx *c) {
     u[255u * 512u + 7] = 0;
     assert(call(c, kr_backup_info, 0, INFO, 0, 0) == KR_BACKUP_UNFORMATTED);
     assert(call(c, kr_backup_find_first, 0, FOUND, 0, 0) == KR_BACKUP_UNFORMATTED);
+    assert(call(c, kr_backup_exists, 0, NAME, 0, 0) == KR_BACKUP_UNFORMATTED);
     assert(save(c, 0, NAME, 1, 0) == 0);
     expect_finished(c, 0, KR_BACKUP_SAVE, KR_BACKUP_UNFORMATTED, 1);
     u[255u * 512u + 7] = 0x55;

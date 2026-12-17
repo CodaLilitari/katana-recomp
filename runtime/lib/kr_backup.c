@@ -563,6 +563,27 @@ void kr_backup_find_next(kr_ctx *c) {
     if (v) find_from(c, v, v->cursor);
 }
 
+void kr_backup_exists(kr_ctx *c) {
+    struct drive *v = idle_drive(c);
+    if (!v) return;
+    uint8_t *u;
+    uint32_t result = ready(c->r[4], &u);
+    if (result) {
+        c->r[0] = result;
+        return;
+    }
+    char name[13];
+    unsigned n = 0;
+    uint32_t addr = c->r[5];
+    while (n < 12u && addr && (name[n] = (char)kr_read8(c, addr + n))) n++;
+    name[n] = 0;
+    c->r[0] = find(u, name) >= 0 ? 0u : KR_BACKUP_NOT_FOUND;
+}
+
+void kr_backup_stat(kr_ctx *c) {
+    c->r[0] = (c->r[4] < DRIVES && drive[c->r[4]].busy) ? KR_BACKUP_BUSY : 0u;
+}
+
 /* The library's part of a save state. The units themselves are the Maple model's, and
  * outside the console: a save state leaves what is on them as it is. */
 void kr_backup_register_state(void) {

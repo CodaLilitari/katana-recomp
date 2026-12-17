@@ -347,6 +347,8 @@ void kr_files_frame(kr_ctx *c) { serve(c); c->r[0] = 1; }
 void kr_files_serve(kr_ctx *c) { serve(c); c->r[0] = 1; }
 void kr_files_interrupt(kr_ctx *c) { (void)c; }
 
+static void differs(const char *name, const uint32_t *arg, const char *what, uint32_t theirs, uint32_t ours);
+
 static void ask(kr_ctx *c, int aligned) {
     uint32_t file = c->r[4], count = c->r[5], buffer = c->r[6];
     if (!is_open(c, file)) { c->r[0] = (uint32_t)NOT_OPEN; return; }
@@ -361,7 +363,35 @@ static void ask(kr_ctx *c, int aligned) {
         c->r[0] = 0;
         return;
     }
-    int failed = at < (int32_t)FRAME || !kr_disc_read_guest(c, (uint32_t)at - FRAME, count, buffer);
+    int failed;
+    if (lib.quiet && !kr_is_ram(buffer)) {
+        /* Shadow check of a read into non-RAM (e.g. AICA sound RAM): verify the disc
+         * sectors against what the original library wrote without mutating hardware. */
+        failed = at < (int32_t)FRAME;
+        if (!failed) {
+            size_t bytes = (size_t)count * SECTOR;
+            uint8_t *tmp = malloc(bytes);
+            if (!tmp) failed = 1;
+            else {
+                failed = kr_disc_read((uint32_t)at - FRAME, count, tmp) != count;
+                if (!failed) {
+                    for (size_t i = 0; i < bytes; i++) {
+                        uint8_t theirs = kr_read8(c, buffer + (uint32_t)i);
+                        if (theirs != tmp[i]) {
+                            uint32_t a4[4] = {file, count, buffer, 0};
+                            char where[64];
+                            snprintf(where, sizeof where, "non-ram sectors byte %zu of %zu", i, bytes);
+                            differs("kr_files_read", a4, where, theirs, tmp[i]);
+                            break;
+                        }
+                    }
+                }
+                free(tmp);
+            }
+        }
+    } else {
+        failed = at < (int32_t)FRAME || !kr_disc_read_guest(c, (uint32_t)at - FRAME, count, buffer);
+    }
     if (failed)
         fprintf(stderr, "katana-recomp: files: reading %u sectors at frame address %d failed\n", count, at);
     if (lib.log)
@@ -666,6 +696,11 @@ void kr_files_unsupported(kr_ctx *c) {
 static struct {
     uint8_t *ram;
     unsigned long calls, differences;
+    int pending;
+    kr_fn pending_native;
+    kr_ctx pending_twin;
+    uint32_t pending_arg[4];
+    const char *pending_name;
 } check;
 #define RAM_SIZE (16u << 20)
 #define AT(address) ((address) & (RAM_SIZE - 1u))
@@ -737,7 +772,51 @@ static void check_directory(const char *name, const uint32_t *arg, uint32_t dir,
     }
 }
 
+static void run_shadow_check(kr_fn native, kr_ctx *twin, const uint32_t *arg, const char *name,
+                             int has_result, uint32_t result) {
+    int named = native == kr_files_dir_load || native == kr_files_open || native == kr_files_info;
+    if (named && kr_is_ram(arg[0]) && AT(arg[0]) + 256u <= RAM_SIZE)
+        memcpy(check.ram + AT(arg[0]), kr_ram + AT(arg[0]), 256);
+    uint8_t *real = kr_ram;
+    kr_ram = check.ram;
+    lib.quiet = 1;
+    native(twin);
+    lib.quiet = 0;
+    kr_ram = real;
+    check.calls++;
+
+    if (has_result && native != kr_files_finish && native != kr_files_interrupt && result != twin->r[0])
+        differs(name, arg, "result", result, twin->r[0]);
+    if (!lib.work) return;
+    check_records(name, arg, real);
+    if (native == kr_files_start) check_directory(name, arg, arg[3], real);
+    if (native == kr_files_dir_prepare) check_directory(name, arg, arg[0], real);
+    if (native == kr_files_dir_load) check_directory(name, arg, arg[1] ? arg[1] : lib.current, real);
+    if (native == kr_files_dir_set) check_directory(name, arg, lib.current, real);
+    if (native == kr_files_info && (!has_result || result == 0)) check_bytes(name, arg, "answer", arg[1], 9, real);
+    if ((native == kr_files_size || native == kr_files_sectors) && (!has_result || result == 1))
+        check_bytes(name, arg, "answer", arg[1], 4, real);
+    if (native == kr_files_at_end && (!has_result || result == 0)) check_bytes(name, arg, "answer", arg[1], 4, real);
+    if (native == kr_files_audio_poll && (!has_result || result == 0))
+        check_bytes(name, arg, "music", lib.work + POLL, 14, real);
+    if ((native == kr_files_read || native == kr_files_read_unaligned) && has_result &&
+            (int32_t)result > 0 && result < 8192u && kr_is_ram(arg[2]))
+        check_bytes(name, arg, "sectors", arg[2], result * SECTOR, real);
+    if (native == kr_files_read_wait && (!has_result || result == 0) && arg[1] < 8192u && kr_is_ram(arg[2])) {
+        /* The original was cut at the end of the file; so much the replacement read too. */
+        uint32_t file = arg[0], got = peek(real, file + F_TRANSFERRED, 4);
+        if (got <= arg[1] * SECTOR) check_bytes(name, arg, "sectors", arg[2], got, real);
+    }
+}
+
 void kr_files_check(kr_ctx *c, kr_fn original, kr_fn native, const char *name) {
+    /* If a previous blocking call (such as gdFsRead waiting across a VBlank interrupt)
+     * unwound via c->resume before returning, complete its shadow check once non-ISR
+     * code reaches the next file-library call. */
+    if (check.pending && check.ram && native != kr_files_frame && native != kr_files_interrupt) {
+        check.pending = 0;
+        run_shadow_check(check.pending_native, &check.pending_twin, check.pending_arg, check.pending_name, 0, 0);
+    }
     uint32_t arg[4] = {c->r[4], c->r[5], c->r[6], c->r[7]};
     kr_ctx twin = *c;
     if (native == kr_files_start && !check.ram) {
@@ -746,38 +825,18 @@ void kr_files_check(kr_ctx *c, kr_fn original, kr_fn native, const char *name) {
         memcpy(check.ram, kr_ram, RAM_SIZE);
     }
     original(c);
-    if (!check.ram || c->resume) return;
-    int named = native == kr_files_dir_load || native == kr_files_open || native == kr_files_info;
-    if (named && kr_is_ram(arg[0]) && AT(arg[0]) + 256u <= RAM_SIZE)
-        memcpy(check.ram + AT(arg[0]), kr_ram + AT(arg[0]), 256);
-    uint8_t *real = kr_ram;
-    kr_ram = check.ram;
-    lib.quiet = 1;
-    native(&twin);
-    lib.quiet = 0;
-    kr_ram = real;
-    check.calls++;
-
-    uint32_t result = c->r[0];
-    if (native != kr_files_finish && native != kr_files_interrupt && result != twin.r[0])
-        differs(name, arg, "result", result, twin.r[0]);
-    if (!lib.work) return;
-    check_records(name, arg, real);
-    if (native == kr_files_start) check_directory(name, arg, arg[3], real);
-    if (native == kr_files_dir_prepare) check_directory(name, arg, arg[0], real);
-    if (native == kr_files_dir_load) check_directory(name, arg, arg[1] ? arg[1] : lib.current, real);
-    if (native == kr_files_dir_set) check_directory(name, arg, lib.current, real);
-    if (native == kr_files_info && result == 0) check_bytes(name, arg, "answer", arg[1], 9, real);
-    if ((native == kr_files_size || native == kr_files_sectors) && result == 1) check_bytes(name, arg, "answer", arg[1], 4, real);
-    if (native == kr_files_at_end && result == 0) check_bytes(name, arg, "answer", arg[1], 4, real);
-    if (native == kr_files_audio_poll && result == 0) check_bytes(name, arg, "music", lib.work + POLL, 14, real);
-    if ((native == kr_files_read || native == kr_files_read_unaligned) && (int32_t)result > 0 && result < 8192u)
-        check_bytes(name, arg, "sectors", arg[2], result * SECTOR, real);
-    if (native == kr_files_read_wait && result == 0 && arg[1] < 8192u) {
-        /* The original was cut at the end of the file; so much the replacement read too. */
-        uint32_t file = arg[0], got = peek(real, file + F_TRANSFERRED, 4);
-        if (got <= arg[1] * SECTOR) check_bytes(name, arg, "sectors", arg[2], got, real);
+    if (!check.ram) return;
+    if (c->resume) {
+        if (native != kr_files_frame && native != kr_files_interrupt) {
+            check.pending = 1;
+            check.pending_native = native;
+            check.pending_twin = twin;
+            memcpy(check.pending_arg, arg, sizeof arg);
+            check.pending_name = name;
+        }
+        return;
     }
+    run_shadow_check(native, &twin, arg, name, 1, c->r[0]);
 }
 
 /* The library's part of a save state: what it was asked to do and how far it has got. */

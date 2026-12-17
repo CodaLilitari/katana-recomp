@@ -74,6 +74,8 @@ void kr_backup_unmount(kr_ctx *c);        /* R4 drive */
 void kr_backup_info(kr_ctx *c);           /* R4 drive, R5 56 bytes out */
 void kr_backup_find_first(kr_ctx *c);     /* R4 drive, R5 13 bytes out: a file's name */
 void kr_backup_find_next(kr_ctx *c);      /* the same, the next file */
+void kr_backup_exists(kr_ctx *c);         /* R4 drive, R5 name -> 0, KR_BACKUP_NOT_FOUND, or error */
+void kr_backup_stat(kr_ctx *c);           /* R4 drive -> 0 idle, KR_BACKUP_BUSY while busy */
 
 #ifdef __cplusplus
 }
