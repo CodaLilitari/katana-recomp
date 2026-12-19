@@ -92,7 +92,10 @@ void kr_gl_texture_hooks_set(const kr_gl_texture_hooks *hooks);
 void kr_gl_overlay_snapshot(void);
 void kr_gl_overlay_restore(void);
 void kr_gl_overlay_repack_vertical(float split_src_y, float top_dst_h, float bot_dst_y);
+void kr_gl_overlay_repack_bands(float top_src_y0, float top_src_y1, float top_dst_y0, float top_dst_y1,
+                                float bot_src_y0, float bot_src_y1, float bot_dst_y0, float bot_dst_y1);
 unsigned kr_gl_overlay_texture(unsigned width, unsigned height, const uint32_t *rgba);
+unsigned kr_gl_overlay_texture_linear(unsigned width, unsigned height, const uint32_t *rgba);
 void kr_gl_overlay_rect(float x, float y, float w, float h, uint32_t rgba);
 void kr_gl_overlay_blit(unsigned tex_id, float x, float y, float w, float h, uint32_t tint_rgba);
 void kr_gl_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,

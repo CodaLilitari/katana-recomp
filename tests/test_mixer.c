@@ -377,7 +377,48 @@ static void ramps(void) {
     kr_mixer_set_ramp(0);
 }
 
+/* Test stereo saturation, detaching the callback and reset across block boundaries. */
+static unsigned calls, seen;
+static void mix_more(int32_t *sum, unsigned n, void *user) {
+    assert(user == &seen);
+    ++calls;
+    for (unsigned i = 0; i < n; ++i) {
+        assert(sum[2*i]==40000 && sum[2*i+1]==10000);
+        sum[2*i] -= 10000;
+        sum[2*i+1] += ((seen++ & 1) ? -50000 : 25000);
+    }
+}
+static void preclip(void) {
+    start();
+    kr_mixer_cd(disc, ram);
+    disc_left=2000;
+    kr_mixer_cd_send(15,15);
+    for (unsigned i = 0; i < 16; ++i) put16(i * 2, 30000);
+    kr_mixer_open(1,0,32,KR_MIXER_PCM16,0);
+    kr_mixer_key_on(1,1);
+    kr_mixer_set_preclip(mix_more,&seen);
+    run(1025);
+    assert(calls==3 && seen==1025);
+    for (unsigned i = 0; i < frames; ++i) {
+        assert(out[2*i]==30000 && out[2*i+1]==((i&1)?-32768:32767));
+    }
+    kr_mixer_render(now);
+    assert(seen==1025);
+    kr_mixer_set_preclip(NULL,NULL);
+    run(1);
+    assert(seen==1025 && out[0]==32767 && out[1]==10000);
+    kr_mixer_set_preclip(mix_more,&seen);
+    kr_mixer_set_sink(NULL,NULL);
+    kr_mixer_render(now+3);
+    assert(seen==1025);
+    kr_mixer_cd(NULL,NULL);
+    start();
+    run(5);
+    assert(seen==1025 && out[0]==0 && out[1]==0);
+}
+
 int main(void) {
+    preclip();
     disc_input();
     ramps();
     pcm16_plays_once_at_full_level();

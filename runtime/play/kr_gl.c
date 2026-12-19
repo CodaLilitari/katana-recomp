@@ -1565,22 +1565,25 @@ void kr_gl_overlay_restore(void) {
     gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
 }
 
-void kr_gl_overlay_repack_vertical(float split_src_y, float top_dst_h, float bot_dst_y) {
+static GLint ov_map_y(float vy, float gh, GLint h) {
+    GLint py = h - (GLint)(vy / gh * (float)h + 0.5f);
+    if (py < 0) py = 0;
+    if (py > h) py = h;
+    return py;
+}
+
+void kr_gl_overlay_repack_bands(float top_src_y0, float top_src_y1, float top_dst_y0, float top_dst_y1,
+                                float bot_src_y0, float bot_src_y1, float bot_dst_y0, float bot_dst_y1) {
     if (!g.ready || !g.width || !g.height) return;
     if (!g.ov_has_backup) kr_gl_overlay_snapshot();
     if (!g.ov_has_backup || g.ov_backup_w != g.width || g.ov_backup_h != g.height) return;
     float gh = g.grid_height ? (float)g.grid_height : 480.0f;
     GLint h = (GLint)g.height, w = (GLint)g.width;
     /* Virtual Y runs top-down [0..gh]; OpenGL FBO Y runs bottom-up [0..h]. */
-    GLint src_split = h - (GLint)(split_src_y / gh * (float)h + 0.5f);
-    GLint dst_top_lo = h - (GLint)(top_dst_h / gh * (float)h + 0.5f);
-    GLint dst_bot_hi = h - (GLint)(bot_dst_y / gh * (float)h + 0.5f);
-    if (src_split < 0) src_split = 0;
-    if (src_split > h) src_split = h;
-    if (dst_top_lo < 0) dst_top_lo = 0;
-    if (dst_top_lo > h) dst_top_lo = h;
-    if (dst_bot_hi < 0) dst_bot_hi = 0;
-    if (dst_bot_hi > h) dst_bot_hi = h;
+    GLint ts_hi = ov_map_y(top_src_y0, gh, h), ts_lo = ov_map_y(top_src_y1, gh, h);
+    GLint td_hi = ov_map_y(top_dst_y0, gh, h), td_lo = ov_map_y(top_dst_y1, gh, h);
+    GLint bs_hi = ov_map_y(bot_src_y0, gh, h), bs_lo = ov_map_y(bot_src_y1, gh, h);
+    GLint bd_hi = ov_map_y(bot_dst_y0, gh, h), bd_lo = ov_map_y(bot_dst_y1, gh, h);
 
     gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
     gl.Disable(GL_SCISSOR_TEST);
@@ -1589,16 +1592,19 @@ void kr_gl_overlay_repack_vertical(float split_src_y, float top_dst_h, float bot
 
     gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.ov_backup_fbo);
     gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g.fbo);
-    /* Top band: [0..split_src_y] -> [0..top_dst_h] */
-    if (src_split < h && dst_top_lo < h)
-        gl.BlitFramebuffer(0, src_split, w, h, 0, dst_top_lo, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    /* Bottom band: [split_src_y..gh] -> [bot_dst_y..gh] */
-    if (src_split > 0 && dst_bot_hi > 0)
-        gl.BlitFramebuffer(0, 0, w, src_split, 0, 0, w, dst_bot_hi, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (ts_lo < ts_hi && td_lo < td_hi)
+        gl.BlitFramebuffer(0, ts_lo, w, ts_hi, 0, td_lo, w, td_hi, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (bs_lo < bs_hi && bd_lo < bd_hi)
+        gl.BlitFramebuffer(0, bs_lo, w, bs_hi, 0, bd_lo, w, bd_hi, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
 }
 
-unsigned kr_gl_overlay_texture(unsigned width, unsigned height, const uint32_t *rgba) {
+void kr_gl_overlay_repack_vertical(float split_src_y, float top_dst_h, float bot_dst_y) {
+    float gh = g.grid_height ? (float)g.grid_height : 480.0f;
+    kr_gl_overlay_repack_bands(0.0f, split_src_y, 0.0f, top_dst_h, split_src_y, gh, bot_dst_y, gh);
+}
+
+static unsigned ov_create_tex(unsigned width, unsigned height, const uint32_t *rgba, GLint mag_filter) {
     if (!g.ready || !width || !height || !rgba) return 0;
     GLuint id = 0;
     gl.GenTextures(1, &id);
@@ -1607,10 +1613,18 @@ unsigned kr_gl_overlay_texture(unsigned width, unsigned height, const uint32_t *
     gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
     gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_filter);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     return (unsigned)id;
+}
+
+unsigned kr_gl_overlay_texture(unsigned width, unsigned height, const uint32_t *rgba) {
+    return ov_create_tex(width, height, rgba, GL_NEAREST);
+}
+
+unsigned kr_gl_overlay_texture_linear(unsigned width, unsigned height, const uint32_t *rgba) {
+    return ov_create_tex(width, height, rgba, GL_LINEAR);
 }
 
 void kr_gl_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,

@@ -37,6 +37,12 @@ void kr_mixer_reset(const uint8_t *memory, uint32_t size);
 void kr_mixer_set_sink(kr_mixer_sink sink, void *user);
 int kr_mixer_active(void);
 
+/* Optional game audio added to the interleaved stereo sum before clipping.
+ * Runs synchronously on the render thread. Add signed PCM sample values,
+ * keeping the sum within int32_t. NULL detaches. Reset detaches as well. */
+typedef void (*kr_mixer_preclip)(int32_t *sum, unsigned frames, void *user);
+void kr_mixer_set_preclip(kr_mixer_preclip callback, void *user);
+
 /* How many output samples a level, pan or send change on a sounding voice takes to arrive,
  * in a straight line from what is heard to the new setting. 0, the default, is at once,
  * which is what the requests say and what reference digests are made with: a large step

@@ -128,6 +128,12 @@ void kr_overlay_repack_vertical(float split_src_y, float top_dst_h, float bot_ds
     kr_gl_overlay_repack_vertical(split_src_y, top_dst_h, bot_dst_y);
 }
 
+void kr_overlay_repack_bands(float top_src_y0, float top_src_y1, float top_dst_y0, float top_dst_y1,
+                             float bot_src_y0, float bot_src_y1, float bot_dst_y0, float bot_dst_y1) {
+    kr_gl_overlay_repack_bands(top_src_y0, top_src_y1, top_dst_y0, top_dst_y1,
+                               bot_src_y0, bot_src_y1, bot_dst_y0, bot_dst_y1);
+}
+
 void kr_overlay_rect(float x, float y, float w, float h, uint32_t rgba) {
     kr_gl_overlay_rect(x, y, w, h, rgba);
 }
@@ -141,11 +147,16 @@ void kr_overlay_frame(float x, float y, float w, float h, float t, uint32_t rgba
 }
 
 unsigned kr_overlay_create_texture(unsigned w, unsigned h, const uint32_t *rgba) {
-    return kr_gl_overlay_texture(w, h, rgba);
+    return kr_gl_overlay_texture_linear(w, h, rgba);
 }
 
 void kr_overlay_blit(unsigned tex_id, float x, float y, float w, float h, uint32_t tint_rgba) {
     kr_gl_overlay_blit(tex_id, x, y, w, h, tint_rgba);
+}
+
+void kr_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,
+                        float u0, float v0, float u1, float v1, uint32_t tint_rgba) {
+    kr_gl_overlay_blit_uv(tex_id, x, y, w, h, u0, v0, u1, v1, tint_rgba);
 }
 
 static void ensure_font_atlas(void) {

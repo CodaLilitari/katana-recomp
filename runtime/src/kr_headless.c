@@ -664,6 +664,7 @@ int main(int argc, char **argv) {
 
 /* ---- headless stubs for kr_overlay.h -------------------------------------------------------------- */
 int kr_overlay_is_player(void) { return 0; }
+int kr_overlay_agent_observer(kr_agent_observer observer) { (void)observer; return 0; }
 int kr_overlay_classic_mode(void) {
     const char *e = getenv("KR_ENHANCED_HEADLESS");
     return !(e && e[0] && e[0] != '0');
@@ -679,6 +680,9 @@ void kr_overlay_register(void (*on_draw)(void),
     (void)on_draw; (void)on_event; (void)is_modal;
 }
 void kr_overlay_repack_vertical(float a, float b, float c) { (void)a; (void)b; (void)c; }
+void kr_overlay_repack_bands(float a, float b, float c, float d, float e, float f, float g_y, float h) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g_y; (void)h;
+}
 void kr_overlay_rect(float x, float y, float w, float h, uint32_t rgba) {
     (void)x; (void)y; (void)w; (void)h; (void)rgba;
 }
@@ -697,6 +701,11 @@ unsigned kr_overlay_create_texture(unsigned w, unsigned h, const uint32_t *rgba)
 }
 void kr_overlay_blit(unsigned tex, float x, float y, float w, float h, uint32_t rgba) {
     (void)tex; (void)x; (void)y; (void)w; (void)h; (void)rgba;
+}
+void kr_overlay_blit_uv(unsigned tex, float x, float y, float w, float h,
+                        float u0, float v0, float u1, float v1, uint32_t rgba) {
+    (void)tex; (void)x; (void)y; (void)w; (void)h;
+    (void)u0; (void)v0; (void)u1; (void)v1; (void)rgba;
 }
 void kr_overlay_launch_online(const kr_online_launch_req *req) { (void)req; }
 void kr_overlay_leave_online(void) {}

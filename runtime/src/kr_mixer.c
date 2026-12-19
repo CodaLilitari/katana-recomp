@@ -50,6 +50,8 @@ static const uint8_t *ram;
 static uint32_t ram_size;
 static kr_mixer_sink sink;
 static void *sink_user;
+static kr_mixer_preclip preclip;
+static void *preclip_user;
 static uint64_t rendered;
 static int32_t level_gain[256];      /* Q15 */
 static kr_mixer_cd_source cd_source;
@@ -122,6 +124,7 @@ static void defaults(voice *v) {
 
 void kr_mixer_reset(const uint8_t *memory, uint32_t size) {
     tables();
+    kr_mixer_set_preclip(NULL, NULL);
     memset(voices, 0, sizeof voices);
     for (unsigned i = 0; i < KR_MIXER_VOICES; i++) {
         defaults(&voices[i]);
@@ -142,6 +145,11 @@ void kr_mixer_reset(const uint8_t *memory, uint32_t size) {
     kr_state_block("mixer-rendered", &rendered, sizeof rendered, KR_STATE_HOST);
 }
 
+
+void kr_mixer_set_preclip(kr_mixer_preclip callback, void *user) {
+    preclip = callback;
+    preclip_user = user;
+}
 
 void kr_mixer_cd(kr_mixer_cd_source source, void *user) {
     cd_source = source;
@@ -381,6 +389,7 @@ void kr_mixer_render(uint64_t tick) {
                     sum[2u * i + 1u] += (l * cd_gain[0][1] + r * cd_gain[1][1]) >> 15;
                 }
         }
+        if (preclip) preclip(sum, count, preclip_user);
         for (unsigned i = 0; i < 2u * count; i++) out[i] = (int16_t)clamp16(sum[i]);
         sink(out, count, sink_user);
         rendered += count;

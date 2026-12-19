@@ -379,8 +379,9 @@ static void ask(kr_ctx *c, int aligned) {
                         uint8_t theirs = kr_read8(c, buffer + (uint32_t)i);
                         if (theirs != tmp[i]) {
                             uint32_t a4[4] = {file, count, buffer, 0};
-                            char where[64];
-                            snprintf(where, sizeof where, "non-ram sectors byte %zu of %zu", i, bytes);
+                            char where[80];
+                            snprintf(where, sizeof where, "non-ram sectors byte %llu of %llu",
+                                     (unsigned long long)i, (unsigned long long)bytes);
                             differs("kr_files_read", a4, where, theirs, tmp[i]);
                             break;
                         }

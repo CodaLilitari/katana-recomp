@@ -102,10 +102,14 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     if len({src.stem for src in sources}) != len(sources):
         raise ValueError("two source files share a name; rename the --native one")
 
+    # User-provided filenames can contain whitespace or quoting characters.
+    # Keep the response file independent of the names on disk.
+    objects = {src: f"unit-{i}.o" for i, src in enumerate(sources)}
+
     def compile_one(src):
         warnings = (["-w"] if src.parent == gen else CHD_OWN_FLAGS if src.parent == CHD
                     else ["-Wall", "-Wextra", "-Werror"])
-        run([cc, *flags, *warnings, "-c", src, "-o", src.stem + ".o"], 900)
+        run([cc, *flags, *warnings, "-c", src, "-o", objects[src]], 900)
 
     print(f"Compiling {len(sources)} files with {cc} {args.opt} (-j {args.jobs})", flush=True)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -117,7 +121,7 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
             for job in jobs:
                 job.cancel()
 
-    (work / "objects.rsp").write_text("".join(src.stem + ".o\n" for src in sources), encoding="utf-8")
+    (work / "objects.rsp").write_text("".join(name + "\n" for name in objects.values()), encoding="utf-8")
     exe = output_dir / ("kr_play.exe" if windows else "kr_play")
     system = ["-lws2_32"] if windows else ["-lm"]                  # online play: sockets
     if windows and args.gui:

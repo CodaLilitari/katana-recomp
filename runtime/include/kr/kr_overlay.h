@@ -61,6 +61,12 @@ typedef struct {
 
 /* Runtime environment queries. */
 int kr_overlay_is_player(void);
+
+/* Optional, read-only JSON object for an isolated --agent-stdio player.
+ * Called only while the guest is paused. Returns zero in normal play. */
+struct kr_ctx;
+typedef void (*kr_agent_observer)(struct kr_ctx *c, char *dst, unsigned capacity);
+int kr_overlay_agent_observer(kr_agent_observer observer);
 int kr_overlay_classic_mode(void);
 int kr_overlay_is_online(void);
 unsigned kr_overlay_net_rtt(void);
@@ -76,12 +82,16 @@ void kr_overlay_register(void (*on_draw)(void),
 /* 2D drawing primitives in virtual 640x480 coordinates (centred automatically in --wide).
  * Colours are 0xRRGGBBAA (big-endian red/green/blue/alpha). */
 void kr_overlay_repack_vertical(float split_src_y, float top_dst_h, float bot_dst_y);
+void kr_overlay_repack_bands(float top_src_y0, float top_src_y1, float top_dst_y0, float top_dst_y1,
+                             float bot_src_y0, float bot_src_y1, float bot_dst_y0, float bot_dst_y1);
 void kr_overlay_rect(float x, float y, float w, float h, uint32_t rgba);
 void kr_overlay_frame(float x, float y, float w, float h, float thickness, uint32_t rgba);
 void kr_overlay_text(float x, float y, float scale, uint32_t rgba, const char *text);
 void kr_overlay_text_centered(float cx, float y, float scale, uint32_t rgba, const char *text);
 unsigned kr_overlay_create_texture(unsigned w, unsigned h, const uint32_t *rgba);
 void kr_overlay_blit(unsigned tex_id, float x, float y, float w, float h, uint32_t tint_rgba);
+void kr_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,
+                        float u0, float v0, float u1, float v1, uint32_t tint_rgba);
 
 /* Relaunch into a clean, bit-identical deterministic online rollback session. */
 void kr_overlay_launch_online(const kr_online_launch_req *req);

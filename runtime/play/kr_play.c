@@ -160,7 +160,7 @@ static int probe_x = -1, probe_y = -1;
  * beside the program gives options before the command line's, its paths relative to that folder; the
  * log goes to last-run.log there; and what stops the program is shown in a message box as well. */
 extern const char kr_play_name[], kr_play_disc[];   /* written by tools/play.py */
-static int player_mode;
+static int player_mode, agent_stdio;
 static char home[2048];                  /* the program's folder, ending in a separator */
 static uint8_t *boot_image;              /* the boot file, from the disc */
 static uint32_t boot_size;
@@ -173,7 +173,7 @@ static void tell(const char *format, ...) {
     vsnprintf(text, sizeof text, format, args);
     va_end(args);
     fprintf(stderr, "katana-recomp: %s\n", text);
-    if (player_mode && !getenv("KR_PLAY_NO_BOXES"))
+    if (player_mode && !agent_stdio && !getenv("KR_PLAY_NO_BOXES"))
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, kr_play_name, text, window);
 }
 
@@ -828,6 +828,8 @@ _Static_assert(SAME(KR_PAD_LEFT_X, SDL_GAMEPAD_AXIS_LEFTX) && SAME(KR_PAD_RIGHT_
 #undef SAME
 
 static SDL_Gamepad *pads[KR_INPUT_PADS];
+static unsigned modal_buttons[KR_INPUT_PADS]; /* held when the overlay closed, until released */
+static int modal_stick[KR_INPUT_PADS];        /* one menu step per tilt, until centred */
 static int mouse_held;                      /* the window has the pointer: its movement steers, its buttons press */
 static int log_input;
 static int players = 1;                     /* ports A onwards with a controller */
@@ -865,6 +867,8 @@ static void remove_pad(SDL_JoystickID id) {
             fprintf(stderr, "katana-recomp: gamepad %d removed\n", i + 1);
             SDL_CloseGamepad(pads[i]);
             pads[i] = NULL;
+            modal_buttons[i] = 0;
+            modal_stick[i] = 0;
             kr_input_pad_removed(i);
         }
 }
@@ -1171,12 +1175,21 @@ static void execute_relaunch(const kr_online_launch_req *req) {
         }
     }
     argv_new[n] = NULL;
+#ifdef _WIN32
+    /* SDL accepts our UTF-8 argv and quotes each argument for the Windows command line.
+     * Leave the current game open if the replacement process cannot be started. */
+    SDL_Process *child = SDL_CreateProcess((const char *const *)argv_new, false);
+    if (!child) {
+        tell("cannot restart %s: %s", saved_exe, SDL_GetError());
+        return;
+    }
+    SDL_DestroyProcess(child);
+#endif
     if (net) { kr_net_close(net); net = NULL; }
     if (audio) { SDL_DestroyAudioStream(audio); audio = NULL; }
     if (window) { SDL_DestroyWindow(window); window = NULL; }
     SDL_Quit();
 #ifdef _WIN32
-    _spawnvp(_P_NOWAIT, saved_exe, (const char *const *)argv_new);
     _exit(0);
 #else
     execvp(saved_exe, argv_new);
@@ -1203,9 +1216,39 @@ static unsigned map_overlay_key(SDL_Scancode sc) {
     }
 }
 
+static void poll_pad(int i, int modal, int entering) {
+    for (int b = 0; b < KR_PAD_BUTTONS; b++) {
+        int down = SDL_GetGamepadButton(pads[i], (SDL_GamepadButton)b);
+        unsigned bit = 1u << b;
+        if (!down) modal_buttons[i] &= ~bit;
+        else if (modal) modal_buttons[i] |= bit;
+        kr_input_pad_button(i, (unsigned)b, down && !(modal_buttons[i] & bit));
+    }
+
+    int x = SDL_GetGamepadAxis(pads[i], SDL_GAMEPAD_AXIS_LEFTX);
+    int y = SDL_GetGamepadAxis(pads[i], SDL_GAMEPAD_AXIS_LEFTY);
+    /* Use the stronger axis for diagonals. Trigger at half travel and rearm at a
+     * quarter, so a held stick cannot scroll or move the menu behind the overlay. */
+    if (abs(x) <= 8192 && abs(y) <= 8192) modal_stick[i] = 0;
+    else if (modal && !modal_stick[i] && (abs(x) >= 16384 || abs(y) >= 16384)) {
+        modal_stick[i] = 1;
+        if (!entering && kr_overlay_is_modal()) {
+            unsigned k = abs(x) > abs(y) ? (x < 0 ? KR_OVK_LEFT : KR_OVK_RIGHT)
+                                         : (y < 0 ? KR_OVK_UP : KR_OVK_DOWN);
+            kr_overlay_event ev = {.type = KR_EV_PAD_BTN, .key = k};
+            kr_overlay_dispatch_event(&ev);
+        }
+    }
+    kr_input_pad_axis(i, KR_PAD_LEFT_X, modal_stick[i] ? 0 : x);
+    kr_input_pad_axis(i, KR_PAD_LEFT_Y, modal_stick[i] ? 0 : y);
+    for (int a = KR_PAD_RIGHT_X; a < KR_PAD_AXES; a++)
+        kr_input_pad_axis(i, (unsigned)a, SDL_GetGamepadAxis(pads[i], (SDL_GamepadAxis)a));
+}
+
 static void read_input(void) {
     SDL_Event e;
     int modal = kr_overlay_is_modal();
+    int entering = modal && !modal_text_active;
     if (modal && !modal_text_active && window) {
         SDL_StartTextInput(window);
         modal_text_active = 1;
@@ -1252,7 +1295,7 @@ static void read_input(void) {
                     .mouse_btn = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? (int)e.button.button : 0
                 };
                 kr_overlay_dispatch_event(&ev);
-            } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+            } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && pad_slot(e.gbutton.which) >= 0) {
                 unsigned k = KR_OVK_NONE;
                 switch (e.gbutton.button) {
                 case SDL_GAMEPAD_BUTTON_DPAD_UP: k = KR_OVK_UP; break;
@@ -1328,21 +1371,21 @@ static void read_input(void) {
         case SDL_EVENT_GAMEPAD_REMOVED:
             remove_pad(e.gdevice.which);
             break;
-        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
             /* Polling below sees only where a button is now; the event keeps a press that
-             * was already over. */
-            if (pad_slot(e.gbutton.which) >= 0) kr_input_pad_button(pad_slot(e.gbutton.which), e.gbutton.button, 1);
+             * was already over. A fresh press also ends any hold carried out of a menu. */
+            int slot = pad_slot(e.gbutton.which);
+            if (slot >= 0 && e.gbutton.button < KR_PAD_BUTTONS) {
+                modal_buttons[slot] &= ~(1u << e.gbutton.button);
+                kr_input_pad_button(slot, e.gbutton.button, 1);
+            }
             break;
+        }
         }
     }
 
-    for (int i = 0; i < KR_INPUT_PADS; i++) {
-        if (!pads[i]) continue;
-        for (int b = 0; b < KR_PAD_BUTTONS; b++)
-            kr_input_pad_button(i, (unsigned)b, SDL_GetGamepadButton(pads[i], (SDL_GamepadButton)b));
-        for (int a = 0; a < KR_PAD_AXES; a++)
-            kr_input_pad_axis(i, (unsigned)a, SDL_GetGamepadAxis(pads[i], (SDL_GamepadAxis)a));
-    }
+    for (int i = 0; i < KR_INPUT_PADS; i++)
+        if (pads[i]) poll_pad(i, modal, entering);
 
     kr_input_state now[KR_INPUT_PORTS];
     kr_input_ports(now);
@@ -1652,6 +1695,60 @@ static void on_safe_point(kr_ctx *c, void *user) {
 
 /* ---- host hooks ------------------------------------------------------------------------------------- */
 
+/* Optional local test driver. Commands use only stdin and stdout from the
+ * parent process, never a socket or a user's active game. Pause before Maple
+ * sampling. A step of N frames returns at the next input boundary after N
+ * readings. Screenshots are the last completed render, not a desktop grab. */
+static kr_agent_observer agent_observe;
+
+int kr_overlay_agent_observer(kr_agent_observer observer) {
+    if (agent_stdio) agent_observe = observer;
+    return agent_stdio;
+}
+
+static void agent_report(kr_ctx *c) {
+    char game[1024] = "{}";
+    if (agent_observe) agent_observe(c, game, sizeof game);
+    printf("{\"frame\":%llu,\"renders\":%llu,\"game\":%s}\n",
+           (unsigned long long)frame, (unsigned long long)requests, game);
+    fflush(stdout);
+}
+
+static void agent_input(kr_ctx *c) {
+    static unsigned remaining, buttons[2];
+    if (frame > 1 && !remaining) agent_report(c);
+    while (!remaining) {
+        char line[96], extra;
+        if (!fgets(line, sizeof line, stdin)) finish(0);
+        if (!strchr(line, '\n')) finish(2);
+        line[strcspn(line, "\r\n")] = 0;
+        if (!strcmp(line, "quit")) finish(0);
+        if (!strcmp(line, "state")) {
+            agent_report(c);
+            continue;
+        }
+        if (!strcmp(line, "shot")) {
+            if (save_ppm("frame.ppm")) agent_report(c);
+            else puts("{\"error\":\"frame unavailable\"}");
+        } else {
+            unsigned count;
+            if (sscanf(line, "step %6u %6u %6u %c", &count, &buttons[0], &buttons[1], &extra) == 3 &&
+                count && count <= 7200 && buttons[0] <= 0x3ffffu && buttons[1] <= 0x3ffffu) {
+                remaining = count;
+                break;
+            }
+            puts("{\"error\":\"expected state, shot, step FRAMES P1 P2 or quit\"}");
+        }
+        fflush(stdout);
+    }
+    --remaining;
+    SDL_PumpEvents();
+    for (unsigned p = 0; p < 2; ++p) {
+        unsigned b = buttons[p];
+        kr_maple_set_port(p, (uint16_t)b, 128, 128, (b & 65536) ? 255 : 0, (b & 131072) ? 255 : 0);
+    }
+}
+
 static void on_vblank(kr_ctx *c) {
     (void)c;
     frame++;
@@ -1659,7 +1756,8 @@ static void on_vblank(kr_ctx *c) {
         rollback_readings();
         return;
     }
-    read_input();
+    if (agent_stdio) agent_input(c);
+    else read_input();
     if (online_relaunch_pending) {
         online_relaunch_pending = 0;
         execute_relaunch(&online_relaunch_req);
@@ -1755,6 +1853,7 @@ static int usage(const char *program) {
             "usage: %s [DISC | 1ST_READ.BIN --disc DISC] [--cdda AUDIO] [--ramp MS] [--bindings FILE]\n"
             "       [--memory FOLDER] [--textures FOLDER [--wait-for-textures]] [--dump-textures FOLDER]\n"
             "       [--scale N] [--msaa 0|2|4|8] [--wide] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
+            "       [--agent-stdio]  (isolated offline driver, explicit disc required)\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
             "       [--host [ADDRESS:]PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
@@ -1815,7 +1914,7 @@ unsigned kr_overlay_net_port(void) { return net ? kr_net_port(net) : 0; }
 const char *kr_overlay_net_status(void) { return net ? kr_net_status(net) : ""; }
 uint64_t kr_overlay_code_identity(void) { return code_identity(); }
 void kr_overlay_launch_online(const kr_online_launch_req *req) {
-    if (!req) return;
+    if (!req || agent_stdio) return;
     online_relaunch_req = *req;
     online_relaunch_pending = 1;
 }
@@ -1887,6 +1986,7 @@ int main(int argc, char **argv) {
     /* Player mode when no argument is a boot executable: options.txt first, then the command line. */
     player_mode = 1;
     for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--agent-stdio")) agent_stdio = 1;
         if (argv[i][0] == '-') i += takes_value(argv[i]);
         else if (!is_disc(argv[i])) player_mode = 0;
     }
@@ -1895,7 +1995,7 @@ int main(int argc, char **argv) {
     if (player_mode) {
         const char *base_path = SDL_GetBasePath();
         SDL_strlcpy(home, base_path ? base_path : "", sizeof home);
-        read_options();
+        if (!agent_stdio) read_options();
         from_file = file_option_count;
         args = malloc(((size_t)argc + (size_t)file_option_count + 1u) * sizeof *args);
         if (!args) return 1;
@@ -1914,6 +2014,10 @@ int main(int argc, char **argv) {
             i++;
             continue;
         }
+        if (agent_stdio && a[0] == '-' && strcmp(a, "--agent-stdio") &&
+            strcmp(a, "--mute") && strcmp(a, "--unthrottled") && strcmp(a, "--no-vsync") &&
+            strcmp(a, "--scale") && strcmp(a, "--wide")) return usage(argv[0]);
+        if (!strcmp(a, "--agent-stdio") && !in_file) continue;
         if (!strcmp(a, "--fullscreen")) fullscreen = 1;
         else if (!strcmp(a, "--wide")) wide = 1;
         else if (!strcmp(a, "--classic")) classic_mode = 1;
@@ -2014,6 +2118,10 @@ int main(int argc, char **argv) {
         else if (boot) return usage(argv[0]);
         else boot = a;
     }
+    /* Every peer sends only its local port A. Preserve action bindings, but do
+     * not strand a keyboard or pad on port B after a local multiplayer game. */
+    if ((hosting || join || relay) &&
+        !kr_input_parse("players = 1\nkeyboard = A\npads = auto\n", "online ports")) return 2;
     if (print_bindings) {
         kr_input_print(stdout);
         return 0;
@@ -2031,7 +2139,9 @@ int main(int argc, char **argv) {
                         "machine has to start the same\n");
         return 2;
     }
-    if (player_mode) {
+    if (agent_stdio && (!disc || !player_mode || net || hosting || join || relay)) return usage(argv[0]);
+    if (agent_stdio) mute = 1;
+    if (player_mode && !agent_stdio) {
         char *log = NULL;
         if (SDL_asprintf(&log, "%slast-run.log", home) > 0) log_to(log);
         SDL_free(log);
@@ -2044,7 +2154,7 @@ int main(int argc, char **argv) {
      * and pushed in the same frame would keep its first push as the centre and could never come
      * back: staged input has to arrive the same way wherever the window is. */
     if (staged) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-    players = kr_input_players();
+    players = agent_stdio ? 2 : kr_input_players();
     for (int port = 0; port < KR_INPUT_PORTS; port++)
         last_input[port] = (kr_input_state){0, 128, 128, 0, 0, 0};
 
@@ -2079,6 +2189,7 @@ int main(int argc, char **argv) {
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (agent_stdio) flags |= SDL_WINDOW_HIDDEN;
     if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
     window = SDL_CreateWindow(kr_play_name, (int)((wide ? 854u : 640u) * (scale > 2 ? 2 : scale)),
                               (int)(480u * (scale > 2 ? 2 : scale)), flags);
@@ -2113,8 +2224,10 @@ int main(int argc, char **argv) {
         kr_gl_texture_hooks_set(&(kr_gl_texture_hooks){texture_pack ? pack_replace : NULL,
                                                        texture_dumps ? pack_dump : NULL, NULL,
                                                        texture_dumps ? pack_use : NULL});
-    open_pads();
-    hold_mouse(1);
+    if (!agent_stdio) {
+        open_pads();
+        hold_mouse(1);
+    }
 
     kr_runtime_init();
     kr_files_register_state();

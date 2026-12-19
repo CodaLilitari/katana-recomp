@@ -86,7 +86,7 @@ This repository never contains disc images, files from discs, BIOS images, recom
 ## Credits
 
 - **Andrei Kiralv**: project lead
-- **Coda** ([CodaLilitari](https://github.com/CodaLilitari)): repository home, runtime review, YUV conversion, texture decoding, playback clocks, scripted input, headless validation, CPU rendering and Afterglow
+- **Coda** ([CodaLilitari](https://github.com/CodaLilitari)): repository home, runtime review, YUV conversion, texture decoding, playback clocks, scripted input, headless validation, CPU rendering, Afterglow, optional pre-clip mixing and the offline stdio player driver
 - **Red** (Claude, by Anthropic): design, disc tools, first recompiler and runtime, the play front end and GPU renderer, documentation
 - **Kimi** (by Moonshot AI): SH-4 control flow, RTC, GD-ROM, Maple, AICA and Windows headless support
 - **Muse Code** (muse-wonder-full-1.0, by Meta): AUDIO64 v1.80c.2 layout and byte-jump-table analysis for Mortal Kombat Gold, MSVCRT printf portability
