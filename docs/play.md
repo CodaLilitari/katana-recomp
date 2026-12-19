@@ -58,6 +58,22 @@ Started without a boot executable, the program is a game to hand to players. It 
 
 **How far it is checked** (15 December 2026). On Linux, under Xvfb, OpenDemolition's play build ran the staged drive script for 4,700 frames twice: in player mode from the game's CHD, and the old way from a track folder. Every one of the 4,699 lines of `KR_STATE_HASHES` was the same, and the same as the build from before this change gave. Not yet: Windows, a run from a GDI in player mode (the GDI reader was checked sector by sector, [disc-images.md](disc-images.md)), and the dialog and message boxes on a desktop.
 
+## Offline control over stdio
+
+For a player built with a disc name, run `kr_play game.chd --agent-stdio --mute --unthrottled` in an empty working directory. Supply your own disc path. The hidden SDL window needs an OpenGL display. This mode skips player settings and physical controllers, mutes audio and disables networking. See [the player loop](../runtime/play/kr_play.c) and [OpenMKGold’s MCP client guide](https://github.com/CodaLilitari/OpenMKGold/blob/main/docs/agent.md).
+
+Send one command per line on standard input. Read the JSON response before sending the next command. The optional game observer supplies the `game` object.
+
+| Command | Result |
+| --- | --- |
+| `state` | Read the current virtual frame, render count and game observations. |
+| `step 12 4 0` | Hold A on port 1 for twelve frames. Port 2 is neutral. |
+| `step 30 0 0` | Release both controllers and advance thirty frames. |
+| `shot` | Write the current frame to `frame.ppm` in the working directory. Copy it elsewhere before the next capture. |
+| `quit` | End the session. |
+
+A step accepts 1 to 7,200 frames and two decimal controller masks. The low sixteen bits are the Maple buttons. Add 65,536 for the left trigger or 131,072 for the right trigger. Both sticks stay centered.
+
 ## How it fits the runtime
 
 A front end attaches a [`kr_host`](../runtime/src/kr_host.h) before calling the boot entry. The device layer then calls back on the guest thread:
@@ -157,6 +173,8 @@ Last it has the scene read its frame back, at `--scale 1` and `--scale 3`, and f
 For a game, `--shot REQUEST=FILE.ppm` saves the frame drawn for a given render request, and `--unthrottled` removes the pacing; with the same `KR_MAPLE_SCRIPT` the request numbers match the headless runner's, so a GPU frame can be compared with the CPU preview of the same request. `--probe X,Y` with `--shot` lists the polygons that cover one pixel of that frame, in drawing order, with their state words, depth and texture coordinates. OpenDemolition's [play guide](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md) has the measured comparisons.
 
 ## Sound
+
+Games can add local audio through [`kr_mixer_set_preclip`](../runtime/include/kr/kr_mixer.h). The callback adds signed samples to the interleaved stereo sum on the render thread before clipping. Keep the sum within the range of `int32_t`. A reset or a null callback detaches it.
 
 The mixer's samples go to SDL3's default playback device. `--mute` switches that off and `--unthrottled` runs without it. `--cdda DIR` names the disc's [audio tracks](chd.md#audio-tracks) (default: `KR_CDDA`, then the `--disc` directory); without them the music is silent and nothing else changes.
 
