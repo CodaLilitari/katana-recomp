@@ -50,6 +50,7 @@ static const struct { const char *name; uint8_t code; } keys[] = {
     {"Enter", 40}, {"Escape", KR_KEY_ESCAPE}, {"Backspace", 42}, {"Tab", 43}, {"Space", 44},
     {"Minus", 45}, {"Equals", 46}, {"LeftBracket", 47}, {"RightBracket", 48}, {"Backslash", 49},
     {"Semicolon", 51}, {"Apostrophe", 52}, {"Grave", 53}, {"Comma", 54}, {"Period", 55}, {"Slash", 56},
+    {"^", 53}, {"Caret", 53}, /* alternate legends for the physical Grave key */
     {"CapsLock", 57},
     {"F1", 58}, {"F2", 59}, {"F3", 60}, {"F4", 61}, {"F5", KR_KEY_F5}, {"F6", 63}, {"F7", 64}, {"F8", 65},
     {"F9", KR_KEY_F9},
@@ -208,7 +209,10 @@ static void source_name(unsigned source, char *out, size_t size) {
     else {
         const char *name = "?";
         for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
-            if (keys[i].code == source) name = keys[i].name;
+            if (keys[i].code == source) {
+                name = keys[i].name;
+                break; /* Print the first (canonical) name for aliases. */
+            }
         snprintf(out, size, "key:%s", name);
     }
 }

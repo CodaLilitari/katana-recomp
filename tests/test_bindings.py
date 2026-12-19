@@ -24,6 +24,14 @@ def quiet_main(*argv):
 
 @unittest.skipUnless(CC, "no C compiler")
 class Bindings(unittest.TestCase):
+    def test_caret_aliases_print_one_grave_binding(self):
+        with tempfile.TemporaryDirectory(prefix="kr-bindings-test-") as tmp:
+            path = Path(tmp, "controls.txt")
+            path.write_text("a = key:J key:^ key:Caret key:Grave pad:south\n", encoding="ascii")
+            status, out, error = bindings.check([path], CC)
+            self.assertEqual((status, error), (0, ""))
+            self.assertEqual(out.splitlines()[0], "a = key:J key:Grave pad:south")
+
     def test_files_in_order_over_the_built_in_table(self):
         with tempfile.TemporaryDirectory(prefix="kr-bindings-test-") as tmp:
             first, second = Path(tmp, "first.txt"), Path(tmp, "second.txt")

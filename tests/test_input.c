@@ -17,19 +17,25 @@ enum {                                           /* keyboard usage numbers */
     K_ENTER = 40, K_TAB = 43, K_SPACE = 44, K_RIGHT = 79, K_LEFT = 80, K_DOWN = 81, K_UP = 82, K_LSHIFT = 225
 };
 
+static int rest(kr_input_state s) {
+    return s.buttons == 0 && s.x == 128 && s.y == 128 && s.left == 0 && s.right == 0 && s.fast == 0;
+}
+
+/* Check padding in the buffer written by the API. The C calling convention
+ * need not preserve padding when passing or returning a struct by value. */
+static void check_bytes(const kr_input_state *s) {
+    kr_input_state zero;
+    memset(&zero, 0, sizeof zero);
+    zero.x = zero.y = 128;
+    assert((memcmp(s, &zero, sizeof zero) == 0) == rest(*s));
+}
+
 static kr_input_state frame(void) {
     kr_input_state s;
     memset(&s, 0xA5, sizeof s);
     kr_input_frame(&s);
+    check_bytes(&s);
     return s;
-}
-
-static int rest(kr_input_state s) {
-    kr_input_state zero;
-    memset(&zero, 0, sizeof zero);
-    zero.x = zero.y = 128;
-    assert(!memcmp(&s, &zero, sizeof s) == (s.buttons == 0 && s.x == 128 && s.y == 128 && !s.left && !s.right && !s.fast));
-    return s.buttons == 0 && s.x == 128 && s.y == 128 && s.left == 0 && s.right == 0 && s.fast == 0;
 }
 
 static char *printed(void) {                     /* the bindings in force, as text; never freed */
@@ -176,6 +182,25 @@ static void test_pads(void) {
     assert(frame().x == 255);
     kr_input_pad_axis(0, KR_PAD_LEFT_X, -(1 << 20));
     assert(frame().x == 0);
+}
+
+static void test_caret_aliases(void) {
+    const char *names[] = {"Grave", "^", "Caret", "cArEt"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        char line[48];
+        kr_input_reset();
+        assert(kr_input_key_named(names[i]) == 53);
+        snprintf(line, sizeof line, "a = key:%s\n", names[i]);
+        assert(kr_input_parse(line, "alias"));
+        kr_input_key(53, 1);
+        assert(frame().buttons == A);
+        kr_input_key(53, 0);
+        assert(rest(frame()));
+        kr_input_key(K_LSHIFT, 1);
+        kr_input_key(35, 1); /* Shift and the number 6 are separate physical keys. */
+        assert(!(frame().buttons & A));
+        kr_input_release_all();
+    }
 }
 
 static void test_files(void) {
@@ -460,6 +485,7 @@ static void test_mouse_wheel_steering(void) {
 static void ports(kr_input_state out[KR_INPUT_PORTS]) {
     memset(out, 0xA5, KR_INPUT_PORTS * sizeof *out);
     kr_input_ports(out);
+    for (unsigned i = 0; i < KR_INPUT_PORTS; ++i) check_bytes(&out[i]);
 }
 
 static void test_players(void) {
@@ -677,6 +703,7 @@ int main(void) {
     assert(first.buttons == A && first.x == 128);
     test_keyboard();
     test_pads();
+    test_caret_aliases();
     test_files();
     test_wheel();
     test_mouse_turn();

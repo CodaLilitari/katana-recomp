@@ -48,7 +48,7 @@ mouse-steer   = turn
 | `pad:` buttons | `south` `east` `west` `north` (the face buttons by position), `start` `back` `guide`, `left-shoulder` `right-shoulder`, `left-stick` `right-stick` (pressing a stick in), `dpad-up` `dpad-down` `dpad-left` `dpad-right` |
 | `pad:` sticks and triggers | `lstick-left` `lstick-right` `lstick-up` `lstick-down`, the same for `rstick-`, `left-trigger` `right-trigger` |
 
-Keys are named by where they are on a US keyboard, so `key:W` is the same physical key on any layout.
+Keys are named by where they are on a US keyboard, so `key:W` is the same physical key on any layout. For the key immediately left of the number row’s `1`, `key:^` and `key:Caret` are aliases for `key:Grave` (scancode 53). Printed bindings always use `key:Grave`. Shift+6 uses two separate keys.
 
 - **Anything can go on anything.** A key on a stick direction or a trigger pushes it all the way. A pad's stick or trigger on a button presses it from half way.
 - **A pad's stick has a round dead zone**, `pad-deadzone` of its travel (0.15 unless set), and the rest of the travel is stretched over the whole range. So a worn stick rests at rest and full push is still full.
