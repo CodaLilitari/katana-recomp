@@ -1,5 +1,18 @@
 # katana-recomp
 
+**[Download the v0.1.0 toolkit](https://github.com/CodaLilitari/katana-recomp/releases/download/v0.1.0/katana-recomp-v0.1.0-source.zip)** | [Latest release](https://github.com/CodaLilitari/katana-recomp/releases/latest) | [Try it without a disc](#try-the-toolkit-without-a-disc)
+
+## Playing a game?
+
+Each game includes its own graphical one-time setup and a matching copy of Katana. Download the game package, extract the entire archive and open its launcher. Setup builds a local player from your own disc image. You can skip the separate toolkit download.
+
+| Game | Download and setup guide | First launch |
+| --- | --- | --- |
+| OpenDemolition · US V1.001 | [v0.2.0 complete source ZIP](https://github.com/CodaLilitari/OpenDemolition/releases/download/v0.2.0/OpenDemolition-v0.2.0-source.zip) · [Setup screenshots and prerequisites](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md#one-time-setup) | Windows `OpenDemolition.pyw` or Linux `python3 OpenDemolition.pyw` |
+| OpenMKGold · US V1.006 | [v1.1.1 platform packages](https://github.com/CodaLilitari/OpenMKGold/releases/tag/v1.1.1) · [Setup screenshot and prerequisites](https://github.com/CodaLilitari/OpenMKGold/blob/main/docs/play.md#one-time-setup) | Windows `OpenMKGold.exe` or Linux and Apple silicon macOS `./OpenMKGold` |
+
+## About the toolkit
+
 A clean-room toolkit for native PC ports of Sega Dreamcast games built with Sega's Katana SDK. It translates SH-4 instructions into C ahead of time and runs the result on a small runtime, either headless for tests or in a [window you can play in](docs/play.md), with frames drawn on the GPU. Today most SDK libraries still run recompiled over models of the devices beneath them; the [file](docs/files.md) and [save](docs/backup.md) libraries have native replacements a game can switch on. The models are a baseline, not the design: the [roadmap](docs/roadmap.md)'s active phase replaces Shinobi, Kamui2, ADX and Sofdec natively at the boundary game code calls, and retires those models.
 
 **First project** · [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) is a native PC port of the Dreamcast version of *Star Wars: Demolition*. Its [GitLab mirror](https://gitlab.com/codalilitari/opendemolition) fetches this toolkit from GitLab too. Its [21 headless checks](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md#check-the-build) produced matching summaries on Windows and Linux. The [arena report](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/arenas.md#cross-platform-retest) covers all eight level loops. The [Desert graph](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/motion.md#reading-the-graph) shows how controller input changes vehicle positions. You can [inspect an individual render request](docs/preview.md) offline or [run the game in a window](docs/play.md) with keyboard, mouse or gamepad, with its sound mixed natively, [HD texture packs](docs/play.md#texture-packs), [save states](docs/state.md), and [online play](docs/online.md) for two to four players in lockstep or with rollback.

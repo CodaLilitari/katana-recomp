@@ -1,5 +1,7 @@
 # The play front end
 
+**Installing a game?** Follow the illustrated [OpenDemolition setup guide](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md#one-time-setup) or [OpenMKGold setup guide](https://github.com/CodaLilitari/OpenMKGold/blob/main/docs/play.md#one-time-setup). Those launchers handle disc extraction and building. This guide covers Katana's standalone player and manual builds.
+
 `runtime/play` turns a recompiled program into a window you can play in: frames drawn on the GPU as the game requests them, [keyboard, mouse and gamepad input](input.md), and the virtual 60 Hz held against the host clock, with the runtime's [mixed sound](#sound) on the default playback device. The headless runner and its traces are unchanged; this is a second front end on the same runtime.
 
 It needs [SDL3](https://www.libsdl.org) (zlib licence) and an OpenGL 3.3 driver. Nothing from SDL or OpenGL is vendored here. SDL3 is the current SDL line; its audio streams and GPU API are what the sound work and a later renderer will build on.
