@@ -74,6 +74,12 @@ unsigned kr_overlay_net_port(void);
 const char *kr_overlay_net_status(void);
 uint64_t kr_overlay_code_identity(void);
 
+/* Register at startup. The revision identifies compatible enhanced game
+ * rules, independent of which optional resources are installed. The probe
+ * runs once before connecting. The result is fixed for the session. */
+void kr_overlay_register_net_features(uint64_t revision, uint8_t (*probe)(void));
+uint8_t kr_overlay_net_features(void);
+
 /* Register game overlay callbacks (drawn after kr_gl_render into the internal FBO). */
 void kr_overlay_register(void (*on_draw)(void),
                          int (*on_event)(const kr_overlay_event *ev),

@@ -1,7 +1,8 @@
 /* Online play in lockstep over UDP (kr_net.h, docs/online.md).
  *
  * Packets begin "KRNP", a version, a type, the sender's controller port and one more byte.
- * Numbers are little-endian; frames go as 32 bits.
+ * Numbers are little-endian; frames go as 32 bits. Byte 7 carries the offered feature
+ * bits on HELLO and the agreed bits on WELCOME. Older builds send zero for both.
  *
  *   HELLO     guest to host: the guest's identity (64 bits), sent until a WELCOME comes
  *   WELCOME   host to guest: its port, the number of players, the delay, the host's identity
@@ -74,6 +75,7 @@ struct kr_net {
     int hosting, ready, over;
     unsigned port, players, delay;
     uint64_t identity;
+    uint8_t offered, shared, polling;
     unsigned short listening;
     peer peers[KR_NET_PORTS];        /* the host: by port; a guest: [0] is the host */
     kr_net_pad pad[KR_NET_PORTS][RING];
@@ -427,6 +429,12 @@ kr_net *kr_net_relay(const char *relay_address, uint32_t room_code, int is_host,
 }
 
 unsigned short kr_net_listening(const kr_net *n) { return n->listening; }
+void kr_net_offer(kr_net *n, uint8_t features) {
+    if (!n->polling) n->offered = features;
+}
+
+uint8_t kr_net_features(const kr_net *n) { return n->ready ? n->shared : 0; }
+
 int kr_net_ready(const kr_net *n) { return n->ready; }
 unsigned kr_net_port(const kr_net *n) { return n->port; }
 unsigned kr_net_players(const kr_net *n) { return n->players; }
@@ -562,7 +570,7 @@ static void send_due(kr_net *n, uint64_t now) {
     } else if (!n->ready) {
         if (now - n->hello >= HELLO_MS) {
             uint8_t packet[HEADER + 8];
-            header(packet, HELLO, 0, 0);
+            header(packet, HELLO, 0, n->offered);
             put64(packet + HEADER, n->identity);
             send_to(n, &n->peers[0], packet, sizeof packet);
             n->hello = now;
@@ -614,7 +622,7 @@ void kr_net_fingerprint(kr_net *n, uint64_t frame, uint64_t hash) {
 
 static void welcome(kr_net *n, unsigned port) {
     uint8_t packet[HEADER + 12];
-    header(packet, WELCOME, 0, 0);
+    header(packet, WELCOME, 0, n->shared);
     packet[HEADER] = (uint8_t)port;
     packet[HEADER + 1] = (uint8_t)n->players;
     packet[HEADER + 2] = (uint8_t)n->delay;
@@ -645,6 +653,9 @@ static void hello(kr_net *n, const uint8_t *data, size_t size, const struct sock
         send_to(n, &stranger, answer, sizeof answer);
         return;
     }
+    /* Freeze only on first admission. A lost WELCOME must be retried
+     * with precisely the original agreement, even after play starts. */
+    if (n->players == 2) n->shared = n->offered & data[7];
     n->peers[port] = stranger;
     n->peers[port].joined = 1;
     n->peers[port].heard = now_ms();
@@ -752,6 +763,11 @@ static void receive(kr_net *n) {
                 end(n, "the host sent a session this build cannot play");
                 continue;
             }
+            if ((data[7] & ~n->offered) || (n->players != 2 && data[7])) {
+                end(n, "the host selected unsupported session features");
+                continue;
+            }
+            n->shared = data[7];
             start_rings(n);
             for (unsigned q = 0; q < KR_NET_PORTS; q++) n->peers[0].acked[q] = n->delay;
             n->ready = 1;
@@ -771,6 +787,7 @@ static void receive(kr_net *n) {
 
 int kr_net_poll(kr_net *n, unsigned ms) {
     if (n->over) return 0;
+    n->polling = 1;
     fd_set ready;
     FD_ZERO(&ready);
     FD_SET(n->s, &ready);

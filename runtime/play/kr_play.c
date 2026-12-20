@@ -1897,12 +1897,23 @@ extern const uint32_t kr_fn_count;
 extern const kr_fn_entry kr_continuation_table[];
 extern const uint32_t kr_continuation_count;
 
+static uint64_t net_revision;
+static uint8_t (*net_probe)(void);
+
+void kr_overlay_register_net_features(uint64_t revision, uint8_t (*probe)(void)) {
+    net_revision = revision;
+    net_probe = probe;
+}
+
+uint8_t kr_overlay_net_features(void) { return net ? kr_net_features(net) : 0; }
+
 static uint64_t code_identity(void) {
     uint64_t h = UINT64_C(0xCBF29CE484222325);
     for (uint32_t i = 0; i < kr_fn_count; i++) h = (h ^ kr_fn_table[i].addr) * UINT64_C(0x100000001B3);
     for (uint32_t i = 0; i < kr_continuation_count; i++)
         h = (h ^ kr_continuation_table[i].addr) * UINT64_C(0x100000001B3);
     if (classic_mode) h ^= UINT64_C(0x434C415353494301);
+    else h ^= net_revision;
     return h;
 }
 
@@ -1935,6 +1946,8 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
         tell("online: %s", error);
         return 0;
     }
+    uint8_t features = !classic_mode && net_probe ? net_probe() : 0;
+    kr_net_offer(net, features);
     if (hosting)
         fprintf(stderr, "katana-recomp: online: hosting %u players on UDP port %u\n", online_players,
                 (unsigned)kr_net_listening(net));
@@ -1952,6 +1965,9 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
         }
     }
     fprintf(stderr, "katana-recomp: online: %s\n", kr_net_status(net));
+    if (!classic_mode && net_probe)
+        fprintf(stderr, "katana-recomp: online: features local=%02x shared=%02x\n",
+                (unsigned)features, (unsigned)kr_net_features(net));
     set_title();
     return 1;
 }

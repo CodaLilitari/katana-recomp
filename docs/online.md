@@ -14,7 +14,9 @@ Two to four players, each on their own machine, play a game's multiplayer modes 
 
 **Rollback, if asked for.** With `--rollback FRAMES` a machine waits for no one: [below](#rollback).
 
-**Who may join.** A guest says which build it runs (a digest of the code's dispatch tables); the host refuses another build, and a guest who comes when every port is taken. Nothing else is checked when joining. The same disc, the same native libraries and the same game options (for OpenDemolition, `SWD_INSTANT_FILES` and the like) are needed too, and the fingerprints catch any difference within 30 frames.
+**Who may join.** The host checks a digest of the dispatch tables and the enhanced game's optional rules revision. A different build or a full room refuses the guest. Players still need the same disc, native libraries and gameplay options. The simulation fingerprints provide a further check every 30 frames.
+
+**Optional resources.** An enhanced game can call `kr_overlay_register_net_features` at startup with a rules revision and a local probe. Each bit should describe a single verified resource version. Resource presence must stay out of the build identity so players with different installs can play together. Before polling, the player calls `kr_net_offer` with the probe result. In two-player sessions byte 7 of KRNP HELLO carries the guest's offer. The host intersects it with its own bits once at admission and returns that result in byte 7 of every WELCOME, including retries. The guest rejects unsupported bits. `kr_overlay_net_features()` returns the same mask during simulation and rollback. A missing probe, classic mode and larger sessions select zero. Three- and four-player hosts can welcome early guests before the last offer arrives. The relay forwards the existing packets unchanged.
 
 ## Playing
 
@@ -44,6 +46,8 @@ Lockstep makes every frame wait for the latest reading: on a line slower than th
 When it ends, a run says how many rollbacks it made, how many frames it played again (and at most at once), how many frames waited for the others, and what a checkpoint and a rewind took on average.
 
 ## Checks
+
+[`tools/test_net.c`](../tools/test_net.c) runs a standalone UDP loopback check for optional features, including mixed installs, dropped replies and unsupported selections. Build it with `cc -std=c11 tools/test_net.c runtime/play/kr_net.c -o /tmp/test-net` on Linux and run `timeout 10s /tmp/test-net`. On Windows link with `-lws2_32`.
 
 `tools/test_play.py` plays the [Afterglow scene](preview.md#try-it-without-a-disc) online between two processes on one machine, over UDP to 127.0.0.1:
 

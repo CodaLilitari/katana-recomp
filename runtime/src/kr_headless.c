@@ -674,6 +674,11 @@ unsigned kr_overlay_net_rtt(void) { return 0; }
 unsigned kr_overlay_net_port(void) { return 0; }
 const char *kr_overlay_net_status(void) { return ""; }
 uint64_t kr_overlay_code_identity(void) { return 0; }
+void kr_overlay_register_net_features(uint64_t revision, uint8_t (*probe)(void)) {
+    (void)revision;
+    (void)probe;
+}
+uint8_t kr_overlay_net_features(void) { return 0; }
 void kr_overlay_register(void (*on_draw)(void),
                          int (*on_event)(const kr_overlay_event *ev),
                          int (*is_modal)(void)) {

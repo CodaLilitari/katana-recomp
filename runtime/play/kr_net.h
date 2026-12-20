@@ -51,6 +51,12 @@ kr_net *kr_net_relay(const char *relay_address, uint32_t room_code, int is_host,
 /* The UDP port a host listens on (the one it was given, or the one the system chose). */
 unsigned short kr_net_listening(const kr_net *n);
 
+/* Set game-defined optional feature bits before the first poll. A two-player
+ * session shares the intersection. Zero until ready and for larger groups,
+ * where a guest can start before every other player's offer has arrived. */
+void kr_net_offer(kr_net *n, uint8_t features);
+uint8_t kr_net_features(const kr_net *n);
+
 /* Whether every player has joined; until then players and the delay may be unknown to a guest. */
 int kr_net_ready(const kr_net *n);
 unsigned kr_net_port(const kr_net *n);          /* this machine's controller: 0 is port A */
