@@ -86,10 +86,13 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 - [ ] Vibration, changing bindings while the game runs, two people on one keyboard
 - [x] [Texture packs](play.md#texture-packs): textures written out as PNG images named by a digest of the decoded texture, and a pack's images, any size, drawn in their place with mipmaps
 - [x] A dump's list of how each texture is drawn, copies of read-back frames left out, images read in the background, and [a tool that makes a pack with an image model](play.md#upscaling-a-dump-with-a-model)
-- Resolution (an internal scale factor; above 1, [sprites keep the pixels they cover at scale 1](play.md#the-gpu-renderer)), widescreen and frame-pacing hooks
+- Resolution (an internal scale factor; above 1, [sprites keep the pixels they cover at scale 1](play.md#the-gpu-renderer)) and frame-pacing hooks
 - [x] [Online play in lockstep](online.md): two to four machines over UDP, input delay, one host relaying, fingerprints compared every 30 frames
 - [x] [Rollback](online.md#rollback): rewind checkpoints that copy only the pages written ([state.md](state.md#rewinding)), guesses, frames played again unseen; the same game as lockstep in the end
-- [ ] Joining a game in progress, a relay for players behind NAT, keeping time with the others
+- [x] [Keeping time](online.md#rollback) with the others: a machine more than a frame ahead slows down a little
+- [x] Meeting at a relay for players behind NAT (`--relay`, `--room`), with OpenMKGold's lobby and relay server
+- [ ] Joining a game in progress
 - [x] [Disc images](disc-images.md) read directly: CHD (libchdr) and GDI, the same disc as a track folder
 - [x] [Player mode](play.md#player-mode): start from just the disc, its boot file checked against the build's; options file, log file, message boxes
-- [ ] Packages for players (a game's own repository makes them), checked on Windows and Linux; macOS once there is a Mac to build and test on
+- [x] Packages for players, made by each game's own repository: [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition/releases/latest) and [OpenMKGold](https://github.com/CodaLilitari/OpenMKGold/releases/latest) build the player on the player's computer, from their disc
+- [x] Widescreen (`--wide`) and multisampling (`--msaa`), and an overlay for a game's own menus ([`kr_overlay.h`](../runtime/include/kr/kr_overlay.h))

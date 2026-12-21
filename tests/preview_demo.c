@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr.h"
+#ifdef AFTERGLOW_AGAIN
+#include "kr/kr_overlay.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -285,6 +288,17 @@ static void read_back(kr_ctx *c, const char *path) {
     if (!f || fwrite(kr_vram_ptr() + 0x200000u, 2, (size_t)WIDTH * HEIGHT, f) != (size_t)WIDTH * HEIGHT || fclose(f))
         abort();
 }
+
+/* For tools/test_play.py: a menu over the game, open from one frame up to another as
+ * AFTERGLOW_MENU=FROM:TO says, as a game's own overlay menu would be. */
+static unsigned menu_from, menu_to;
+
+static int menu_open(void) {
+    uint64_t frame = kr_cycles / KR_FRAME_CYCLES;
+    return frame >= menu_from && frame < menu_to;
+}
+
+static int menu_event(const kr_overlay_event *ev) { (void)ev; return 1; }
 #endif
 
 static void start(kr_ctx *c) {
@@ -297,6 +311,8 @@ static void start(kr_ctx *c) {
         kr_bad_jump(c, 0x8C010000u, resume);
         return;
     }
+    const char *menu = getenv("AFTERGLOW_MENU");
+    if (menu && sscanf(menu, "%u:%u", &menu_from, &menu_to) == 2) kr_overlay_register(NULL, menu_event, menu_open);
 #endif
     kr_write32(c, 0xFF000038u, 0x10);
 #ifdef AFTERGLOW_AGAIN

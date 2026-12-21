@@ -277,12 +277,13 @@ def check_online(run, exe, boot, tmp, env):
     first, second = (hashes[s].read_text(encoding="ascii") for s in ("host", "guest"))
     if first != second or len(first.splitlines()) < 50:
         return f"online: the two machines' fingerprints differ ({len(first.splitlines())} and {len(second.splitlines())} lines)"
-    # Rollback over a line of 40 to 60 ms each way (KR_NET_LAG): guesses go wrong where a player
-    # presses, the frames since are played again, and each frame ends as lockstep played it.
+    # Rollback over a line of 120 to 140 ms each way (KR_NET_LAG): guesses go wrong where a player
+    # presses, the frames since are played again, and each frame ends as lockstep played it. The
+    # line is longer than the delay even where a frame takes 40 ms to draw.
     rolled = {side: tmp / f"rollback-{side}.txt" for side in ("host", "guest")}
-    result, wrong = session("rollback", {"KR_STATE_HASHES": str(rolled["host"]), "KR_NET_LAG": "40:20",
+    result, wrong = session("rollback", {"KR_STATE_HASHES": str(rolled["host"]), "KR_NET_LAG": "120:20",
                                          "KR_PLAY_INPUT": "10:+J,12:-J"},
-                            {"KR_STATE_HASHES": str(rolled["guest"]), "KR_NET_LAG": "40:20",
+                            {"KR_STATE_HASHES": str(rolled["guest"]), "KR_NET_LAG": "120:20",
                              "KR_PLAY_INPUT": "20:+K,22:-K"}, ("--rollback", "8"))
     if wrong:
         return wrong
@@ -295,6 +296,26 @@ def check_online(run, exe, boot, tmp, env):
             return f"rollback, {side}: status {status}, {len(lines)} lines against lockstep's {len(lockstep)}\n{log}"
     if len(again) != 2 or not sum(again):
         return f"rollback: no frame was played again ({again})\n{host_log}\n{guest_log}"
+    # A menu open on one machine (kr_overlay.h) from frame 20 up to 30: that player's controller is
+    # let go for as long, the game goes on for both, and what the player presses after it arrives.
+    for name, extra, line in (("menu", (), {}), ("menu-rollback", ("--rollback", "8"), {"KR_NET_LAG": "120:20"})):
+        kept = {side: tmp / f"{name}-{side}.txt" for side in ("host", "guest")}
+        result, wrong = session(name, {"KR_STATE_HASHES": str(kept["host"]), "KR_LOG_INPUT": "1", **line},
+                                {"KR_STATE_HASHES": str(kept["guest"]), "KR_LOG_INPUT": "1", "AFTERGLOW_MENU": "20:30",
+                                 "KR_PLAY_INPUT": "10:+K,40:-K,44:+K,46:-K", **line}, extra)
+        if wrong:
+            return wrong
+        host_status, host_log, guest_status, guest_log = result
+        want = ["frame 13 port B buttons 0002", "frame 23 port B buttons 0000", "frame 47 port B buttons 0002",
+                "frame 49 port B buttons 0000"]
+        for side, status, log in (("host", host_status, host_log), ("guest", guest_status, guest_log)):
+            got = [i for i in re.findall(r"input: (frame \d+ port B buttons [0-9A-F]{4})", log) if "frame 0 " not in i]
+            if status or "60 frames" not in log or (not extra and got != want):
+                return f"{name}, {side}: status {status}, inputs {got}\n{log}"
+        first, second = (kept[s].read_text(encoding="ascii") for s in ("host", "guest"))
+        if first != second or len(first.splitlines()) < 50:
+            return (f"{name}: the two machines' fingerprints differ ({len(first.splitlines())} and "
+                    f"{len(second.splitlines())} lines)")
     # The guest's game differs from frame 6: caught at the next fingerprint, on both sides.
     result, wrong = session("differ", {}, {"AFTERGLOW_DIFFER": "1"})
     if wrong:

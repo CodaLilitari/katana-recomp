@@ -8,8 +8,8 @@ Each game includes its own graphical one-time setup and a matching copy of Katan
 
 | Game | Download and setup guide | First launch |
 | --- | --- | --- |
-| OpenDemolition · US V1.001 | [v0.2.0 complete source ZIP](https://github.com/CodaLilitari/OpenDemolition/releases/download/v0.2.0/OpenDemolition-v0.2.0-source.zip) · [Setup screenshots and prerequisites](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md#one-time-setup) | Windows `OpenDemolition.pyw` or Linux `python3 OpenDemolition.pyw` |
-| OpenMKGold · US V1.006 | [v1.1.1 platform packages](https://github.com/CodaLilitari/OpenMKGold/releases/tag/v1.1.1) · [Setup screenshot and prerequisites](https://github.com/CodaLilitari/OpenMKGold/blob/main/docs/play.md#one-time-setup) | Windows `OpenMKGold.exe` or Linux and Apple silicon macOS `./OpenMKGold` |
+| OpenDemolition · US V1.001 | [Latest complete source ZIP](https://github.com/CodaLilitari/OpenDemolition/releases/latest) · [Setup screenshots and prerequisites](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md#one-time-setup) | Windows `OpenDemolition.pyw` or Linux `python3 OpenDemolition.pyw` |
+| OpenMKGold · US V1.006 | [Latest platform packages](https://github.com/CodaLilitari/OpenMKGold/releases/latest) · [Setup screenshot and prerequisites](https://github.com/CodaLilitari/OpenMKGold/blob/main/docs/play.md#one-time-setup) | Windows `OpenMKGold.exe` or Linux and Apple silicon macOS `./OpenMKGold` |
 
 **Playing online?** Follow the [OpenDemolition host and join commands](https://github.com/CodaLilitari/OpenDemolition/blob/main/README.md#play-online) or the [OpenMKGold lobby walkthrough](https://github.com/CodaLilitari/OpenMKGold/blob/main/README.md#play-online). Both games have player guides in English, Spanish, Brazilian Portuguese and French.
 

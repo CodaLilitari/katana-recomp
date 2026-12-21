@@ -1389,13 +1389,17 @@ static void read_input(void) {
 
     kr_input_state now[KR_INPUT_PORTS];
     kr_input_ports(now);
-    if (modal) {
+    if (modal && !net) {
         /* While modal overlay is open, keep game pads neutral so the menu behind stays still. */
         for (int port = 0; port < players; port++)
             kr_maple_set_port((unsigned)port, 0, 128, 128, 0, 0);
         pace_audio(0);
         return;
     }
+    /* Online the game goes on behind the menu, on every machine: this player's controller reads
+     * as let go, and is sent as any reading is. A frame without one would leave a gap that no
+     * later reading fills, and the others waiting for good. */
+    if (modal) now[0] = (kr_input_state){0, 128, 128, 0, 0, 0};
     if (net) {
         if (rollback) rollback_input(&now[0]);
         else online_input(&now[0]);

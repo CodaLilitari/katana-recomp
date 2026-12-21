@@ -13,7 +13,9 @@ prints the path of the new kr_play executable. Run it with a disc image (docs/pl
 
 For a program to hand to players, --name gives it a name (its window, its messages, the
 file it logs to), --disc-name says which disc it plays, --define sets a game's own build
-switches, and --gui makes a Windows program that opens no console window.
+switches, and --gui makes a Windows program that opens no console window. An installer
+that builds on players' computers passes --allow-warnings: compilers differ in what they
+warn about, and a warning should stop a developer, not a player.
 """
 
 import argparse
@@ -108,7 +110,7 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
 
     def compile_one(src):
         warnings = (["-w"] if src.parent == gen else CHD_OWN_FLAGS if src.parent == CHD
-                    else ["-Wall", "-Wextra", "-Werror"])
+                    else ["-w"] if args.allow_warnings else ["-Wall", "-Wextra", "-Werror"])
         run([cc, *flags, *warnings, "-c", src, "-o", objects[src]], 900)
 
     print(f"Compiling {len(sources)} files with {cc} {args.opt} (-j {args.jobs})", flush=True)
@@ -160,6 +162,9 @@ def main(argv=None):
                         help="a preprocessor definition for every file, such as a game's build switch (repeatable)")
     parser.add_argument("--gui", action="store_true",
                         help="on Windows, a program that opens no console window (its log is a file)")
+    parser.add_argument("--allow-warnings", action="store_true",
+                        help="do not stop at a compiler warning: for building on players' computers, whose "
+                             "compilers may warn where ours do not")
     parser.add_argument("--discard-intermediates", action="store_true",
                         help="only retain the executable after compiling in a fresh temporary subdirectory")
     args = parser.parse_args(argv)

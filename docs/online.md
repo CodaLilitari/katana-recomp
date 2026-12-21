@@ -18,6 +18,8 @@ Two to four players, each on their own machine, play a game's multiplayer modes 
 
 **Optional resources.** An enhanced game can call `kr_overlay_register_net_features` at startup with a rules revision and a local probe. Each bit should describe a single verified resource version. Resource presence must stay out of the build identity so players with different installs can play together. Before polling, the player calls `kr_net_offer` with the probe result. In two-player sessions byte 7 of KRNP HELLO carries the guest's offer. The host intersects it with its own bits once at admission and returns that result in byte 7 of every WELCOME, including retries. The guest rejects unsupported bits. `kr_overlay_net_features()` returns the same mask during simulation and rollback. A missing probe, classic mode and larger sessions select zero. Three- and four-player hosts can welcome early guests before the last offer arrives. The relay forwards the existing packets unchanged.
 
+**A game's menu over a session.** A game's own overlay ([`kr_overlay.h`](../runtime/include/kr/kr_overlay.h)) can put a menu over an online game, to leave it for example. The game cannot stop for one player, so it goes on behind the menu on every machine, and the player who opened it has let go of their controller until it closes. What the overlay shows is that machine's own: a game must not let an open menu change what the game does online, or the machines go out of step. Until 21 December an open menu skipped the network, which left a gap in that player's readings and ended the session.
+
 ## Playing
 
 ```sh
@@ -54,7 +56,8 @@ When it ends, a run says how many rollbacks it made, how many frames it played a
 - A stranger's HELLO with another build gets REFUSED.
 - The host presses A at frame 10 and the guest B at frame 20; both machines' games get A on port A at frame 13 and B on port B at frame 23, and nothing else, and the two give the same fingerprints at every frame.
 - A guest whose game differs (a test switch writes one byte of RAM at frame 6) is caught at frame 30, on both machines, and both exit with status 5.
-- The same presses with `--rollback 8` over a line of 40 to 60 ms each way (`KR_NET_LAG=40:20` on both): some frames are played again, and both machines' fingerprint lines are lockstep's, every one, plus the last frame's.
+- The same presses with `--rollback 8` over a line of 120 to 140 ms each way (`KR_NET_LAG=120:20` on both): some frames are played again, and both machines' fingerprint lines are lockstep's, every one, plus the last frame's. The line was 40 to 60 ms until 21 December; on a machine that took long to draw a frame every reading then came in time, and the check failed for want of a wrong guess.
+- The guest opens a menu from frame 20 to 30 while it holds B, in lockstep and with rollback: both games see B let go at frame 23, a press after the menu arrives on time, and the fingerprints agree at every frame.
 - `--host` with `--memory` is refused.
 
 On a game: OpenDemolition's [online.md](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/online.md).
@@ -63,5 +66,5 @@ On a game: OpenDemolition's [online.md](https://github.com/CodaLilitari/OpenDemo
 
 - **Keeping time more finely.** A machine only slows down, 3 ms a frame, when more than a frame ahead; it never hurries, and the line it measures includes up to a frame of the other side's waiting to send.
 - **Joining a game in progress,** by sending the host's state to a newcomer.
-- **A relay server** and finding each other without addresses.
+- **A relay server of the toolkit's own.** `--relay HOST[:PORT] --room CODE` (with `--relay-host` for the host) meets the other player at a relay, and both sides only send outwards, so nobody forwards a port. The relay and a list of open games are OpenMKGold's [`lobby_server.py`](https://github.com/CodaLilitari/OpenMKGold/blob/main/tools/lobby_server.py), on UDP port 7847; a session relayed there [played the same on both sides](https://github.com/CodaLilitari/OpenMKGold/blob/main/docs/online.md). A public one would need somebody to run it.
 - **Each player's own view full screen** instead of the split screen: a game's own matter.
