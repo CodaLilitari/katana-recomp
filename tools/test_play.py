@@ -159,6 +159,57 @@ def check_input(run, exe, boot, tmp, env):
     return None
 
 
+def lists_digest(recording):
+    """kr_gl.c's digest of a recording's lists, worked out from its definition: 64-bit words multiplied
+    and folded in, a single word's bytes one by one. It is part of the fingerprint that online players
+    compare, so it has to stay this number, or a player with an older version falls out of step."""
+    mask = 0xFFFFFFFFFFFFFFFF
+    width, height, segments = recording
+
+    def mixed(h, data):
+        for at in range(0, len(data) // 8 * 8, 8):
+            h = ((h ^ int.from_bytes(data[at:at + 8], "little")) * 0x9E3779B97F4A7C15) & mask
+            h ^= h >> 29
+        for byte in data[len(data) // 8 * 8:]:
+            h = ((h ^ byte) * 0x100000001B3) & mask
+        return h
+
+    h = mixed(0xCBF29CE484222325, struct.pack("<3I", width, height, len(segments)))
+    for parameters in segments:
+        h = mixed(h, struct.pack("<Q", len(parameters)))
+        for words, listed in parameters:
+            h = mixed(mixed(h, words), struct.pack("<I", listed))
+    return h
+
+
+def check_kept_frames(state):
+    """In a save state, each frame kept for reading back has the digest of the lists it was drawn from."""
+    parts, at = {}, 16
+    while at < len(state):
+        n = state[at]
+        name, size = state[at + 1:at + 1 + n].decode("ascii"), struct.unpack_from("<Q", state, at + 2 + n)[0]
+        parts[name] = state[at + 10 + n:at + 10 + n + size]
+        at += 10 + n + size
+    lists, at, digests = parts["renderer-lists"], 0, []
+    for _ in range(4):                          # kr_scene.c: a header of 118 words, then the parameters, 18 words each
+        words = struct.unpack_from("<118I", lists, at)
+        _, count, _, width, height, used = words[:6]
+        at += 4 * 118
+        parameters = []
+        for k in range(count):
+            size, listed = struct.unpack_from("<2I", lists, at + 72 * k + 64)
+            parameters.append((lists[at + 72 * k:at + 72 * k + 4 * size], listed))
+        at += 72 * count
+        segments = [parameters[first:first + n] for first, n in zip(words[6:22:2][:used], words[7:23:2][:used])]
+        digests.append(lists_digest((width, height, segments)))
+    kept, size = parts["renderer-kept-frames"], len(parts["renderer-kept-frames"]) // 4
+    drawn = [struct.unpack_from("<2Q", kept, size * i + 24) for i in range(4)]             # each one's age and digest
+    if not any(age for age, _ in drawn):
+        return "no frame was kept"
+    wrong = [f"{digest:016x}" for age, digest in drawn if age and digest not in digests]
+    return f"digests {wrong} are of none of the recordings {[f'{d:016x}' for d in digests]}" if wrong else None
+
+
 STATE_LINE = re.compile(r"^(\d+) (\d+) ([0-9a-f]{16}) ([0-9a-f]{16})$", re.M)
 
 
@@ -185,6 +236,9 @@ def check_states(run, exe, boot, tmp, env):
     status, log, second = play("second", "--load-state", "ten.state")
     if status or [n for n, *_ in second] != list(range(10, 40)) or "state: loaded ten.state at safe point 10" not in log:
         return f"--load-state: status {status}, safe points {[n for n, *_ in second]}\n{log}"
+    wrong = check_kept_frames((tmp / "ten.state").read_bytes())
+    if wrong:
+        return f"the frames kept in a state: {wrong}"
     seen = {}
     for line in first + second:
         if seen.setdefault(line[0], line) != line:
@@ -236,6 +290,47 @@ def check_pace(run, exe, boot, tmp, env):
     late, frames, latest, lost = int(said[1]), int(said[2]), float(said[3]), int(said[4])
     if frames != 59 or late > frames or time.monotonic() - began < 59 / 60 or (late > 0) != (latest > 4) or lost + 1 < latest:
         return f"pace: {said[0]}, in {time.monotonic() - began:.2f} s"
+    return None
+
+
+def check_rollback_check(run, exe, boot, tmp, env):
+    """--rollback-check goes back after every frame and plays the last few again: what is seen, heard
+    of the controllers and fingerprinted stays as in a run without it, and a game that keeps something
+    outside its state is caught. Returns what is wrong, or None."""
+    def play(name, *options, **extra):
+        prints, picture = tmp / f"{name}.txt", tmp / f"{name}.ppm"
+        result = subprocess.run([*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "70", "--states",
+                                 "check-states", "--shot", f"50={picture}", *options], cwd=tmp, capture_output=True, text=True,
+                                env={**env, "KR_STATE_HASHES": str(prints), "KR_LOG_INPUT": "1", **extra}, timeout=120)
+        log = result.stdout + result.stderr
+        return (result.returncode, log, prints.read_text(encoding="ascii") if prints.is_file() else "",
+                re.findall(r"input: frame .*", log), picture.read_bytes() if picture.is_file() else None)
+
+    # Presses, one of them held at frame 30, which is compared; and a state saved at frame 20 and loaded
+    # at frame 40: the checkpoints start again there.
+    for name, staged in (("plain", "10:+J,12:-J,28:+K,35:-K"), ("loads", "10:+J,12:-J,20:+F5,21:-F5,40:+F9,41:-F9,50:+K,52:-K")):
+        want = play(f"{name}-without", KR_PLAY_INPUT=staged)
+        got = play(f"{name}-check", "--rollback-check", "5", KR_PLAY_INPUT=staged)
+        if want[0] or not want[4] or got[0] or got[2:] != want[2:]:
+            return (f"--rollback-check, {name}: status {want[0]} and {got[0]}; the same fingerprints: {got[2] == want[2]}, "
+                    f"readings: {got[3] == want[3]}, picture: {got[4] == want[4]}\n{got[1]}")
+        said = re.search(r"rollback check: (\d+) frames played again after (\d+) rewinds of 5; the game was as before all "
+                         r"(\d+) times it was compared\n.*rollback check: a checkpoint took [\d.]+ ms on average, a rewind "
+                         r"[\d.]+ ms, a frame played again [\d.]+ ms", got[1])
+        # Each stretch of frames, from the first that has a safe point: the first five of it have
+        # nothing yet to go back five frames to. Frame 70 ends the run before its own.
+        frames = sum(last - first - 4 for first, last in ([(1, 69)] if name == "plain" else [(1, 40), (21, 69)]))
+        if not said or int(said[2]) != frames or int(said[1]) != 5 * frames or int(said[3]) < 2:
+            return f"--rollback-check, {name}: {said and said[0]}, expected {frames} rewinds\n{got[1]}"
+    status, log, *_ = play("forgets", "--rollback-check", "5", AFTERGLOW_FORGETS="1")
+    if status != 5 or "rollback check: frame 30 came out different when it was played again" not in log:
+        return f"--rollback-check, a game that forgets: status {status}\n{log}"
+    for options, reason in ((("--host", "0"), "is for playing alone"), (("--rollback", "3", "--join", "127.0.0.1:1"), "is for playing alone"),
+                            (("--memory", "units"), "takes no memory units")):
+        result = subprocess.run([exe, boot, "--rollback-check", "5", *options], cwd=tmp, env=env, capture_output=True,
+                                text=True, timeout=60)
+        if result.returncode != 2 or reason not in result.stderr:
+            return f"--rollback-check with {options[0]}: status {result.returncode}\n{result.stderr}"
     return None
 
 
@@ -588,6 +683,7 @@ def main(argv=None):
         wrong_states = check_states(wrapper, exe, boot, tmp, env)
         wrong_read_back = check_read_back(wrapper, exe, boot, tmp, env)
         wrong_pace = check_pace(wrapper, exe, boot, tmp, env)
+        wrong_check = check_rollback_check(wrapper, exe, boot, tmp, env)
         wrong_online = check_online(wrapper, exe, boot, tmp, env)
     print(f"{share:.4%} of pixels within {TOLERANCE}/255 of the CPU preview (largest difference {worst})")
     if share < REQUIRED:
@@ -614,6 +710,10 @@ def main(argv=None):
         print(wrong_pace, file=sys.stderr)
         return 1
     print("Pace test passed")
+    if wrong_check:
+        print(wrong_check, file=sys.stderr)
+        return 1
+    print("Rollback check test passed")
     if wrong_online:
         print(wrong_online, file=sys.stderr)
         return 1

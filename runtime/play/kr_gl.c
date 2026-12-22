@@ -266,6 +266,8 @@ typedef struct {
     uint32_t palette[1024];
 } kept_frame;
 
+typedef struct { kr_scene lists; void *held; } undigested_lists;
+
 typedef struct {
     uint64_t key, hash, checked;             /* checked: frame number + 1 of the last hash */
     uint64_t decoded;                        /* frame number + 1 of the last decode */
@@ -320,6 +322,7 @@ static struct {
 
     kept_frame kept[4];                      /* frames the game may read back from video memory */
     uint64_t kept_age;
+    undigested_lists undigested[4];          /* what kept[i].scene is still to be made from, if held */
     struct { uint32_t *argb; unsigned width, height; } read_back[2];   /* the last two it did, top down */
     unsigned read_backs;
     int probing;
@@ -449,6 +452,8 @@ void kr_gl_configure(unsigned msaa, int wide) {
     g.wide = wide != 0;
 }
 
+static void register_state(void);
+
 int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     if (!load || scale < 1 || scale > 8) return 0;
 #define X(ret, name, args) \
@@ -559,15 +564,7 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     }
     g.alpha_ref = 255;
     g.half_offset = 7;
-    /* In save states: the lists the game has sent for the next render, which it may be
-     * part-way through at a safe point, and the two registers kept here. */
-    kr_state_part("renderer-lists", &(kr_state_code){kr_scene_state_size, kr_scene_state_save,
-                                                     kr_scene_state_load, g.recorder}, KR_STATE_GAME);
-    kr_state_block("renderer-alpha-reference", &g.alpha_ref, sizeof g.alpha_ref, KR_STATE_GAME);
-    kr_state_block("renderer-half-offset", &g.half_offset, sizeof g.half_offset, KR_STATE_GAME);
-    /* What a frame read back is drawn from: what the game sees, so GAME, as are the lists. */
-    kr_state_block("renderer-kept-frames", g.kept, sizeof g.kept, KR_STATE_GAME);
-    kr_state_block("renderer-kept-age", &g.kept_age, sizeof g.kept_age, KR_STATE_GAME);
+    register_state();
     g.ready = 1;
     fprintf(stderr, "katana-recomp: OpenGL %s on %s, %u x %u%s%s, %s %gx\n", (const char *)gl.GetString(GL_VERSION),
             (const char *)gl.GetString(GL_RENDERER), g.width, g.height,
@@ -1309,6 +1306,10 @@ static unsigned frame_bytes(uint32_t mode) {
     return mode == 4 ? 3u : mode >= 5 ? 4u : 2u;
 }
 
+/* The lists drawn, as one number. It is part of a save state and of the fingerprint that online
+ * players compare, so it has to stay the number it is: mix_hash over the sizes, then over each
+ * parameter's words and its list's four bytes. The last three of those are zero, which leaves one
+ * multiplication by the fourth power of mix_hash's factor for bytes. */
 static uint64_t scene_digest(const kr_scene *s) {
     uint32_t head[3] = {s->width, s->height, s->segment_count};
     uint64_t h = mix_hash(UINT64_C(0xCBF29CE484222325), (const uint8_t *)head, sizeof head);
@@ -1318,10 +1319,88 @@ static uint64_t scene_digest(const kr_scene *s) {
         for (size_t k = 0; k < s->segments[i].count; k++) {
             const kr_parameter *q = &s->segments[i].parameters[k];
             h = mix_hash(h, (const uint8_t *)q->data, 4u * q->count);
-            h = mix_hash(h, (const uint8_t *)&q->list, sizeof q->list);
+            h = (h ^ q->list) * UINT64_C(0x9FFAAC085635BC91);
         }
     }
     return h;
+}
+
+/* A digest takes a third of a millisecond, and almost none is ever asked for: only when the game
+ * reads that frame back, for a save state, or for a fingerprint. Until then the lists are held. */
+static void digest_kept(unsigned i) {
+    if (!g.undigested[i].held) return;
+    g.kept[i].scene = scene_digest(&g.undigested[i].lists);
+    kr_scene_let_go(g.undigested[i].held);
+    g.undigested[i].held = NULL;
+}
+
+/* The kept frames in a state: whole, with their digests. In a rewind checkpoint: as they are, with
+ * the lists still to be digested held once more for it. */
+#define KEPT_BYTES (sizeof g.kept + sizeof g.undigested)
+
+static size_t kept_size(void *user) { (void)user; return sizeof g.kept; }
+
+static void kept_save(void *user, uint8_t *out) {
+    (void)user;
+    for (unsigned i = 0; i < 4; i++) digest_kept(i);
+    memcpy(out, g.kept, sizeof g.kept);
+}
+
+static void let_go_of_kept(void) {
+    for (unsigned i = 0; i < 4; i++) {
+        if (g.undigested[i].held) kr_scene_let_go(g.undigested[i].held);
+        g.undigested[i].held = NULL;
+    }
+}
+
+static int kept_load(void *user, const uint8_t *in, size_t size, int apply) {
+    (void)user;
+    if (size != sizeof g.kept) return 0;
+    if (!apply) return 1;
+    let_go_of_kept();
+    memcpy(g.kept, in, sizeof g.kept);
+    return 1;
+}
+
+static void kept_keep(void *user, uint8_t *out) {
+    (void)user;
+    memcpy(out, g.kept, sizeof g.kept);
+    memcpy(out + sizeof g.kept, g.undigested, sizeof g.undigested);
+    for (unsigned i = 0; i < 4; i++)
+        if (g.undigested[i].held) kr_scene_hold_again(g.undigested[i].held);
+}
+
+static void kept_back(void *user, const uint8_t *in) {
+    (void)user;
+    let_go_of_kept();
+    memcpy(g.kept, in, sizeof g.kept);
+    memcpy(g.undigested, in + sizeof g.kept, sizeof g.undigested);
+    for (unsigned i = 0; i < 4; i++)
+        if (g.undigested[i].held) kr_scene_hold_again(g.undigested[i].held);
+}
+
+static void kept_drop(void *user, const uint8_t *in) {
+    (void)user;
+    for (unsigned i = 0; i < 4; i++) {
+        void *held;
+        memcpy(&held, in + sizeof g.kept + i * sizeof g.undigested[0] + offsetof(undigested_lists, held), sizeof held);
+        if (held) kr_scene_let_go(held);
+    }
+}
+
+static void register_state(void) {
+    /* In save states: the lists the game has sent for the next render, which it may be
+     * part-way through at a safe point, and the two registers kept here. */
+    kr_state_part("renderer-lists", &(kr_state_code){kr_scene_state_size, kr_scene_state_save,
+                                                     kr_scene_state_load, g.recorder}, KR_STATE_GAME);
+    kr_state_part_keep("renderer-lists", &(kr_state_keep){kr_scene_keep_size(), kr_scene_keep,
+                                                          kr_scene_back, kr_scene_drop});
+    kr_state_block("renderer-alpha-reference", &g.alpha_ref, sizeof g.alpha_ref, KR_STATE_GAME);
+    kr_state_block("renderer-half-offset", &g.half_offset, sizeof g.half_offset, KR_STATE_GAME);
+    /* What a frame read back is drawn from: what the game sees, so GAME, as are the lists. */
+    kr_state_part("renderer-kept-frames", &(kr_state_code){kept_size, kept_save, kept_load, NULL}, KR_STATE_GAME);
+    kr_state_part_keep("renderer-kept-frames", &(kr_state_keep){KEPT_BYTES, kept_keep, kept_back, kept_drop});
+    kr_state_block("renderer-kept-age", &g.kept_age, sizeof g.kept_age, KR_STATE_GAME);
 }
 
 /* The console's renderer writes each frame into video memory, and a game can read it back:
@@ -1349,9 +1428,12 @@ static void keep_frame(const kr_scene *scene) {
             if (g.kept[i].age < g.kept[slot].age) slot = i;
     }
     kept_frame *k = &g.kept[slot];
+    if (g.undigested[slot].held) kr_scene_let_go(g.undigested[slot].held);
+    g.undigested[slot].lists = *scene;
+    g.undigested[slot].held = kr_scene_hold(g.recorder, scene);
     *k = (kept_frame){
         .lo = lo, .hi = hi, .stride = stride, .control = control, .width = scene->width, .height = scene->height,
-        .age = ++g.kept_age, .scene = scene_digest(scene),
+        .age = ++g.kept_age,
         .region = reg(0x2C), .param_cfg = reg(0x7C), .isp_feed = reg(0x98),
         .background_base = reg(0x20), .background_tag = reg(0x8C), .background_depth = reg(0x88),
         .clip_x = reg(0x68), .clip_y = reg(0x6C), .cull = reg(0x78),
@@ -1404,6 +1486,7 @@ void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
     for (unsigned i = 0; i < 4 && slot == 4; i++)
         if (g.kept[i].age && g.kept[i].lo == lo) slot = i;
     if (!g.ready || slot == 4) return;
+    digest_kept(slot);
     const kept_frame *k = &g.kept[slot];
     uint32_t *argb = draw_again(k);
     if (!argb) {                                    /* video memory stays as it was, the same everywhere */

@@ -4,6 +4,7 @@
  */
 #include "kr_scene.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,31 +19,72 @@ typedef struct {
     uint32_t base[LISTS], step[LISTS];
 } layout;
 
+/* Where a recording's parameters are. It stays as it is while anything refers to it. */
+typedef struct {
+    unsigned kept;                      /* by how many rewind checkpoints and holds */
+    kr_parameter data[MAX_PARAMETERS];
+} buffer;
+
 typedef struct {
     kr_scene view;
     layout layouts[KR_MAX_SEGMENTS];
-    kr_parameter *data;
+    buffer *buffer;
+    unsigned place;                     /* 0 to 3: the recordings take turns at four places, and a
+                                         * save state names each one's (once, its own fixed buffer) */
     size_t count;
     const char *invalid;
 } recording;
 
 struct kr_recorder {
     recording history[HISTORY]; /* newest INIT first, independent of render order */
-    kr_parameter storage[HISTORY][MAX_PARAMETERS];
+    buffer **pool;              /* as many as recordings and checkpoints have come to need */
+    unsigned buffers;
     kr_region regions[MAX_REGIONS];
     uint32_t pointers[MAX_REGIONS][LISTS];
 };
 
+/* A buffer that no recording has and nothing refers to, or a new one; NULL without memory. */
+static buffer *find_buffer(kr_recorder *r) {
+    for (unsigned i = 0; i < r->buffers; ++i) {
+        unsigned k = 0;
+        while (k < HISTORY && r->history[k].buffer != r->pool[i]) ++k;
+        if (k == HISTORY && !r->pool[i]->kept) return r->pool[i];
+    }
+    buffer **pool = realloc(r->pool, (r->buffers + 1) * sizeof *pool);
+    if (!pool) return NULL;
+    r->pool = pool;
+    buffer *b = malloc(sizeof *b);
+    if (!b) return NULL;
+    b->kept = 0;
+    return r->pool[r->buffers++] = b;
+}
+
+static buffer *free_buffer(kr_recorder *r) {
+    buffer *b = find_buffer(r);
+    if (!b) {
+        fprintf(stderr, "katana-recomp: out of memory for the lists of a frame\n");
+        abort();
+    }
+    return b;
+}
+
 kr_recorder *kr_recorder_create(void) {
-    kr_recorder *r = malloc(sizeof *r);
-    if (r) {
-        for (unsigned i = 0; i < HISTORY; ++i)
-            r->history[i] = (recording){ .data = r->storage[i] };
+    kr_recorder *r = calloc(1, sizeof *r);
+    for (unsigned i = 0; r && i < HISTORY; ++i) {
+        r->history[i].place = i;
+        r->history[i].buffer = find_buffer(r);
+        if (!r->history[i].buffer) {
+            kr_recorder_free(r);
+            return NULL;
+        }
     }
     return r;
 }
 
 void kr_recorder_free(kr_recorder *r) {
+    if (!r) return;
+    for (unsigned i = 0; i < r->buffers; ++i) free(r->pool[i]);
+    free(r->pool);
     free(r);
 }
 
@@ -58,14 +100,15 @@ static void reserve(kr_recorder *r, int continuation, uint32_t ol) {
             ++i;
             continue;
         }
-        kr_parameter *data = rec->data;
+        const recording empty = { .buffer = rec->buffer, .place = rec->place };
         memmove(rec, rec + 1, (HISTORY - 1 - i) * sizeof *rec);
-        r->history[HISTORY - 1] = (recording){ .data = data };
+        r->history[HISTORY - 1] = empty;
     }
     if (continuation) return;
-    kr_parameter *data = r->history[HISTORY - 1].data;
+    const recording fresh = { .buffer = r->history[HISTORY - 1].buffer, .place = r->history[HISTORY - 1].place };
     memmove(r->history + 1, r->history, (HISTORY - 1) * sizeof r->history[0]);
-    r->history[0] = (recording){ .data = data };
+    r->history[0] = fresh;
+    if (fresh.buffer->kept) r->history[0].buffer = free_buffer(r);
 }
 
 void kr_scene_begin(kr_recorder *r, int continuation, uint32_t ol, uint32_t glob,
@@ -82,7 +125,7 @@ void kr_scene_begin(kr_recorder *r, int continuation, uint32_t ol, uint32_t glob
         return;
     }
     unsigned index = s->segment_count++;
-    s->segments[index].parameters = rec->data + rec->count;
+    s->segments[index].parameters = rec->buffer->data + rec->count;
     layout *l = &rec->layouts[index];
     l->cols = (glob & 63u) + 1;
     l->rows = ((glob >> 16) & 15u) + 1;
@@ -113,9 +156,14 @@ void kr_scene_submit(kr_recorder *r, const uint32_t *data, unsigned count, unsig
         rec->invalid = "parameter_limit";
         return;
     }
-    kr_parameter *p = &rec->data[rec->count++];
-    *p = (kr_parameter){ .count = count, .list = list };
-    memcpy(p->data, data, count * sizeof *data);
+    /* A game sends some twenty thousand of these a frame: copied in halves of a fixed size, which
+     * takes a few moves and no call. A short one's second half is zero, as a save state has it. */
+    kr_parameter *p = &rec->buffer->data[rec->count++];
+    memcpy(p->data, data, 8 * sizeof *data);
+    if (count == 16) memcpy(p->data + 8, data + 8, 8 * sizeof *data);
+    else memset(p->data + 8, 0, 8 * sizeof *data);
+    p->count = count;
+    p->list = list;
     rec->view.segments[n - 1].count++;
 }
 
@@ -264,14 +312,14 @@ void kr_scene_state_save(void *recorder, uint8_t *out) {
     for (unsigned i = 0; i < HISTORY; ++i) {
         const recording *rec = &r->history[i];
         uint32_t words[HEADER_WORDS], *w = words;
-        uint32_t buffer = 0, reason = 0;
-        while (buffer < HISTORY && rec->data != r->storage[buffer]) ++buffer;
+        const kr_parameter *data = rec->buffer->data;
+        uint32_t reason = 0;
         if (rec->invalid) {
             reason = REASONS;                       /* "unknown", unless it is one of these */
             for (unsigned k = 0; k + 1 < REASONS; ++k)
                 if (!strcmp(rec->invalid, reasons[k])) reason = k + 1;
         }
-        *w++ = buffer;
+        *w++ = rec->place;
         *w++ = (uint32_t)rec->count;
         *w++ = reason;
         *w++ = rec->view.width;
@@ -280,7 +328,7 @@ void kr_scene_state_save(void *recorder, uint8_t *out) {
         for (unsigned k = 0; k < KR_MAX_SEGMENTS; ++k) {
             const kr_segment *seg = &rec->view.segments[k];
             int used = k < rec->view.segment_count && seg->parameters;
-            *w++ = used ? (uint32_t)(seg->parameters - rec->data) : 0;
+            *w++ = used ? (uint32_t)(seg->parameters - data) : 0;
             *w++ = used ? (uint32_t)seg->count : 0;
         }
         for (unsigned k = 0; k < KR_MAX_SEGMENTS; ++k) {
@@ -293,12 +341,12 @@ void kr_scene_state_save(void *recorder, uint8_t *out) {
         for (unsigned k = 0; k < HEADER_WORDS; ++k) put_le32(out + 4u * k, words[k]);
         out += 4u * HEADER_WORDS;
         if (little_endian()) {
-            memcpy(out, rec->data, rec->count * sizeof *rec->data);
-            out += rec->count * sizeof *rec->data;
+            memcpy(out, data, rec->count * sizeof *data);
+            out += rec->count * sizeof *data;
             continue;
         }
         for (size_t k = 0; k < rec->count; ++k) {
-            const kr_parameter *q = &rec->data[k];
+            const kr_parameter *q = &data[k];
             for (unsigned j = 0; j < 16; ++j) put_le32(out + 4u * j, q->data[j]);
             put_le32(out + 64, q->count);
             put_le32(out + 68, q->list);
@@ -310,14 +358,14 @@ void kr_scene_state_save(void *recorder, uint8_t *out) {
 int kr_scene_state_load(void *recorder, const uint8_t *in, size_t size, int apply) {
     kr_recorder *r = recorder;
     const uint8_t *at = in, *end = in + size;
-    unsigned buffers = 0;
+    unsigned places = 0;
     for (unsigned i = 0; i < HISTORY; ++i) {
         if ((size_t)(end - at) < 4u * HEADER_WORDS) return 0;
-        uint32_t buffer = read_le32(at), count = read_le32(at + 4), reason = read_le32(at + 8);
-        if (buffer >= HISTORY || (buffers >> buffer & 1u) || count > MAX_PARAMETERS || reason > REASONS ||
+        uint32_t place = read_le32(at), count = read_le32(at + 4), reason = read_le32(at + 8);
+        if (place >= HISTORY || (places >> place & 1u) || count > MAX_PARAMETERS || reason > REASONS ||
                 read_le32(at + 20) > KR_MAX_SEGMENTS)
             return 0;
-        buffers |= 1u << buffer;
+        places |= 1u << place;
         for (unsigned k = 0; k < KR_MAX_SEGMENTS; ++k)
             if ((uint64_t)read_le32(at + 24 + 8 * k) + read_le32(at + 28 + 8 * k) > count) return 0;
         at += 4u * HEADER_WORDS;
@@ -332,10 +380,12 @@ int kr_scene_state_load(void *recorder, const uint8_t *in, size_t size, int appl
     if (at != end) return 0;
     if (!apply) return 1;
     at = in;
+    for (unsigned i = 0; i < HISTORY; ++i) r->history[i].buffer = NULL;
     for (unsigned i = 0; i < HISTORY; ++i) {
         recording *rec = &r->history[i];
-        uint32_t buffer = read_le32(at), reason = read_le32(at + 8);
-        *rec = (recording){ .data = r->storage[buffer], .count = read_le32(at + 4) };
+        kr_parameter *data = (rec->buffer = free_buffer(r))->data;
+        uint32_t reason = read_le32(at + 8);
+        *rec = (recording){ .buffer = rec->buffer, .place = read_le32(at), .count = read_le32(at + 4) };
         rec->invalid = reason ? reasons[reason - 1] : NULL;
         rec->view.width = read_le32(at + 12);
         rec->view.height = read_le32(at + 16);
@@ -343,7 +393,7 @@ int kr_scene_state_load(void *recorder, const uint8_t *in, size_t size, int appl
         const uint8_t *w = at + 24;
         for (unsigned k = 0; k < KR_MAX_SEGMENTS; ++k, w += 8)
             if (k < rec->view.segment_count)
-                rec->view.segments[k] = (kr_segment){ rec->data + read_le32(w), read_le32(w + 4) };
+                rec->view.segments[k] = (kr_segment){ data + read_le32(w), read_le32(w + 4) };
         for (unsigned k = 0; k < KR_MAX_SEGMENTS; ++k) {
             layout *l = &rec->layouts[k];
             l->cols = read_le32(w);
@@ -354,12 +404,12 @@ int kr_scene_state_load(void *recorder, const uint8_t *in, size_t size, int appl
         }
         at += 4u * HEADER_WORDS;
         if (little_endian()) {
-            memcpy(rec->data, at, rec->count * sizeof *rec->data);
-            at += rec->count * sizeof *rec->data;
+            memcpy(data, at, rec->count * sizeof *data);
+            at += rec->count * sizeof *data;
             continue;
         }
         for (size_t k = 0; k < rec->count; ++k, at += 4u * PARAMETER_WORDS) {
-            kr_parameter *q = &rec->data[k];
+            kr_parameter *q = &data[k];
             for (unsigned j = 0; j < 16; ++j) q->data[j] = read_le32(at + 4u * j);
             q->count = read_le32(at + 64);
             q->list = read_le32(at + 68);
@@ -367,3 +417,42 @@ int kr_scene_state_load(void *recorder, const uint8_t *in, size_t size, int appl
     }
     return 1;
 }
+
+/* ---- rewind checkpoints (kr_state_part_keep) --------------------------------------------------
+ * Kept by reference: the history as it lies, pointers and all, and each buffer counted. What a
+ * checkpoint refers to stays as it was: parameters are added after those it counts, by the same
+ * recording, and a new recording takes a buffer no checkpoint refers to. Going back drops every
+ * later checkpoint, so nothing else counted what is then written over. */
+size_t kr_scene_keep_size(void) { return sizeof(recording) * HISTORY; }
+
+void kr_scene_keep(void *recorder, uint8_t *out) {
+    kr_recorder *r = recorder;
+    memcpy(out, r->history, sizeof r->history);
+    for (unsigned i = 0; i < HISTORY; ++i) ++r->history[i].buffer->kept;
+}
+
+void kr_scene_back(void *recorder, const uint8_t *in) {
+    kr_recorder *r = recorder;
+    memcpy(r->history, in, sizeof r->history);
+}
+
+void kr_scene_drop(void *recorder, const uint8_t *in) {
+    recording history[HISTORY];
+    (void)recorder;
+    memcpy(history, in, sizeof history);
+    for (unsigned i = 0; i < HISTORY; ++i) --history[i].buffer->kept;
+}
+
+void *kr_scene_hold(kr_recorder *r, const kr_scene *view) {
+    for (unsigned i = 0; r && i < HISTORY; ++i) {
+        if (&r->history[i].view != view) continue;
+        ++r->history[i].buffer->kept;
+        return r->history[i].buffer;
+    }
+    return NULL;
+}
+
+void kr_scene_hold_again(void *held) { ++((buffer *)held)->kept; }
+void kr_scene_let_go(void *held) { --((buffer *)held)->kept; }
+
+unsigned kr_scene_buffers(const kr_recorder *r) { return r->buffers; }

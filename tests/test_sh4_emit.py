@@ -43,6 +43,31 @@ class EntryBlocks(unittest.TestCase):
         source = FunctionEmitter(analysis, analysis.functions[binary.base], {binary.base}, {}).emit()
         self.assertIn("kr_pref_at(c, c->r[4], 0x00001002u);", source)
 
+    def _source(self, *words):
+        binary = Binary(struct.pack(f"<{len(words)}H", *words), 0x1000)
+        analysis = discover(binary, [binary.base], scan_pointers=False, scan_gaps=False)
+        return FunctionEmitter(analysis, analysis.functions[binary.base], {binary.base}, {}).emit()
+
+    def test_functions_that_work_in_the_cache_or_the_store_queues_look_there_first(self):
+        # mov.l r4,@r5; mov.l @r4,r1; mov.b r1,@r5; fmov.s fr4,@r5; mov.l r8,@-r15; then what tells, and rts
+        moves = (0x2542, 0x6142, 0x2510, 0xF54A, 0x2F86)
+        plain = self._source(*moves, 0x0009, 0x000B, 0x0009)
+        self.assertNotIn("_near(", plain)
+        self.assertIn("kr_write32(c, c->r[5], c->r[4]);", plain)
+        sends = self._source(*moves, 0x0483, 0x000B, 0x0009)                    # pref @r4
+        # mov.l @(4,pc),r2 at 0x100a: its literal is at 0x1010, after rts and nop, and is in the cache's RAM
+        names = self._source(*moves, 0xD201, 0x000B, 0x0009, 0x1800, 0x7C00)
+        beside = self._source(*moves, 0xD201, 0x000B, 0x0009, 0x1800, 0x8C00)   # main RAM: nothing special
+        self.assertIn("c->r[2] = 0x7c001800u;", names)
+        self.assertIn("c->r[2] = 0x8c001800u;", beside)
+        self.assertNotIn("_near(", beside)
+        for source in (sends, names):
+            self.assertIn("kr_write32_near(c, c->r[5], c->r[4]);", source)
+            self.assertIn("c->r[1] = kr_read32_near(c, c->r[4]);", source)
+            self.assertIn("kr_store_pair_near(c, 4, c->r[5]); else kr_write32_near(c, c->r[5], c->fr[4]);", source)
+            self.assertIn("kr_write8(c, c->r[5], (uint8_t)c->r[1]);", source)   # words only
+            self.assertIn("kr_write32(c, c->r[15] - 4u, c->r[8]);", source)      # the stack is in main RAM
+
     def test_reserved_entry_emits_a_trap_instead_of_an_undefined_label(self):
         binary = Binary(b"\x00\x00", 0x1000)
         analysis = discover(binary, [binary.base], scan_pointers=False, scan_gaps=False)

@@ -54,6 +54,19 @@ typedef struct {
 } kr_state_code;
 void kr_state_part(const char *name, const kr_state_code *code, unsigned flags);
 
+/* For a part with code that would copy much at every rewind checkpoint (below), most of it
+ * unchanged since the last: what goes into a checkpoint instead of what save writes. keep
+ * writes size bytes that stand for the part as it is now, and back puts it back to that; drop
+ * says that a checkpoint with such bytes is gone. From keep to drop the part has to leave alone
+ * whatever the bytes refer to. Snapshots and fingerprints use save and load as before. */
+typedef struct {
+    size_t size;
+    void (*keep)(void *user, uint8_t *out);
+    void (*back)(void *user, const uint8_t *in);
+    void (*drop)(void *user, const uint8_t *in);
+} kr_state_keep;
+void kr_state_part_keep(const char *name, const kr_state_keep *keep);      /* of a part registered already */
+
 /* Call fn at every safe point from now on (one after each vertical blank), or none with
  * NULL. It runs with nothing generated on the host's stack and may save, load or hash. */
 typedef void (*kr_safe_point_fn)(kr_ctx *c, void *user);

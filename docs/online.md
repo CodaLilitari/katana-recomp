@@ -47,6 +47,16 @@ Lockstep makes every frame wait for the latest reading: on a line slower than th
 
 When it ends, a run says how many rollbacks it made, how many frames it played again (and at most at once), how many frames waited for the others, what a checkpoint, a rewind and a frame played again took on average, and the longest stall while a machine caught up. That last number says whether a machine is quick enough for its window: more than a frame's 16.7 ms and the picture hesitates.
 
+## Is this PC quick enough?
+
+What rollback asks of a machine depends on what the others do with their hands. A button held is guessed right nearly every time. A stick that steers moves a little on nearly every frame, so the guess is wrong nearly every frame, and each time the machine goes back as many frames as the line is long beyond the input delay. In 1,200 frames of a Demolition match over 60 to 70 ms each way, a player who pressed buttons cost the other machine 12 to 24 rollbacks, and one who steered all the time 680, three frames each.
+
+`--rollback-check FRAMES` (1 to 30) tries it on one machine, with no one else and no line: after every frame it goes back that many and plays them again, with the readings they had. Play a level for a minute, then quit. The run says at its end what a frame played again took, and how many frames came late. If hardly any did, this machine copes with a line on which every guess goes wrong and that is (FRAMES + the input delay) × 16.7 ms long each way: 5 frames with a delay of 2 are some 115 ms.
+
+It is a check of the game as well. Every 30th frame, the game after going back and playing again has to be what it was before, by the fingerprint online players compare. A native replacement that keeps something outside its save state comes out different; the run then stops with status 5 and says at which frame. Like online play, it goes without memory units.
+
+[speed.md](speed.md) has what a frame costs, where the time goes and what has been done about it.
+
 ## Checks
 
 [`tools/test_net.c`](../tools/test_net.c) runs a standalone UDP loopback check for optional features, including mixed installs, dropped replies and unsupported selections. Build it with `cc -std=c11 tools/test_net.c runtime/play/kr_net.c -o /tmp/test-net` on Linux and run `timeout 10s /tmp/test-net`. On Windows link with `-lws2_32`.
@@ -59,6 +69,8 @@ When it ends, a run says how many rollbacks it made, how many frames it played a
 - The same presses with `--rollback 8` over a line of 120 to 140 ms each way (`KR_NET_LAG=120:20` on both): some frames are played again, and both machines' fingerprint lines are lockstep's, every one, plus the last frame's. The line was 40 to 60 ms until 21 December; on a machine that took long to draw a frame every reading then came in time, and the check failed for want of a wrong guess.
 - The guest opens a menu from frame 20 to 30 while it holds B, in lockstep and with rollback: both games see B let go at frame 23, a press after the menu arrives on time, and the fingerprints agree at every frame.
 - `--host` with `--memory` is refused.
+
+Alone, `--rollback-check 5` on the same scene gives the fingerprints, the controller readings and the picture that a run without it gives, also across a state saved and loaded on the way; a scene that counts its turns outside its state is stopped at frame 30, the first compared.
 
 On a game: OpenDemolition's [online.md](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/online.md).
 

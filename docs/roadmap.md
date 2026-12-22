@@ -90,6 +90,7 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 - [x] [Online play in lockstep](online.md): two to four machines over UDP, input delay, one host relaying, fingerprints compared every 30 frames
 - [x] [Rollback](online.md#rollback): rewind checkpoints that copy only the pages written ([state.md](state.md#rewinding)), guesses, frames played again unseen; the same game as lockstep in the end
 - [x] [Keeping time](online.md#rollback) with the others: a machine more than a frame ahead slows down a little
+- [x] [A check of one PC](online.md#is-this-pc-quick-enough) for rollback, `--rollback-check`, and [frames that cost half as much](speed.md) (21 December)
 - [x] Meeting at a relay for players behind NAT (`--relay`, `--room`), with OpenMKGold's lobby and relay server
 - [ ] Joining a game in progress
 - [x] [Disc images](disc-images.md) read directly: CHD (libchdr) and GDI, the same disc as a track folder

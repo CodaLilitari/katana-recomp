@@ -23,8 +23,8 @@ static uint8_t vram_pages[2048], sound_pages[512];
 static uint8_t *kr_vram;        /* 8 MB */
 static uint8_t *kr_aica_ram;    /* 2 MB */
 static uint8_t *kr_rom;         /* area 0: boot ROM (2 MB, blank) and flash (128 KB) */
-static uint8_t kr_ocram[8192];  /* SH7750 operand cache in RAM mode */
-static uint8_t *kr_p4;           /* on-chip registers 0xFF000000-0xFFFFFFFF as plain storage (16 MB, sparse) */
+uint8_t kr_ocram[8192];         /* SH7750 operand cache in RAM mode */
+uint8_t *kr_p4;                 /* on-chip registers 0xFF000000-0xFFFFFFFF as plain storage (16 MB, sparse) */
 static uint32_t kr_holly[0x1000];   /* 0x005F6800-0x005F9FFF */
 
 extern const kr_fn_entry kr_fn_table[];
@@ -236,18 +236,7 @@ uint32_t kr_vram64_to_32(uint32_t off) {
 
 /* Map an address outside main RAM to backing storage, or NULL. */
 static uint8_t *backing(uint32_t a, uint32_t size) {
-    if (a >= 0x7C000000u && a < 0x80000000u) {
-        /* SH7750 hardware manual 4.3.6. Check the virtual address before
-         * physical aliasing. OCE and ORA enable two 4 KiB RAM banks.
-         * OIX selects bit 25 instead of bit 13 for the bank index. */
-        uint32_t ccr;
-        memcpy(&ccr, kr_p4 + 0x1Cu, sizeof ccr);
-        if ((ccr & 0x21u) != 0x21u) return NULL;
-        uint32_t bank = (a >> ((ccr & 0x80u) ? 25 : 13)) & 1u;
-        uint32_t offset = a & 0xFFFu;
-        if (offset + size > 4096u) return NULL;
-        return kr_ocram + (bank << 12) + offset;
-    }
+    if (KR_IN_CACHE_RAM(a)) return kr_cache_ram(a, size);       /* the virtual address, before physical aliasing */
     if (a >= 0xFF000000u) return kr_p4_ptr(a);
     if (a >= 0xF0000000u && a < 0xF8000000u) { memset(kr_scratch, 0, sizeof kr_scratch); return kr_scratch; }
     if (a >= 0xE0000000u) return NULL;
@@ -267,8 +256,6 @@ static uint8_t *backing(uint32_t a, uint32_t size) {
     return NULL;
 }
 
-static uint32_t sq_index(uint32_t a) { return ((a >> 5) & 1u) * 8u + ((a >> 2) & 7u); }
-
 /* A read of video memory, as an offset on the 32-bit path, goes past the front end first:
  * it may have a frame the game is about to read back (kr_host.h). */
 static void vram_read(uint32_t a, uint32_t size) {
@@ -277,57 +264,71 @@ static void vram_read(uint32_t a, uint32_t size) {
     kr_host_vram_read((p & 0x01000000u) ? (p & 0x007FFFFFu) : kr_vram64_to_32(p & 0x007FFFFFu), size);
 }
 
+/* Reads and writes that are not of main RAM. Nearly all are of the cache as memory or of the
+ * store queues, which come first and need nothing else. The rest go to a device, or to storage. */
+static uint32_t read_elsewhere(kr_ctx *c, uint32_t a, uint32_t size, const char *what) {
+    uint32_t v = 0;
+    const uint8_t *p;
+    if (kr_is_ram(a)) p = kr_ram + (a & 0x00FFFFFFu);
+    else {
+        if (kr_dev_read(c, a, size, &v)) return v;
+        vram_read(a, size);
+        p = backing(a, size);
+    }
+    if (!p) { warn_once(what, a); return 0; }
+    if (size == 1) return *p;
+    if (size == 2) { uint16_t half; memcpy(&half, p, 2); return half; }
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static void write_elsewhere(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v, const char *what) {
+    uint8_t *p;
+    if (kr_is_ram(a)) { p = kr_ram + (a & 0x00FFFFFFu); kr_ram_written(a, size); }
+    else if (kr_dev_write(c, a, size, v)) return;
+    else p = backing(a, size);
+    if (!p) { warn_once(what, a); return; }
+    if (size == 1) *p = (uint8_t)v;
+    else if (size == 2) { uint16_t half = (uint16_t)v; memcpy(p, &half, 2); }
+    else memcpy(p, &v, 4);
+    stored(p, size);
+}
+
 uint8_t kr_read8_slow(kr_ctx *c, uint32_t a) {
-    uint32_t v;
-    if (kr_dev_read(c, a, 1, &v)) return (uint8_t)v;
-    vram_read(a, 1);
-    uint8_t *p = backing(a, 1);
-    if (p) return *p;
-    warn_once("read8", a);
-    return 0;
+    const uint8_t *p = KR_IN_CACHE_RAM(a) ? kr_cache_ram(a, 1) : NULL;
+    return p ? *p : (uint8_t)read_elsewhere(c, a, 1, "read8");
 }
 
 uint16_t kr_read16_slow(kr_ctx *c, uint32_t a) {
-    uint32_t v;
-    if (kr_dev_read(c, a, 2, &v)) return (uint16_t)v;
-    vram_read(a, 2);
-    uint8_t *p = backing(a, 2);
+    const uint8_t *p = KR_IN_CACHE_RAM(a) ? kr_cache_ram(a, 2) : NULL;
     if (p) { uint16_t v; memcpy(&v, p, 2); return v; }
-    warn_once("read16", a);
-    return 0;
+    return (uint16_t)read_elsewhere(c, a, 2, "read16");
 }
 
 uint32_t kr_read32_slow(kr_ctx *c, uint32_t a) {
-    if (a >= 0xE0000000u && a < 0xE4000000u) return c->sq[sq_index(a)];
-    uint32_t v;
-    if (kr_dev_read(c, a, 4, &v)) return v;
-    vram_read(a, 4);
-    uint8_t *p = backing(a, 4);
-    if (p) { memcpy(&v, p, 4); return v; }
-    warn_once("read32", a);
-    return 0;
+    const uint8_t *p = KR_IN_CACHE_RAM(a) ? kr_cache_ram(a, 4) : NULL;
+    if (p) { uint32_t v; memcpy(&v, p, 4); return v; }
+    if (KR_IN_STORE_QUEUES(a)) return c->sq[kr_sq_index(a)];
+    return read_elsewhere(c, a, 4, "read32");
 }
 
 void kr_write8_slow(kr_ctx *c, uint32_t a, uint8_t v) {
-    if (kr_dev_write(c, a, 1, v)) return;
-    uint8_t *p = backing(a, 1);
-    if (p) { *p = v; stored(p, 1); return; }
-    warn_once("write8", a);
+    uint8_t *p = KR_IN_CACHE_RAM(a) ? kr_cache_ram(a, 1) : NULL;
+    if (p) *p = v;
+    else write_elsewhere(c, a, 1, v, "write8");
 }
 
 void kr_write16_slow(kr_ctx *c, uint32_t a, uint16_t v) {
-    if (kr_dev_write(c, a, 2, v)) return;
-    uint8_t *p = backing(a, 2);
-    if (p) { memcpy(p, &v, 2); stored(p, 2); return; }
-    warn_once("write16", a);
+    uint8_t *p = KR_IN_CACHE_RAM(a) ? kr_cache_ram(a, 2) : NULL;
+    if (p) memcpy(p, &v, 2);
+    else write_elsewhere(c, a, 2, v, "write16");
 }
 
 void kr_write32_slow(kr_ctx *c, uint32_t a, uint32_t v) {
-    if (a >= 0xE0000000u && a < 0xE4000000u) { c->sq[sq_index(a)] = v; return; }
-    if (kr_dev_write(c, a, 4, v)) return;
-    uint8_t *p = backing(a, 4);
-    if (p) { memcpy(p, &v, 4); stored(p, 4); return; }
-    warn_once("write32", a);
+    if (KR_IN_STORE_QUEUES(a)) { c->sq[kr_sq_index(a)] = v; return; }
+    uint8_t *p = KR_IN_CACHE_RAM(a) ? kr_cache_ram(a, 4) : NULL;
+    if (p) memcpy(p, &v, 4);
+    else write_elsewhere(c, a, 4, v, "write32");
 }
 
 /* pref on a store-queue address sends that queue's 32 bytes to the external address
@@ -357,13 +358,25 @@ void kr_pref_at(kr_ctx *c, uint32_t a, uint32_t pc) {
 
 /* ---- dispatch -------------------------------------------------------------------------- */
 
-static kr_fn lookup(uint32_t target) {
+static kr_fn search(uint32_t target) {
     uint32_t lo = 0, hi = kr_fn_count;
     while (lo < hi) {
         uint32_t mid = (lo + hi) / 2;
         if (kr_fn_table[mid].addr < target) lo = mid + 1; else hi = mid;
     }
     return (lo < kr_fn_count && kr_fn_table[lo].addr == target) ? kr_fn_table[lo].fn : NULL;
+}
+
+/* A game calls the same few functions through pointers thousands of times a frame, so what was
+ * found last is kept, one address to a place. The table it comes from never changes. */
+static kr_fn lookup(uint32_t target) {
+    static struct { uint32_t addr; kr_fn fn; } found[1024];         /* address 0 has no function */
+    unsigned place = ((target >> 1) ^ (target >> 11)) % 1024u;
+    if (found[place].addr != target) {
+        found[place].fn = search(target);
+        found[place].addr = target;
+    }
+    return found[place].fn;
 }
 
 /* Code copied at run time. Library start-up copies small stubs to fixed places, such as

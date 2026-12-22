@@ -575,6 +575,83 @@ static void test_checkpoints(kr_ctx *c) {
     puts("Rewind checkpoints keep and give back every part");
 }
 
+/* A part that keeps itself its own way in a checkpoint: here a number whose every value is
+ * written down once, so that a checkpoint only holds which one it was, and counts it. */
+static uint32_t values[64], holds[64], value_count, value_now, kept_calls, saved_calls;
+static void value_set(uint32_t v) { values[value_count] = v; value_now = value_count++; }
+static size_t value_size(void *user) { (void)user; return 4; }
+static void value_save(void *user, uint8_t *out) { (void)user; saved_calls++; memcpy(out, &values[value_now], 4); }
+static int value_load(void *user, const uint8_t *in, size_t size, int apply) {
+    (void)user;
+    uint32_t v;
+    if (size != 4) return 0;
+    memcpy(&v, in, 4);
+    if (apply) value_set(v);
+    return 1;
+}
+static void value_keep(void *user, uint8_t *out) { (void)user; kept_calls++; memcpy(out, &value_now, 4); holds[value_now]++; }
+static void value_back(void *user, const uint8_t *in) { (void)user; memcpy(&value_now, in, 4); CHECK(holds[value_now]); }
+static void value_drop(void *user, const uint8_t *in) {
+    (void)user;
+    uint32_t at;
+    memcpy(&at, in, 4);
+    CHECK(holds[at]);
+    holds[at]--;
+}
+static uint32_t held(void) {
+    uint32_t n = 0;
+    for (unsigned i = 0; i < 64; i++) n += holds[i];
+    return n;
+}
+
+static void test_kept_parts(kr_ctx *c) {
+    CHECK(kr_state_load(c, start, start_size));
+    value_set(100);
+    kr_state_part("test-value", &(kr_state_code){value_size, value_save, value_load, NULL}, KR_STATE_GAME);
+    kr_state_part_keep("test-value", &(kr_state_keep){4, value_keep, value_back, value_drop});
+    CHECK(kr_state_ring(3));
+    uint64_t prints[8];
+    for (uint32_t id = 1; id <= 5; id++) {          /* the oldest two go: what they held is let go of */
+        value_set(100 + id);
+        c->r[7] = id;
+        prints[id] = kr_state_hash(c, KR_STATE_GAME);
+        saved_calls = 0;
+        CHECK(kr_state_checkpoint(c, id) && !saved_calls);      /* kept, not saved */
+        CHECK(held() == (id < 3 ? id : 3));
+    }
+    CHECK(kept_calls == 5 && holds[value_now] == 1);
+    value_set(999);
+    CHECK(kr_state_rewind(c, 4) && values[value_now] == 104 && held() == 2);
+    CHECK(kr_state_hash(c, KR_STATE_GAME) == prints[4]);
+    CHECK(kr_state_rewind(c, 4) && held() == 2);
+    CHECK(kr_state_rewind(c, 3) && values[value_now] == 103 && held() == 1);
+    CHECK(kr_state_hash(c, KR_STATE_GAME) == prints[3]);
+    CHECK(kr_state_checkpoint(c, 6) && held() == 2);
+
+    /* A snapshot holds the part as it saves itself, and loading one lets every checkpoint go. */
+    size_t size = kr_state_size();
+    uint8_t *whole = malloc(size);
+    CHECK(whole && kr_state_save(c, whole, size) == size);
+    value_set(5);
+    CHECK(kr_state_load(c, whole, size) && values[value_now] == 103 && !held());
+    CHECK(kr_state_hash(c, KR_STATE_GAME) == prints[3]);
+    free(whole);
+    CHECK(kr_state_checkpoint(c, 7) && held() == 1);
+    kr_state_block("test-host", host_block, sizeof host_block, KR_STATE_HOST);      /* so does registering */
+    CHECK(!held());
+    CHECK(kr_state_ring(2) && kr_state_checkpoint(c, 8) && held() == 1);
+    CHECK(kr_state_ring(0) && !held());                                             /* and stopping */
+
+    /* Registered again without it, the part is saved into checkpoints as any other. */
+    kr_state_part("test-value", &(kr_state_code){value_size, value_save, value_load, NULL}, KR_STATE_GAME);
+    kept_calls = saved_calls = 0;
+    CHECK(kr_state_ring(2) && kr_state_checkpoint(c, 9) && saved_calls && !kept_calls);
+    value_set(6);
+    CHECK(kr_state_rewind(c, 9) && values[value_now] == 103);
+    CHECK(kr_state_ring(0));
+    puts("A part that keeps itself is told when a checkpoint goes");
+}
+
 typedef struct {
     uint64_t count;                         /* the safe point reached: rewound with the run */
     uint64_t seen;                          /* the furthest reached */
@@ -687,6 +764,7 @@ int main(void) {
     test_checkpoints(c);
     test_ring_run(c);
     test_fpscr_rounding(c);
+    test_kept_parts(c);                     /* last: it registers another part */
     free(start);
     puts("Save state tests passed");
     return 0;

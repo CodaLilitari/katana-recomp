@@ -34,4 +34,18 @@ size_t kr_scene_state_size(void *recorder);
 void kr_scene_state_save(void *recorder, uint8_t *out);
 int kr_scene_state_load(void *recorder, const uint8_t *in, size_t size, int apply);
 
+/* For rewind checkpoints (kr_state_part_keep): the recordings by reference. A recording's
+ * parameters are only ever added to, so a checkpoint notes how many there are and where, and
+ * the recorder records the lists that follow somewhere else until no checkpoint refers to them. */
+size_t kr_scene_keep_size(void);
+void kr_scene_keep(void *recorder, uint8_t *out);
+void kr_scene_back(void *recorder, const uint8_t *in);
+void kr_scene_drop(void *recorder, const uint8_t *in);
+/* A view that kr_scene_select returned, copied to be read later: its parameters stay as they are
+ * from hold to let_go, each time it is held. NULL if the view is none of r's. */
+void *kr_scene_hold(kr_recorder *r, const kr_scene *view);
+void kr_scene_hold_again(void *held);
+void kr_scene_let_go(void *held);
+unsigned kr_scene_buffers(const kr_recorder *r);        /* how many it has come to need */
+
 #endif

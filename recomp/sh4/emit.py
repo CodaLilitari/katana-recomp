@@ -3,8 +3,12 @@
 Each instruction becomes a few lines of C following the operation descriptions in
 the SH-4 software manual. PC-relative literals are inlined as constants (the boot
 executable is loaded at a fixed address), except the pool slots that code is seen
-storing to, which are read from memory at run time. Instructions whose meaning depends on FPSCR.PR or FPSCR.SZ are emitted
-with a run-time check of the mode bit; static mode tracking can remove the checks later.
+storing to, which are read from memory at run time. Instructions whose meaning depends
+on FPSCR.PR or FPSCR.SZ are emitted with a run-time check of the mode bit; static mode
+tracking can remove the checks later. A function that names an address in the operand
+cache's RAM, or sends a store queue, has its loads and stores of words look in those two
+places without a call (kr.h, "near"): it is likely to work there, and no other function
+has to grow for it.
 
 Control flow:
   * branches inside a function become `goto` to labels; a branch backwards is a loop
@@ -22,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from typing import Iterable
 
 from .analysis import Analysis, _resolve_reg, written_literals
@@ -61,6 +66,7 @@ class FunctionEmitter:
         self.returns: set[int] = set()   # where calls come back: a trace build marks them
         self.static_jumps: dict[int, int] = {}
         self._scan()
+        self.near = any(self._works_near(a) for a in self.instrs)
 
     # ------------------------------------------------------------------ preparation
     def _scan(self) -> None:
@@ -99,6 +105,16 @@ class FunctionEmitter:
                     edge(a, self.b.canon(static))
         self.continuations = sorted(continuations)
         self.labels.update(continuations)
+
+    def _works_near(self, a: int) -> bool:
+        """Whether the instruction at a sends a store queue or loads an address in the cache's RAM."""
+        ins = self.b.instr(a)
+        if ins is None:
+            return False
+        if ins.mnem == "pref":
+            return True
+        return (ins.entry.template == "mov.l @({lit:#x}),r{n}" and self.b.contains(ins.literal, 4)
+                and self.b.u32(ins.literal) >> 26 == 0x7C000000 >> 26)
 
     def _const_target(self, idx: int, reg: int) -> int | None:
         """Statically known value of a register used by a call at self.instrs[idx]."""
@@ -274,6 +290,12 @@ class FunctionEmitter:
         return self.b.u32(lit)
 
     def _op(self, ins: Instr) -> str:
+        code = self._plain_op(ins)
+        if self.near and "c->r[15]" not in code:             # the stack is in main RAM
+            code = re.sub(r"\b(kr_(?:read32|write32|load_pair|store_pair))\(", r"\1_near(", code)
+        return code
+
+    def _plain_op(self, ins: Instr) -> str:
         t = ins.entry.template
         n, m = ins.n, ins.m
         Rn, Rm, R0 = R(n), R(m), R(0)
@@ -588,7 +610,7 @@ def emit_all(an: Analysis, outdir: str, overrides: dict[int, str] | None = None,
     os.makedirs(outdir, exist_ok=True)
     known = set(entries)
     mutable = written_literals(an)
-    header = [f'#include "{include}"', ""]
+    header = ["#define KR_GENERATED_CODE 1            /* kr.h: the quickest way to main RAM */", f'#include "{include}"', ""]
     header += [f"void {fname(e)}(kr_ctx *c);" for e in entries]
     header += [f"void {name}(kr_ctx *c);" for name in sorted(set(overrides.values()))]
     with open(header_path, "w") as f:

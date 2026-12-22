@@ -8,6 +8,14 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
+**A frame costs half of what it did (Red, 21 December, late).** OpenDemolition's rollback was tried on Andrei's PC for the first time, at full speed. Matches with button presses were smooth. Then both players steered with a stick all the time: nearly every frame rolled back, three to five frames were played again each time, and at 100 to 130 ms each way the match ran a sixth slow, on a fast PC. Only a quarter of a frame's cost was the game's own code. [speed.md](speed.md) says where the rest went and what was done; nothing a game can see changed, and all 21 of Demolition's reference cases give the same report byte for byte. For whoever works here next:
+
+- **`--rollback-check FRAMES`** ([online.md](online.md#is-this-pc-quick-enough)) goes back that many frames after every frame, alone and offline. It times rollback on any PC, and it finds native code that keeps something outside its save state. OpenMKGold's native code has not been through it.
+- **`tools/profile_play.py`** says where a play build's time goes.
+- **Generated code reaches memory differently now**, so regenerate it with this version: `funcs.h` defines `KR_GENERATED_CODE`, under which `kr.h` takes main RAM's cached addresses by one comparison and leaves its other addresses to the slow path. Code written by hand sees no difference.
+- **A part of the state can keep itself in rewind checkpoints** (`kr_state_part_keep`, [state.md](state.md#parts-that-keep-themselves)).
+- **The digest in `renderer-kept-frames` has to stay the number it is.** It is part of the fingerprint players compare online, across versions. `tools/test_play.py` works it out from its definition.
+
 **Red read and tested everything since 74b664a (21 December).** At 8bf9602 all 21 of Demolition's reference cases are still the same byte for byte (Linux, GCC 13.3), and the C suites (GCC and Clang), the Python tests, `tools/test_play.py` and `tools/test_net.c` pass. The rounding mode that 5324c7f restores on a load and a rewind was a gap in Red's save states. Two things were wrong and are fixed:
 
 - **A game's menu opened during an online session ended the session** ([online.md](online.md#how-it-works)). The play program let go of the pads and skipped the network while a menu was open, and `kr_net_local` takes readings one at a time in order, so the first reading after the menu closed was never taken: that machine froze and the other said it had left. Now the menu's owner sends a controller at rest and the game goes on. `tools/test_play.py` opens a menu on one side, in lockstep and with rollback. **For OpenMKGold**, whose menu offers Resume Kombat during a match: `mkg_menu_update_layout` also returns early while its menu is open, which would change the game on one machine and not on the other. That is read from the code, not tested; it needs a check of `kr_overlay_is_online()`.

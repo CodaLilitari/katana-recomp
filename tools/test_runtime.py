@@ -25,6 +25,11 @@ SUITES = {
     "gdrom_getscd": ("disc", "mixer", "state"),
     "dev_dma": (*CORE, "texture"),
     "ocram": CORE,
+    "ocram_generated": CORE,            # the same test as generated code reaches memory (kr.h)
+    "ocram_near": CORE,                 # and as it does in functions that work in the cache's RAM
+    "memory": CORE,
+    "memory_generated": CORE,
+    "memory_near": CORE,
     "texture": (*CORE, "texture"),
     "fsca": CORE,
     "integer": CORE,
@@ -495,12 +500,14 @@ def main():
         env = {key: value for key, value in os.environ.items() if not key.startswith("KR_")}
         for name, modules in SUITES.items():
             exe = Path(tmp) / (name + (".exe" if os.name == "nt" else ""))
-            sources = [ROOT / "tests" / f"test_{name.removesuffix('_trace')}.c"]
+            sources = [ROOT / "tests" / f"test_{re.sub('_(trace|generated|near)$', '', name)}.c"]
             sources += [ROOT / "runtime/src" / f"kr_{m}.c" for m in modules]
             sources += [ROOT / "runtime/lib" / f"kr_{m}.c" for m in LIBRARIES.get(name, ())]
             sources += [ROOT / "runtime/play" / f"kr_{m}.c" for m in PLAY.get(name, ())]
             libs = [] if os.name == "nt" else ["-lm"]
-            extra = ["-DKR_TRACE"] if name in ("trace", "maple_trace") else []
+            extra = (["-DKR_TRACE"] if name in ("trace", "maple_trace") else
+                     ["-DKR_TEST_GENERATED"] if name.endswith("_generated") else
+                     ["-DKR_TEST_NEAR"] if name.endswith("_near") else [])
             if name in CHD_SUITES:
                 chd = Path(tmp) / "libchdr.o"
                 if not chd.exists():

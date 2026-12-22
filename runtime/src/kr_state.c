@@ -25,7 +25,8 @@ typedef struct {
     uint8_t *pages;             /* a block's dirty byte per page, or NULL */
     uint8_t *shadow;            /* while rewinding: its bytes at the newest checkpoint */
     kr_state_code code;         /* or a part with code */
-    int has_code;
+    kr_state_keep keep;         /* and what it puts into a checkpoint, if not what it saves */
+    int has_code, has_keep;
 } part;
 
 static part parts[MAX_PARTS];
@@ -73,7 +74,7 @@ void kr_state_block(const char *name, void *data, size_t size, unsigned flags) {
     p->data = data;
     p->size = size;
     p->pages = NULL;
-    p->has_code = 0;
+    p->has_code = p->has_keep = 0;
 }
 
 void kr_state_block_pages(const char *name, void *data, size_t size, unsigned flags, uint8_t *pages) {
@@ -93,6 +94,17 @@ void kr_state_part(const char *name, const kr_state_code *code, unsigned flags) 
     p->pages = NULL;
     p->code = *code;
     p->has_code = 1;
+    p->has_keep = 0;
+}
+
+void kr_state_part_keep(const char *name, const kr_state_keep *keep) {
+    part *p = named(name);
+    if (!p->has_code) {
+        fprintf(stderr, "katana-recomp: state part \"%s\" has no code to keep it by\n", name);
+        abort();
+    }
+    p->keep = *keep;
+    p->has_keep = 1;
 }
 
 /* ---- safe points ------------------------------------------------------------------------------ */
@@ -304,7 +316,9 @@ uint64_t kr_state_hash(const kr_ctx *c, unsigned flags) {
  * this one: its undo pages. A checkpoint moves each page written since the last into the
  * shadow and keeps the shadow's old bytes as the last checkpoint's undo. A rewind puts back
  * the pages written since the newest checkpoint from the shadow, then each checkpoint's undo
- * pages, newest first, down to the one wanted, then that checkpoint's other parts. */
+ * pages, newest first, down to the one wanted, then that checkpoint's other parts. A part that
+ * keeps itself some other way (kr_state_part_keep) writes its own bytes for a checkpoint, and is
+ * told when that checkpoint goes. */
 
 typedef struct {
     uint64_t id;
@@ -328,7 +342,31 @@ static void put64(uint8_t *p, uint64_t v) {
     put32(p + 4, (uint32_t)(v >> 32));
 }
 
+/* A part's bytes in a checkpoint: how many. */
+static size_t rest_size(const part *p) { return p->has_keep ? p->keep.size : part_size(p); }
+
+/* A checkpoint goes: say so to the parts that keep something for it. */
+static void forget(checkpoint *cp) {
+    const uint8_t *at = cp->rest;
+    if (!cp->rest_size) return;
+    for (unsigned i = 0; i < part_count; i++) {
+        const part *p = &parts[i];
+        if (p->pages) continue;
+        uint64_t n = get64(at);
+        at += 8;
+        if (p->has_keep) p->keep.drop(p->code.user, at);
+        at += n;
+    }
+    cp->rest_size = 0;
+}
+
+static void forget_from(unsigned first) {
+    for (unsigned i = first; i < ring_count; i++) forget(nth(i));
+    if (first < ring_count) ring_count = first;
+}
+
 static void ring_free(void) {
+    forget_from(0);
     for (unsigned i = 0; i < ring_size; i++) {
         free(ring[i].rest);
         free(ring[i].undo);
@@ -346,7 +384,8 @@ static void ring_free(void) {
 /* No checkpoint, the shadows from the live state and every page unmarked. */
 static int ring_restart(void) {
     if (!ring_size) return 1;
-    ring_first = ring_count = 0;
+    forget_from(0);
+    ring_first = 0;
     for (unsigned i = 0; i < part_count; i++) {
         part *p = &parts[i];
         if (!p->pages) continue;
@@ -425,6 +464,7 @@ int kr_state_checkpoint(const kr_ctx *c, uint64_t id) {
     checkpoint *cp;
     if (ring_count == ring_size) {          /* the oldest goes, and its buffers serve the new one */
         cp = nth(0);
+        forget(cp);
         ring_first = (ring_first + 1u) % ring_size;
         ring_count--;
     } else {
@@ -432,7 +472,7 @@ int kr_state_checkpoint(const kr_ctx *c, uint64_t id) {
     }
     size_t need = 0;
     for (unsigned i = 0; i < part_count; i++)
-        if (!parts[i].pages) need += 8u + part_size(&parts[i]);
+        if (!parts[i].pages) need += 8u + rest_size(&parts[i]);
     if (need > cp->rest_cap) {
         uint8_t *grown = realloc(cp->rest, need + need / 8u);
         if (!grown) {
@@ -446,10 +486,11 @@ int kr_state_checkpoint(const kr_ctx *c, uint64_t id) {
     for (unsigned i = 0; i < part_count; i++) {
         const part *p = &parts[i];
         if (p->pages) continue;
-        size_t n = part_size(p);
+        size_t n = rest_size(p);
         put64(at, n);
         at += 8;
-        if (p->has_code) p->code.save(p->code.user, at);
+        if (p->has_keep) p->keep.keep(p->code.user, at);
+        else if (p->has_code) p->code.save(p->code.user, at);
         else memcpy(at, p->data, n);
         at += n;
     }
@@ -473,7 +514,8 @@ int kr_state_rewind(kr_ctx *c, uint64_t id) {
         if (p->pages) continue;
         uint64_t n = get64(at);
         at += 8;
-        if (p->has_code ? !p->code.load(p->code.user, at, (size_t)n, 0) : n != p->size) return 0;
+        if (p->has_keep) { if (n != p->keep.size) return 0; }
+        else if (p->has_code ? !p->code.load(p->code.user, at, (size_t)n, 0) : n != p->size) return 0;
         at += n;
     }
     for (unsigned i = 0; i < part_count; i++) {
@@ -502,13 +544,14 @@ int kr_state_rewind(kr_ctx *c, uint64_t id) {
         if (p->pages) continue;
         uint64_t n = get64(at);
         at += 8;
-        if (p->has_code) p->code.load(p->code.user, at, (size_t)n, 1);
+        if (p->has_keep) p->keep.back(p->code.user, at);
+        else if (p->has_code) p->code.load(p->code.user, at, (size_t)n, 1);
         else memcpy(p->data, at, (size_t)n);
         at += n;
     }
     *c = cp->ctx;
     fesetround((c->fpscr & KR_FPSCR_RM) == 1 ? FE_TOWARDZERO : FE_TONEAREST);
     cp->undo_count = 0;                     /* what came after it is gone */
-    ring_count = target + 1u;
+    forget_from(target + 1u);
     return 1;
 }

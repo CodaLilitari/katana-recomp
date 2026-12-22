@@ -44,6 +44,9 @@
  *     --shot N=FILE.ppm      save the frame drawn for render request N (repeatable)
  *     --probe X,Y            with --shot: list the polygons covering that pixel
  *     --load-address ADDR    where the boot executable goes (default 0x8C010000)
+ *     --rollback-check N     go back N frames after every frame and play them again, as online
+ *                            play does over a bad line: that it comes out the same every time,
+ *                            and how long it takes here (docs/online.md#is-this-pc-quick-enough)
  * KR_MAPLE_SCRIPT (docs/maple.md) still applies and is combined with live input.
  * The bindings say how many controllers the game is given (players) and which port the
  * keyboard and each gamepad drive.
@@ -132,6 +135,8 @@ static int leave_online_pending;
  * the host, its line to KR_STATE_HASHES and its picture to --shot. */
 #define USED 128u                                /* frames whose readings are kept: more than any window */
 static unsigned rollback;                        /* N; 0 plays in lockstep */
+static unsigned rollback_check;                  /* --rollback-check N: the same work with nobody else there */
+static uint64_t check_from, checks;              /* the first frame it may go back to; fingerprints compared */
 static uint64_t head;                            /* the newest frame played */
 static int again;                                /* playing frames again, unseen, up to head */
 static kr_net_pad used[USED][KR_NET_PORTS];      /* the readings each frame was played with */
@@ -187,8 +192,8 @@ static void tell(const char *format, ...) {
 static int takes_value(const char *a) {
     static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
         "--cdda", "--ramp", "--scale", "--msaa", "--frames", "--load-address", "--states", "--host", "--join",
-        "--relay", "--room", "--online-players", "--input-delay", "--rollback", "--load-state", "--save-state",
-        "--probe", "--shot"};
+        "--relay", "--room", "--online-players", "--input-delay", "--rollback", "--rollback-check", "--load-state",
+        "--save-state", "--probe", "--shot"};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
         if (!strcmp(a, all[i])) return 1;
     return 0;
@@ -800,14 +805,20 @@ static void finish(int status) {
                 "and back\n", (unsigned long long)rollback_stats.rollbacks,
                 (unsigned long long)rollback_stats.frames_again, (unsigned long long)rollback_stats.longest,
                 (unsigned long long)rollback_stats.waits, (unsigned long long)rollback_stats.held, kr_net_rtt(net));
-        if (rollback_stats.checkpoints)
-            fprintf(stderr, "katana-recomp: online: a checkpoint took %.2f ms on average, a rewind %.2f ms, a frame "
-                    "played again %.2f ms; the longest stall to catch up was %.1f ms\n",
-                    rollback_stats.checkpoint_ns / 1e6 / (double)rollback_stats.checkpoints,
-                    rollback_stats.rollbacks ? rollback_stats.rewind_ns / 1e6 / (double)rollback_stats.rollbacks : 0.0,
-                    rollback_stats.frames_again ? rollback_stats.again_ns / 1e6 / (double)rollback_stats.frames_again : 0.0,
-                    rollback_stats.stall_ns / 1e6);
     }
+    if (rollback_check)
+        fprintf(stderr, "katana-recomp: rollback check: %llu frames played again after %llu rewinds of %u; the "
+                "game was as before all %llu times it was compared\n",
+                (unsigned long long)rollback_stats.frames_again, (unsigned long long)rollback_stats.rollbacks,
+                rollback_check, (unsigned long long)checks);
+    if (((net && rollback) || rollback_check) && rollback_stats.checkpoints)
+        fprintf(stderr, "katana-recomp: %s: a checkpoint took %.2f ms on average, a rewind %.2f ms, a frame "
+                "played again %.2f ms; the longest stall to catch up was %.1f ms\n",
+                rollback_check ? "rollback check" : "online",
+                rollback_stats.checkpoint_ns / 1e6 / (double)rollback_stats.checkpoints,
+                rollback_stats.rollbacks ? rollback_stats.rewind_ns / 1e6 / (double)rollback_stats.rollbacks : 0.0,
+                rollback_stats.frames_again ? rollback_stats.again_ns / 1e6 / (double)rollback_stats.frames_again : 0.0,
+                rollback_stats.stall_ns / 1e6);
     if (net) {
         if (kr_net_desync(net)) {
             fprintf(stderr, "katana-recomp: online: the games went out of step at frame %llu\n",
@@ -1068,6 +1079,13 @@ static void online_input(const kr_input_state *mine) {
         last_online[port] = *r;
     }
     pace_audio(0);
+}
+
+/* Offline: a controller's reading for this frame, kept for --rollback-check to give again. */
+static void give(int port, const kr_net_pad *reading) {
+    const kr_net_pad r = *reading;
+    used[frame % USED][port] = r;
+    kr_maple_set_port((unsigned)port, r.buttons, r.x, r.y, r.left, r.right);
 }
 
 static uint64_t known_by_all(void) {
@@ -1419,7 +1437,7 @@ static void read_input(void) {
     if (modal && !net) {
         /* While modal overlay is open, keep game pads neutral so the menu behind stays still. */
         for (int port = 0; port < players; port++)
-            kr_maple_set_port((unsigned)port, 0, 128, 128, 0, 0);
+            give(port, &neutral_pad);
         pace_audio(0);
         return;
     }
@@ -1435,7 +1453,7 @@ static void read_input(void) {
     int fast = 0;
     for (int port = 0; port < players; port++) {
         const kr_input_state *s = &now[port];
-        kr_maple_set_port((unsigned)port, s->buttons, s->x, s->y, s->left, s->right);
+        give(port, &(kr_net_pad){s->buttons, s->x, s->y, s->left, s->right});
         if (log_input && !same_input(s, &last_input[port])) {
             char which[8] = "";                       /* port A's lines read as they always have */
             if (port) snprintf(which, sizeof which, " port %c", 'A' + port);
@@ -1601,6 +1619,7 @@ static int read_state(kr_ctx *c, const char *path) {
 
 /* After a load: the sound queued is from the run left behind, and the pace starts again. */
 static void loaded(void) {
+    check_from = 0;                              /* the rewind checkpoints start again too */
     if (audio) SDL_ClearAudioStream(audio);
     deadline = 0;
     second_frames = 0;
@@ -1631,25 +1650,75 @@ static void hand_on(uint64_t sure) {
     }
 }
 
-static void rollback_safe_point(kr_ctx *c) {
-    kr_net_poll(net, 0);
-    if (again && frame >= head) {                       /* caught up: what comes next is seen and heard */
-        uint64_t stall = SDL_GetTicksNS() - rollback_stats.again_since;
-        again = 0;
-        rollback_stats.again_ns += stall;
-        if (stall > rollback_stats.stall_ns) rollback_stats.stall_ns = stall;
-    }
-    tentative[frame % USED].safe_point = safe_points;
-    tentative[frame % USED].cycles = kr_cycles;
-    if (frame % 30u == 0 || state_hashes) tentative[frame % USED].game = kr_state_hash(c, KR_STATE_GAME);
-    if (state_hashes) tentative[frame % USED].host = kr_state_hash(c, KR_STATE_HOST);
+/* Caught up after going back: what comes next is seen and heard. */
+static void caught_up(void) {
+    uint64_t stall = SDL_GetTicksNS() - rollback_stats.again_since;
+    again = 0;
+    rollback_stats.again_ns += stall;
+    if (stall > rollback_stats.stall_ns) rollback_stats.stall_ns = stall;
+}
+
+static void take_checkpoint(kr_ctx *c) {
     uint64_t took = SDL_GetTicksNS();
     if (!kr_state_checkpoint(c, frame)) {
-        fprintf(stderr, "katana-recomp: online: no rollback checkpoint at frame %llu\n", (unsigned long long)frame);
+        fprintf(stderr, "katana-recomp: no rollback checkpoint at frame %llu\n", (unsigned long long)frame);
         finish(1);
     }
     rollback_stats.checkpoint_ns += SDL_GetTicksNS() - took;
     rollback_stats.checkpoints++;
+}
+
+/* Back to the end of frame `to`: the frames since are played again, unseen, up to head. */
+static void go_back(kr_ctx *c, uint64_t to) {
+    uint64_t took = SDL_GetTicksNS();
+    if (!kr_state_rewind(c, to)) {
+        fprintf(stderr, "katana-recomp: frame %llu is no longer kept to go back to\n", (unsigned long long)to);
+        finish(1);
+    }
+    rollback_stats.rewind_ns += SDL_GetTicksNS() - took;
+    if (!again) rollback_stats.again_since = took;      /* else further back, still catching up */
+    again = 1;
+    rollback_stats.rollbacks++;
+    rollback_stats.frames_again += head - to;
+    if (head - to > rollback_stats.longest) rollback_stats.longest = head - to;
+}
+
+/* --rollback-check N: what the worst line would ask of this machine, with nobody else there. After
+ * every frame it goes back N frames and plays them again with the readings they had. Every half
+ * second the game has to be as it was before, by the fingerprint that online players compare. */
+static void check_safe_point(kr_ctx *c) {
+    static uint64_t print;
+    static int compare;
+    if (again) {
+        if (frame >= head) {
+            caught_up();
+            if (compare && kr_state_hash(c, KR_STATE_GAME) != print) {
+                tell("rollback check: frame %llu came out different when it was played again",
+                     (unsigned long long)frame);
+                finish(5);
+            }
+            checks += (unsigned)compare;
+        }
+        take_checkpoint(c);
+        return;
+    }
+    take_checkpoint(c);
+    if (!check_from) check_from = frame;
+    if (frame < check_from + rollback_check) return;
+    head = frame;
+    compare = frame % 30u == 0;
+    if (compare) print = kr_state_hash(c, KR_STATE_GAME);
+    go_back(c, frame - rollback_check);
+}
+
+static void rollback_safe_point(kr_ctx *c) {
+    kr_net_poll(net, 0);
+    if (again && frame >= head) caught_up();
+    tentative[frame % USED].safe_point = safe_points;
+    tentative[frame % USED].cycles = kr_cycles;
+    if (frame % 30u == 0 || state_hashes) tentative[frame % USED].game = kr_state_hash(c, KR_STATE_GAME);
+    if (state_hashes) tentative[frame % USED].host = kr_state_hash(c, KR_STATE_HOST);
+    take_checkpoint(c);
     /* The last frame of a run (--frames) waits for everyone's readings, so that it ends final. */
     int last = frame_limit && frame >= frame_limit && !again;
     while (last && known_by_all() < frame && kr_net_poll(net, 2)) SDL_PumpEvents();
@@ -1658,20 +1727,9 @@ static void rollback_safe_point(kr_ctx *c) {
     if (wrong && sure >= wrong) sure = wrong - 1;
     hand_on(sure);
     if (wrong) {
-        uint64_t to = wrong - 1, took_back = SDL_GetTicksNS();
-        if (!kr_state_rewind(c, to)) {
-            fprintf(stderr, "katana-recomp: online: frame %llu is no longer kept to go back to\n",
-                    (unsigned long long)to);
-            finish(1);
-        }
-        rollback_stats.rewind_ns += SDL_GetTicksNS() - took_back;
+        go_back(c, wrong - 1);
         for (unsigned port = 0; port < KR_NET_PORTS; port++)
-            if (compared[port] > to) compared[port] = to;
-        if (!again) rollback_stats.again_since = took_back;    /* else further back, still catching up */
-        again = 1;
-        rollback_stats.rollbacks++;
-        rollback_stats.frames_again += head - to;
-        if (head - to > rollback_stats.longest) rollback_stats.longest = head - to;
+            if (compared[port] > wrong - 1) compared[port] = wrong - 1;
         return;
     }
     if (last) finish(0);
@@ -1722,12 +1780,13 @@ static void on_safe_point(kr_ctx *c, void *user) {
             notice_for("out of step with the others", 30);
         }
     }
-    if (state_hashes && !(net && rollback)) {        /* rollback: a frame's line once it is final */
+    if (state_hashes && !(net && rollback) && !again) {     /* rollback: a frame's line once it is final */
         fprintf(state_hashes, "%llu %llu %016llx %016llx\n", (unsigned long long)safe_points,
                 (unsigned long long)kr_cycles, (unsigned long long)kr_state_hash(c, KR_STATE_GAME),
                 (unsigned long long)kr_state_hash(c, KR_STATE_HOST));
         fflush(state_hashes);
     }
+    if (rollback_check) check_safe_point(c);         /* last: it may go back */
 }
 
 /* ---- host hooks ------------------------------------------------------------------------------------- */
@@ -1790,7 +1849,9 @@ static void on_vblank(kr_ctx *c) {
     (void)c;
     frame++;
     if (again) {                                /* after a rollback: the readings known, nothing shown */
-        rollback_readings();
+        if (net) rollback_readings();
+        else
+            for (int port = 0; port < players; port++) give(port, &used[frame % USED][port]);
         return;
     }
     if (agent_stdio) agent_input(c);
@@ -1903,7 +1964,7 @@ static int usage(const char *program) {
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
             "       [--host [ADDRESS:]PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
-            "       [--rollback FRAMES]\n"
+            "       [--rollback FRAMES] [--rollback-check FRAMES]\n"
             "       %s [--bindings FILE] --print-bindings\n"
             "DISC is a .chd or .gdi image, or a folder written by tools/dcdisc.py tracks (default:\n"
             "KR_DISC). Without a boot executable the program takes IP.BIN and the boot file from the\n"
@@ -1932,7 +1993,8 @@ static int usage(const char *program) {
             "3); --join HOST[:PORT] plays with a host, on port B, C or D. Every player needs the\n"
             "same build and disc, and no memory units. --rollback FRAMES (1 to 30) waits for no one:\n"
             "the others' readings not in yet are guessed, up to that many frames ahead, and when a\n"
-            "guess was wrong the frames since are played again at once, unseen.\n",
+            "guess was wrong the frames since are played again at once, unseen. --rollback-check FRAMES\n"
+            "tries this machine alone: after every frame it goes back that many and plays them again.\n",
             program, program);
     return 2;
 }
@@ -2155,6 +2217,11 @@ int main(int argc, char **argv) {
             if (rollback < 1 || rollback > 30) return usage(argv[0]);
             i++;
         }
+        else if (!strcmp(a, "--rollback-check") && value) {
+            rollback_check = (unsigned)strtoul(value, NULL, 10);
+            if (rollback_check < 1 || rollback_check > 30) return usage(argv[0]);
+            i++;
+        }
         else if (!strcmp(a, "--load-state") && value) { start_state = value; i++; }
         else if (!strcmp(a, "--save-state") && value) {
             char *end;
@@ -2189,12 +2256,22 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (scale < 1 || scale > 8 || (hosting && join) || (relay && (hosting || join))) return usage(argv[0]);
+    if (rollback_check && (hosting || join || relay || rollback || agent_stdio)) {
+        fprintf(stderr, "katana-recomp: --rollback-check is for playing alone, without --host or --join\n");
+        return 2;
+    }
     saved_scale = scale;
     saved_msaa = msaa;
     saved_wide = wide;
-    if ((hosting || join || relay) && memory_from_file) {
-        fprintf(stderr, "katana-recomp: online: no memory units, whatever options.txt says\n");
+    /* A memory unit is outside what a checkpoint holds: frames played again would write to it again. */
+    if ((hosting || join || relay || rollback_check) && memory_from_file) {
+        fprintf(stderr, "katana-recomp: %s: no memory units, whatever options.txt says\n",
+                rollback_check ? "rollback check" : "online");
         memory = NULL;
+    }
+    if (rollback_check && memory) {
+        fprintf(stderr, "katana-recomp: --rollback-check takes no memory units, as online play does not\n");
+        return 2;
     }
     if ((hosting || join || relay) && (memory || start_state)) {
         fprintf(stderr, "katana-recomp: online play takes no memory units and no state to start from: every "
@@ -2320,8 +2397,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     /* After every part is registered: registering one drops what the ring holds. */
-    if (rollback && !kr_state_ring(rollback + 4u)) {
-        fprintf(stderr, "katana-recomp: online: out of memory for rollback checkpoints\n");
+    if ((rollback || rollback_check) && !kr_state_ring((rollback ? rollback : rollback_check) + 4u)) {
+        fprintf(stderr, "katana-recomp: out of memory for rollback checkpoints\n");
         close_window();
         return 1;
     }

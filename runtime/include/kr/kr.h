@@ -142,7 +142,14 @@ void kr_sha256(const void *data, size_t size, uint8_t digest[32]);
 
 /* ---- memory ------------------------------------------------------------------------ */
 
-extern uint8_t *kr_ram;              /* 16 MB main RAM */
+/* Memory that is where it is before any generated code runs, and stays there while a generated
+ * function does: knowing that, a compiler need not look the pointer up at every load and store. */
+#ifdef KR_GENERATED_CODE
+#define KR_SETTLED const
+#else
+#define KR_SETTLED
+#endif
+extern uint8_t *KR_SETTLED kr_ram;   /* 16 MB main RAM */
 /* A byte per 4 KB page of main RAM, set when the page is written: every store below marks
  * it, and so does the runtime where it copies into RAM itself (kr_ram_written). A rewind
  * checkpoint copies only marked pages and clears them (kr_state.h, docs/state.md). */
@@ -166,30 +173,91 @@ static inline int kr_is_ram(uint32_t a) {
     return a < 0xE0000000u && (a & 0x1C000000u) == 0x0C000000u;
 }
 
+/* Whether a is main RAM, and where in it. Generated code asks at every load and store, and nearly
+ * every address it has is a cached one from 0x8C000000 (P1): there one comparison settles it, and
+ * RAM's other addresses take the slow path, which knows them all. */
+#ifdef KR_GENERATED_CODE
+#define KR_RAM_AT(a, offset) (((offset) = (a) - 0x8C000000u) < 0x01000000u)
+#else
+#define KR_RAM_AT(a, offset) ((offset) = (a) & 0x00FFFFFFu, kr_is_ram(a))
+#endif
+
 static inline uint8_t kr_read8(kr_ctx *c, uint32_t a) {
-    if (kr_is_ram(a)) return kr_ram[a & 0x00FFFFFFu];
+    uint32_t at;
+    if (KR_RAM_AT(a, at)) return kr_ram[at];
     return kr_read8_slow(c, a);
 }
 static inline uint16_t kr_read16(kr_ctx *c, uint32_t a) {
-    if (kr_is_ram(a)) { uint16_t v; memcpy(&v, kr_ram + (a & 0x00FFFFFFu), 2); return v; }
+    uint32_t at;
+    if (KR_RAM_AT(a, at)) { uint16_t v; memcpy(&v, kr_ram + at, 2); return v; }
     return kr_read16_slow(c, a);
 }
 static inline uint32_t kr_read32(kr_ctx *c, uint32_t a) {
-    if (kr_is_ram(a)) { uint32_t v; memcpy(&v, kr_ram + (a & 0x00FFFFFFu), 4); return v; }
+    uint32_t at;
+    if (KR_RAM_AT(a, at)) { uint32_t v; memcpy(&v, kr_ram + at, 4); return v; }
     return kr_read32_slow(c, a);
 }
 /* Aligned stores never cross a page: the SH-4 faults on a misaligned word. */
 static inline void kr_write8(kr_ctx *c, uint32_t a, uint8_t v) {
-    if (kr_is_ram(a)) { kr_ram[a & 0x00FFFFFFu] = v; kr_ram_pages[(a & 0x00FFFFFFu) >> 12] = 1; return; }
+    uint32_t at;
+    if (KR_RAM_AT(a, at)) { kr_ram[at] = v; kr_ram_pages[at >> 12] = 1; return; }
     kr_write8_slow(c, a, v);
 }
 static inline void kr_write16(kr_ctx *c, uint32_t a, uint16_t v) {
-    if (kr_is_ram(a)) { memcpy(kr_ram + (a & 0x00FFFFFFu), &v, 2); kr_ram_pages[(a & 0x00FFFFFFu) >> 12] = 1; return; }
+    uint32_t at;
+    if (KR_RAM_AT(a, at)) { memcpy(kr_ram + at, &v, 2); kr_ram_pages[at >> 12] = 1; return; }
     kr_write16_slow(c, a, v);
 }
 static inline void kr_write32(kr_ctx *c, uint32_t a, uint32_t v) {
-    if (kr_is_ram(a)) { memcpy(kr_ram + (a & 0x00FFFFFFu), &v, 4); kr_ram_pages[(a & 0x00FFFFFFu) >> 12] = 1; return; }
+    uint32_t at;
+    if (KR_RAM_AT(a, at)) { memcpy(kr_ram + at, &v, 4); kr_ram_pages[at >> 12] = 1; return; }
     kr_write32_slow(c, a, v);
+}
+
+#define KR_NEAR static inline __attribute__((always_inline))
+
+/* The operand cache as memory, 0x7C000000 to 0x7FFFFFFF (SH7750 hardware manual 4.3.6). OCE
+ * and ORA in CCR enable two 4 KiB banks, chosen by address bit 13, or by bit 25 with OIX. NULL
+ * if it is not enabled, or for an access that would leave its bank. */
+extern uint8_t kr_ocram[8192];
+extern uint8_t *KR_SETTLED kr_p4;    /* the on-chip registers, 0xFF000000 up, as plain storage */
+#define KR_IN_CACHE_RAM(a) ((a) >> 26 == 0x1Fu)
+#define KR_CCR_OCE 0x01u
+#define KR_CCR_ORA 0x20u
+#define KR_CCR_OIX 0x80u
+KR_NEAR uint8_t *kr_cache_ram(uint32_t a, uint32_t size) {
+    uint32_t ccr, bank = (a >> 1) & 0x1000u, offset = a & 0xFFFu;
+    memcpy(&ccr, kr_p4 + 0x1Cu, sizeof ccr);
+    if ((ccr & (KR_CCR_OCE | KR_CCR_ORA | KR_CCR_OIX)) != (KR_CCR_OCE | KR_CCR_ORA)) {
+        if ((ccr & (KR_CCR_OCE | KR_CCR_ORA)) != (KR_CCR_OCE | KR_CCR_ORA)) return NULL;
+        bank = (a >> 13) & 0x1000u;
+    }
+    return offset <= 4096u - size ? kr_ocram + bank + offset : NULL;
+}
+
+/* The two store queues, 0xE0000000 to 0xE3FFFFFF: address bit 5 chooses one, bits 4 to 2 its word. */
+#define KR_IN_STORE_QUEUES(a) ((a) >> 26 == 0x38u)
+static inline uint32_t kr_sq_index(uint32_t a) { return (a >> 2) & 15u; }
+
+/* Loads and stores in a function that works in those two places, as the loops that transform and
+ * send a game's polygons do: Demolition makes nearly 300,000 such accesses a frame in the arena,
+ * over nine tenths of them in four functions, and nearly all of whole words. The recompiler uses
+ * these in functions that name an address in the cache or send a store queue. They find what the
+ * slow path would. */
+KR_NEAR uint32_t kr_read32_near(kr_ctx *c, uint32_t a) {
+    uint32_t at;
+    if (KR_RAM_AT(a, at)) { uint32_t v; memcpy(&v, kr_ram + at, 4); return v; }
+    const uint8_t *p = KR_IN_CACHE_RAM(a) ? kr_cache_ram(a, 4) : NULL;
+    if (p) { uint32_t v; memcpy(&v, p, 4); return v; }
+    return kr_read32_slow(c, a);
+}
+KR_NEAR void kr_write32_near(kr_ctx *c, uint32_t a, uint32_t v) {
+    uint32_t at;
+    if (KR_RAM_AT(a, at)) { memcpy(kr_ram + at, &v, 4); kr_ram_pages[at >> 12] = 1; return; }
+    if (KR_IN_STORE_QUEUES(a)) { c->sq[kr_sq_index(a)] = v; return; }
+    uint8_t *p = KR_IN_CACHE_RAM(a) ? kr_cache_ram(a, 4) : NULL;
+    if (p) memcpy(p, &v, 4);
+    else kr_write32_slow(c, a, v);
 }
 
 /* ---- control flow ------------------------------------------------------------------- */
@@ -337,6 +405,12 @@ static inline void kr_load_pair(kr_ctx *c, int n, uint32_t a) {
 }
 static inline void kr_store_pair(kr_ctx *c, int m, uint32_t a) {
     uint32_t *s = kr_pair(c, m); kr_write32(c, a, s[0]); kr_write32(c, a + 4, s[1]);
+}
+KR_NEAR void kr_load_pair_near(kr_ctx *c, int n, uint32_t a) {
+    uint32_t *d = kr_pair(c, n); d[0] = kr_read32_near(c, a); d[1] = kr_read32_near(c, a + 4);
+}
+KR_NEAR void kr_store_pair_near(kr_ctx *c, int m, uint32_t a) {
+    uint32_t *s = kr_pair(c, m); kr_write32_near(c, a, s[0]); kr_write32_near(c, a + 4, s[1]);
 }
 
 void kr_fsca(kr_ctx *c, int n);   /* sin/cos of FPUL (a 16-bit fraction of a turn) into FR(n), FR(n+1) */

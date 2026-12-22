@@ -1,7 +1,16 @@
 /* SH7750 operand cache RAM-mode data accesses. No disc or firmware needed.
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
+#if defined(KR_TEST_GENERATED) || defined(KR_TEST_NEAR)      /* built again as generated code reaches memory */
+#define KR_GENERATED_CODE 1
+#endif
 #include "kr/kr.h"
+#ifdef KR_TEST_NEAR                      /* and as functions that work in the cache's RAM do */
+#define kr_read32 kr_read32_near
+#define kr_write32 kr_write32_near
+#define kr_load_pair kr_load_pair_near
+#define kr_store_pair kr_store_pair_near
+#endif
 
 #include <assert.h>
 #include <stdio.h>

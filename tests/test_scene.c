@@ -328,6 +328,156 @@ static void save_state(void) {
     kr_recorder_free(r);
 }
 
+/* Rewind checkpoints keep recordings by reference (kr_scene_keep). Whatever is sent after one, going
+ * back gives the recorder it was: the same save state, byte for byte, as one taken at the time. And
+ * a recorder that has gone back and forth is the one that was only ever sent what counts in the end,
+ * as two players' have to be who rolled back in different places. */
+#define DEPTH 8u
+#define SENT 400000u
+static struct { uint32_t word; uint8_t count, list, begins, goes_on; } *sent;      /* what counts: every call, in order */
+static unsigned sent_count, dice = 12345;
+static unsigned roll(unsigned n) { dice = dice * 1103515245u + 12345u; return (dice >> 16) % n; }
+
+static void send(kr_recorder *r, unsigned i) {
+    if (sent[i].begins) {
+        kr_scene_begin(r, sent[i].goes_on, sent[i].word, 0, 1);
+        return;
+    }
+    uint32_t words[16];
+    for (unsigned k = 0; k < 16; ++k) words[k] = sent[i].word * (k + 1u) + k;
+    kr_scene_submit(r, words, sent[i].count, sent[i].list);
+}
+
+static uint8_t *saved(kr_recorder *r, size_t *size) {
+    *size = kr_scene_state_size(r);
+    uint8_t *bytes = malloc(*size);
+    CHECK(bytes);
+    kr_scene_state_save(r, bytes);
+    return bytes;
+}
+
+static int same(kr_recorder *r, const uint8_t *bytes, size_t size) {
+    size_t now;
+    uint8_t *b = saved(r, &now);
+    int equal = now == size && !memcmp(b, bytes, size);
+    free(b);
+    return equal;
+}
+
+static void straight(kr_recorder *r) {
+    kr_recorder *other = kr_recorder_create();
+    CHECK(other);
+    for (unsigned i = 0; i < sent_count; ++i) send(other, i);
+    size_t size;
+    uint8_t *bytes = saved(other, &size);
+    CHECK(kr_scene_buffers(other) == 4 && same(r, bytes, size));
+    CHECK(kr_scene_state_load(other, bytes, size, 0));      /* and it is one that can be loaded */
+    free(bytes);
+    kr_recorder_free(other);
+}
+
+static void checkpoints(void) {
+    kr_recorder *r = kr_recorder_create();
+    sent = malloc(SENT * sizeof *sent);
+    CHECK(r && sent);
+    struct { uint8_t *kept, *whole; size_t size; unsigned sent; } ring[DEPTH];
+    unsigned count = 0, backs = 0, most = 0;
+    for (unsigned turn = 0; turn < 20000; ++turn) {
+        unsigned what = roll(12), new = sent_count;
+        CHECK(sent_count + 40 < SENT);
+        if (what < 3) {                         /* a list, to one of three places in turn, some gone on with */
+            sent[sent_count].begins = 1;
+            sent[sent_count].goes_on = roll(4) == 0;
+            sent[sent_count++].word = 0x1000u * roll(3);
+        } else if (what < 9) {                  /* parameters of 8 and 16 words, of any list */
+            for (unsigned n = roll(40); n; --n) {
+                sent[sent_count].begins = 0;
+                sent[sent_count].count = roll(3) ? 8 : 16;
+                sent[sent_count].list = (uint8_t)roll(5);
+                sent[sent_count++].word = turn * 64u + n;
+            }
+        } else if (what == 9) {                 /* a checkpoint; the oldest goes when the ring is full */
+            if (count == DEPTH) {
+                kr_scene_drop(r, ring[0].kept);
+                free(ring[0].kept);
+                free(ring[0].whole);
+                memmove(ring, ring + 1, --count * sizeof *ring);
+            }
+            ring[count].kept = malloc(kr_scene_keep_size());
+            CHECK(ring[count].kept);
+            kr_scene_keep(r, ring[count].kept);
+            ring[count].whole = saved(r, &ring[count].size);
+            ring[count++].sent = sent_count;
+        } else if (count) {                     /* back to one: those after it go */
+            unsigned to = roll(count);
+            kr_scene_back(r, ring[to].kept);
+            CHECK(same(r, ring[to].whole, ring[to].size));
+            new = sent_count = ring[to].sent;
+            while (count > to + 1) {
+                --count;
+                kr_scene_drop(r, ring[count].kept);
+                free(ring[count].kept);
+                free(ring[count].whole);
+            }
+            ++backs;
+        }
+        while (new < sent_count) send(r, new++);
+        if (turn % 500 == 499) straight(r);
+        if (kr_scene_buffers(r) > most) most = kr_scene_buffers(r);
+    }
+    CHECK(backs > 1000 && most > 4 && most <= 4 * (DEPTH + 1));
+    /* Every one that is left still gives what it was of, from the newest to the oldest. */
+    while (count) {
+        --count;
+        kr_scene_back(r, ring[count].kept);
+        CHECK(same(r, ring[count].whole, ring[count].size));
+        kr_scene_drop(r, ring[count].kept);
+        free(ring[count].kept);
+        free(ring[count].whole);
+    }
+    /* With none kept, the buffers there are do for any number of lists. */
+    unsigned before = kr_scene_buffers(r);
+    for (unsigned i = 0; i < 100; ++i) {
+        kr_scene_begin(r, 0, 0x1000u * (i % 2), 0, 1);
+        submit(r, i);
+    }
+    CHECK(kr_scene_buffers(r) == before);
+    free(sent);
+    kr_recorder_free(r);
+}
+
+/* A view held for later keeps its parameters while other lists come and go. */
+static void holds(void) {
+    kr_recorder *r = kr_recorder_create();
+    CHECK(r);
+    kr_scene_begin(r, 0, 0, 0, 1);
+    submit(r, 71);
+    submit(r, 72);
+    const kr_scene *s = one(r, 0, NULL), view = *s;
+    CHECK(!kr_scene_hold(r, &view));            /* a copy is none of its own */
+    void *held = kr_scene_hold(r, s);
+    CHECK(held);
+    kr_scene_hold_again(held);
+    for (unsigned i = 0; i < 50; ++i) {
+        kr_scene_begin(r, 0, 0x1000u * (i % 2), 0, 1);
+        submit(r, 1000 + i);
+        if (i == 20) kr_scene_let_go(held);     /* once: it is still held once more */
+    }
+    CHECK(view.segments[0].count == 2 && view.segments[0].parameters[0].data[1] == 71 &&
+          view.segments[0].parameters[1].data[1] == 72);
+    CHECK(kr_scene_buffers(r) == 5);
+    kr_scene_let_go(held);
+    for (unsigned i = 0; i < 10; ++i) {
+        kr_scene_begin(r, 0, 0x1000u * (i % 2), 0, 1);
+        submit(r, 2000 + i);
+        void *each = kr_scene_hold(r, one(r, 0x1000u * (i % 2), NULL));
+        CHECK(each);
+        kr_scene_let_go(each);
+    }
+    CHECK(kr_scene_buffers(r) == 5);
+    kr_recorder_free(r);
+}
+
 int main(void) {
     double_buffer();
     multipass();
@@ -337,6 +487,8 @@ int main(void) {
     continuation_reuse();
     limits();
     save_state();
+    checkpoints();
+    holds();
     puts("scene tests passed");
     return 0;
 }
