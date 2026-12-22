@@ -96,6 +96,7 @@ void kr_call(kr_ctx *c, uint32_t target);
 
 static kr_ctx ctx;
 static SDL_Window *window;
+static SDL_GLContext context;
 static int unthrottled, fullscreen, vsync = 1, mute;
 static unsigned ramp_frames;
 static SDL_AudioStream *audio;
@@ -725,6 +726,22 @@ static int open_pack(void) {
     return 1;
 }
 
+/* The drawing asked for, then the context, the window and SDL, in that order. SDL_Quit alone
+ * leaves the context to the driver's own end, which can come with drawing still queued: Mesa's
+ * llvmpipe then has one thread wait for another that has gone, and the program never ends. */
+static void close_window(void) {
+    if (context) {
+        kr_gl_finish();
+        SDL_GL_DestroyContext(context);
+        context = NULL;
+    }
+    if (window) {
+        SDL_DestroyWindow(window);
+        window = NULL;
+    }
+    SDL_Quit();
+}
+
 static void finish(int status) {
     const kr_gl_stats *s = kr_gl_statistics();
     fprintf(stderr, "katana-recomp: %llu frames, %llu render requests (%llu drawn, %llu without a scene%s%s), "
@@ -794,7 +811,7 @@ static void finish(int status) {
         }
         kr_net_close(net);
     }
-    SDL_Quit();
+    close_window();
     exit(status);
 }
 
@@ -1193,8 +1210,7 @@ static void execute_relaunch(const kr_online_launch_req *req) {
 #endif
     if (net) { kr_net_close(net); net = NULL; }
     if (audio) { SDL_DestroyAudioStream(audio); audio = NULL; }
-    if (window) { SDL_DestroyWindow(window); window = NULL; }
-    SDL_Quit();
+    close_window();
 #ifdef _WIN32
     _exit(0);
 #else
@@ -2225,10 +2241,10 @@ int main(int argc, char **argv) {
     if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
     window = SDL_CreateWindow(kr_play_name, (int)((wide ? 854u : 640u) * (scale > 2 ? 2 : scale)),
                               (int)(480u * (scale > 2 ? 2 : scale)), flags);
-    SDL_GLContext gl = window ? SDL_GL_CreateContext(window) : NULL;
-    if (!gl) {
+    context = window ? SDL_GL_CreateContext(window) : NULL;
+    if (!context) {
         tell("cannot create an OpenGL 3.3 window: %s", SDL_GetError());
-        SDL_Quit();
+        close_window();
         return 1;
     }
     /* Pacing follows the virtual clock. Waiting for the display as well only removes
@@ -2236,12 +2252,12 @@ int main(int argc, char **argv) {
     SDL_GL_SetSwapInterval(vsync && !unthrottled ? 1 : 0);
     kr_gl_configure(msaa, wide);
     if (!kr_gl_init(load_gl, scale) || (texture_pack && !open_pack())) {
-        SDL_Quit();
+        close_window();
         return 1;
     }
     if (texture_dumps && !SDL_CreateDirectory(texture_dumps)) {
         fprintf(stderr, "katana-recomp: cannot make %s for textures: %s\n", texture_dumps, SDL_GetError());
-        SDL_Quit();
+        close_window();
         return 1;
     }
     if (texture_dumps) read_uses();
@@ -2270,7 +2286,7 @@ int main(int argc, char **argv) {
     const char *hashes = getenv("KR_STATE_HASHES");
     if (hashes && !(state_hashes = fopen(hashes, "w"))) {
         fprintf(stderr, "katana-recomp: cannot write %s for KR_STATE_HASHES\n", hashes);
-        SDL_Quit();
+        close_window();
         return 1;
     }
     if (disc) SDL_strlcpy(saved_disc, disc, sizeof saved_disc);
@@ -2281,18 +2297,18 @@ int main(int argc, char **argv) {
                    relay, relay_room, relay_host)) {
         if (net) kr_net_close(net);
         net = NULL;
-        SDL_Quit();
+        close_window();
         return 3;
     }
     if (rollback && !net) {
         fprintf(stderr, "katana-recomp: --rollback goes with --host or --join\n");
-        SDL_Quit();
+        close_window();
         return 2;
     }
     /* After every part is registered: registering one drops what the ring holds. */
     if (rollback && !kr_state_ring(rollback + 4u)) {
         fprintf(stderr, "katana-recomp: online: out of memory for rollback checkpoints\n");
-        SDL_Quit();
+        close_window();
         return 1;
     }
     unsigned connected = net ? kr_net_players(net) : (unsigned)players;   /* online: one controller each */
@@ -2311,7 +2327,7 @@ int main(int argc, char **argv) {
         if (!base_given) base = kr_boot_base;
         if ((base & 0x00FFFFFFu) + (uint64_t)boot_size > (16u << 20)) {
             tell("the boot file does not fit in memory at %08x", (unsigned)base);
-            SDL_Quit();
+            close_window();
             return 1;
         }
         memcpy(kr_ram + (base & 0x00FFFFFFu), boot_image, boot_size);
@@ -2319,13 +2335,13 @@ int main(int argc, char **argv) {
         boot_image = NULL;
     } else {
         FILE *f = fopen(boot, "rb");
-        if (!f) { perror(boot); SDL_Quit(); return 1; }
+        if (!f) { perror(boot); close_window(); return 1; }
         size_t n = fread(kr_ram + (base & 0x00FFFFFFu), 1, (16u << 20) - (base & 0x00FFFFFFu), f);
         int bad_image = !n || fgetc(f) != EOF || ferror(f);
         fclose(f);
         if (bad_image) {
             fprintf(stderr, "katana-recomp: empty, unreadable or oversized boot executable\n");
-            SDL_Quit();
+            close_window();
             return 1;
         }
         uint8_t digest[32];
@@ -2344,7 +2360,7 @@ int main(int argc, char **argv) {
     if (!disc) fprintf(stderr, "katana-recomp: no disc given (--disc or KR_DISC)\n");
     if (disc && ((!player_mode && !kr_disc_open(disc)) || kr_disc_read(45000u, 16u, kr_ram + 0x8000u) != 16u)) {
         fprintf(stderr, "katana-recomp: could not open the disc or read IP.BIN\n");
-        SDL_Quit();
+        close_window();
         return 1;
     }
     kr_host_attach(&host);

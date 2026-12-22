@@ -49,6 +49,9 @@ void kr_gl_render_quietly(int incomplete);
 /* Copy the internal frame to the window (the default framebuffer), keeping its shape. */
 void kr_gl_present(int window_width, int window_height);
 
+/* Wait until everything asked of the driver so far is drawn. Before the context goes. */
+void kr_gl_finish(void);
+
 /* Internal frame size, and its pixels as top-down 8-bit RGB (3 * width * height bytes). */
 void kr_gl_size(unsigned *width, unsigned *height);
 int kr_gl_read_rgb(uint8_t *rgb);

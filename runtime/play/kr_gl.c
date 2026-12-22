@@ -108,6 +108,7 @@ uint8_t *kr_vram_ptr(void);
     X(GLint, GetUniformLocation, (GLuint, const GLchar *)) \
     X(void, LinkProgram, (GLuint)) \
     X(void, PixelStorei, (GLenum, GLint)) \
+    X(void, Finish, (void)) \
     X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)) \
     X(void, RenderbufferStorageMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei)) \
     X(void, SamplerParameterf, (GLuint, GLenum, GLfloat)) \
@@ -339,6 +340,10 @@ const kr_gl_stats *kr_gl_statistics(void) { return &g.stats; }
 void kr_gl_texture_hooks_set(const kr_gl_texture_hooks *hooks) {
     if (hooks) g.hooks = *hooks;
     else memset(&g.hooks, 0, sizeof g.hooks);
+}
+
+void kr_gl_finish(void) {
+    if (gl.Finish) gl.Finish();
 }
 
 void kr_gl_size(unsigned *width, unsigned *height) {
