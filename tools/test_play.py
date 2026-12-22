@@ -222,6 +222,23 @@ def check_read_back(run, exe, boot, tmp, env):
     return None
 
 
+def check_pace(run, exe, boot, tmp, env):
+    """Without --unthrottled a run is held to 60 frames a second and says how many came late.
+    Returns what is wrong, or None."""
+    began = time.monotonic()
+    result = subprocess.run([*run, exe, boot, "--scale", "1", "--mute", "--frames", "60"], cwd=tmp, env=env,
+                            capture_output=True, text=True, timeout=120)
+    log = result.stdout + result.stderr
+    said = re.search(r"held to 60 frames a second: (\d+) of (\d+) frames came more than 4 ms late, the "
+                     r"latest by ([\d.]+) ms, (\d+) ms lost", log)
+    if result.returncode or not said:
+        return f"pace: status {result.returncode}\n{log}"
+    late, frames, latest, lost = int(said[1]), int(said[2]), float(said[3]), int(said[4])
+    if frames != 59 or late > frames or time.monotonic() - began < 59 / 60 or (late > 0) != (latest > 4) or lost + 1 < latest:
+        return f"pace: {said[0]}, in {time.monotonic() - began:.2f} s"
+    return None
+
+
 def check_online(run, exe, boot, tmp, env):
     """Two processes play online on this machine (docs/online.md): each one's presses reach both
     games after the delay, the two give the same fingerprints at every frame, a machine whose game
@@ -570,6 +587,7 @@ def main(argv=None):
         wrong_input = check_input(wrapper, exe, boot, tmp, env)
         wrong_states = check_states(wrapper, exe, boot, tmp, env)
         wrong_read_back = check_read_back(wrapper, exe, boot, tmp, env)
+        wrong_pace = check_pace(wrapper, exe, boot, tmp, env)
         wrong_online = check_online(wrapper, exe, boot, tmp, env)
     print(f"{share:.4%} of pixels within {TOLERANCE}/255 of the CPU preview (largest difference {worst})")
     if share < REQUIRED:
@@ -592,6 +610,10 @@ def main(argv=None):
         print(wrong_read_back, file=sys.stderr)
         return 1
     print("Frame read-back test passed")
+    if wrong_pace:
+        print(wrong_pace, file=sys.stderr)
+        return 1
+    print("Pace test passed")
     if wrong_online:
         print(wrong_online, file=sys.stderr)
         return 1

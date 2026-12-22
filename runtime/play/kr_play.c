@@ -104,6 +104,7 @@ static struct { unsigned starts, drops; int least, most; float slowest, fastest;
     {0, 0, 1 << 30, 0, 1.0f, 1.0f};
 static uint64_t frame, frame_limit, requests, presented_requests;
 static uint64_t deadline, second_start, second_frames, second_requests;   /* host nanoseconds */
+static struct { uint64_t frames, late, lost_ns, latest_ns; } pace;    /* frames held to 60 a second, and those missed */
 static uint64_t last_fps, last_rendered;
 static int save_wanted, load_wanted;        /* F5 and F9: done at the next safe point */
 static kr_net *net;                          /* playing online (docs/online.md) */
@@ -751,6 +752,10 @@ static void finish(int status) {
             (unsigned long long)s->triangles, (unsigned long long)s->batches,
             (unsigned long long)s->texture_decodes, (unsigned long long)s->dropped,
             (unsigned long long)s->unsupported);
+    if (pace.frames)
+        fprintf(stderr, "katana-recomp: held to 60 frames a second: %llu of %llu frames came more than 4 ms late, the "
+                "latest by %.1f ms, %.0f ms lost in all\n", (unsigned long long)pace.late,
+                (unsigned long long)pace.frames, pace.latest_ns / 1e6, pace.lost_ns / 1e6);
     if (s->frames_read_back || s->frames_not_read_back)
         fprintf(stderr, "katana-recomp: %llu frames the game read back, drawn again on the CPU%s\n",
                 (unsigned long long)s->frames_read_back,
@@ -1821,7 +1826,16 @@ static void on_vblank(kr_ctx *c) {
             SDL_DelayPrecise(deadline - now);
             now = SDL_GetTicksNS();
         }
-        deadline = now - deadline > UINT64_C(4000000) ? now + FRAME_NS : deadline + FRAME_NS;
+        uint64_t late = now - deadline;
+        pace.frames++;
+        if (late > UINT64_C(4000000)) {
+            pace.late++;
+            pace.lost_ns += late;
+            if (late > pace.latest_ns) pace.latest_ns = late;
+            deadline = now + FRAME_NS;
+        } else {
+            deadline += FRAME_NS;
+        }
     } else {
         deadline = now + FRAME_NS;
     }
