@@ -563,6 +563,9 @@ static int entered_again(void) {
     return kr_cycles >= kr_next_event;
 }
 
+float (*kr_port_given)(int n, float otherwise);
+void (*kr_port_given_room)(uint32_t at, uint32_t bytes);
+
 void kr_port_event_at(kr_ctx *c, uint32_t pc) {
     while (interrupted(c, pc) && !resumable(pc) && entered_again()) {}
 }

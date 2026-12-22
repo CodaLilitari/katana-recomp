@@ -85,8 +85,8 @@ The step from a recompiled game to a port ([port.md](port.md)). Each game writes
 - [x] A routine in C behaves as the recompiled one to the cycle, with interrupts, the game's other tasks and rewinding (`kr_port.h`, 22 December)
 - [x] Tools to read a game's routines, list what each needs, and [compare every call and every frame](port.md#how-a-routine-is-checked) with the recompiled game
 - [x] Two players [agree on whether to use it](port.md#online-play), so different versions still play each other
-- [ ] Try routines on made-up values too, where the reference runs do not lead
-- [ ] A safe point that a game's main loop can offer from C
+- [x] Have a run do what its player never does, and say which lines of a port [no run plays](port.md#where-no-run-gets) (22 December)
+- [ ] A stack of the game's own that a checkpoint keeps, so that C may wait while frames go by: menus, loading, the main loop
 - [ ] A build without the recompiled routines, for a game that is wholly C
 
 ## Phase 7: platform features

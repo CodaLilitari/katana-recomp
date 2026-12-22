@@ -15,15 +15,21 @@ typedef struct check_routine {
     const char *name;                 /* the file its C is in */
     kr_fn original, ours;             /* ours is 0 while the routine is not in C */
     uint8_t reads;                    /* which results some caller reads */
+    uint8_t unset;                    /* the game calls it without all of its arguments (Game.unset) */
+    uint32_t unread;                  /* bit n: nobody reads its result if its second argument is n (Game.unread) */
+    uint8_t spare_of, spare;          /* a register, or 0, and how far behind what it points to there is a word that the
+                                       * original fills with whatever its stack holds (Game.spare) */
     uint8_t mode;
     unsigned long calls, compared;
     unsigned long interrupted;        /* of those: with an interrupt or timer event in between */
     unsigned long wrong, other_time;
     uint64_t longest;
+    uint16_t of_kind[33];             /* how many were compared for each second argument up to 31, and for all others */
 } check_routine;
 
 extern check_routine check_table[];
 extern const uint32_t check_count;
+extern const uint32_t check_frame;    /* the routine that the game enters about once a frame */
 
 /* Every routine of the game's own is replaced by one that comes here. */
 void check_enter(kr_ctx *c, check_routine *f);

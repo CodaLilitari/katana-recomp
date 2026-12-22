@@ -76,6 +76,18 @@ static inline void kr_port_leave(struct kr_port_frame *f) { f->c->r[15] += f->by
     for (uint32_t at = (c->r[15] -= ((bytes) + 7u) & ~7u), at##_open = 1; at##_open; \
          c->r[15] += ((bytes) + 7u) & ~7u, at##_open = 0)
 
+/* Now and then a game calls a routine and forgets one of its arguments: that is then whatever the register holds at the
+ * moment. C cannot know this, so the routine says what it takes instead, right after ENTER, always and once:
+ * float size = UNSET(4, 0.0f) is 0. Only while the port is checked call by call is it what the original had in fr4. The
+ * game's script names such a routine under `unset` (tools/port).
+ * UNSET_ROOM(at, 24) is the same for one that reads what nobody has written on its own stack: 24 bytes from `at` on are 0
+ * then, or what the original had in the 24 bytes below the stack pointer with which it was called (no more than 256). */
+#define UNSET(n, otherwise) (kr_port_given ? kr_port_given((n), (otherwise)) : (otherwise))
+#define UNSET_ROOM(at, bytes) (kr_port_given_room ? kr_port_given_room((at), (bytes)) : kr_port_clear((at), (bytes)))
+extern float (*kr_port_given)(int n, float otherwise);
+extern void (*kr_port_given_room)(uint32_t at, uint32_t bytes);
+static inline void kr_port_clear(uint32_t at, uint32_t bytes) { memset(kr_port_edit(at, bytes), 0, bytes); }
+
 /* PORT(8c123456) { ... } stands at that address in the game. `c` holds the arguments in r4 to r7 and
  * fr4 to fr11, and takes the result in r0 or fr0: the braces hand them to the C function and back.
  * The registers for products come back as they were: a recompiled caller may count on that, and what

@@ -15,14 +15,18 @@
  *     PORT_CHECK        check, or play: ours instead of the original, or original
  *     PORT_CHECK_ONLY   addresses with commas: only these are checked
  *     PORT_CHECK_EVERY  N: after a routine's first 20,000 calls, compare one in N
+ *     PORT_CHECK_SHOW   addresses with commas: prints what these are called with, and from where
  *
  * play and original are for two runs that are then compared frame by frame. Both clear the stack that a
  * routine has used once it returns: what lies there differs, and shows up again where a later routine
- * leaves a part of its own variables unset.
+ * leaves a part of its own variables unset. A routine that the game calls without all of its arguments is
+ * ours in both, as it is ours that says what it takes instead (UNSET in kr_port.h). Call by call it gets
+ * what the original had.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "check.h"
+#include "kr/kr_port.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -118,9 +122,14 @@ void __real_kr_event_at(kr_ctx *c, uint32_t pc);
 #define QUEUE_TARGET_BYTES 8u
 static uint8_t *queue_targets(void) { return kr_p4 + (QUEUE_TARGETS & 0x00FFFFFFu); }
 
+/* Reading the boot ROM does nothing to anything. A program does it when it has no pointer and looks at what is there all the
+ * same, and the C does that in its own way. */
+#define BOOT_ROM_BYTES 0x200000u
+
 /* The linker sends every access here that is not plainly main memory (check.py). */
 static uint32_t reach(kr_ctx *c, uint32_t a, unsigned size, int write, uint32_t v) {
-    int hardware = !kr_is_ram(a) && !KR_IN_CACHE_RAM(a) && !KR_IN_STORE_QUEUES(a);
+    int hardware = !kr_is_ram(a) && !KR_IN_CACHE_RAM(a) && !KR_IN_STORE_QUEUES(a) &&
+                   (write || (a & 0x1FFFFFFFu) >= BOOT_ROM_BYTES);
     if (hardware && where == IN_OURS) {
         if (write && size == 4 && a - QUEUE_TARGETS < QUEUE_TARGET_BYTES)
             memcpy(queue_targets() + (a - QUEUE_TARGETS), &v, 4);
@@ -384,15 +393,49 @@ int __wrap_kr_hle_call(kr_ctx *c, uint32_t target) {
     return a->known;
 }
 
+/* ---- what the game leaves to chance --------------------------------------------------------------------- */
+
+/* The float registers with which the original entered such routines, and what lay below its stack pointer then, in order */
+#define GIVEN_ROOM 256u
+static struct given { uint32_t fr[16]; uint8_t below[GIVEN_ROOM]; } *given;
+static uint32_t given_count, given_room, given_next;
+
+static void remember_given(const kr_ctx *c) {
+    if (given_count == given_room) {
+        given_room = given_room ? 2 * given_room : 64;
+        given = realloc(given, given_room * sizeof *given);
+        if (!given) exit(1);
+    }
+    struct given *g = &given[given_count++];
+    uint32_t end = c->r[15] & (RAM_BYTES - 1u);
+    memcpy(g->fr, c->fr, sizeof g->fr);
+    if (!end) end = RAM_BYTES;
+    if (end >= GIVEN_ROOM) memcpy(g->below, kr_ram + end - GIVEN_ROOM, GIVEN_ROOM);
+}
+static float give(int n, float otherwise) {
+    if (where != IN_OURS || given_next >= given_count) return otherwise;
+    float f;
+    memcpy(&f, &given[given_next++].fr[n], sizeof f);
+    return f;
+}
+static void give_room(uint32_t at, uint32_t bytes) {
+    if (where != IN_OURS || given_next >= given_count || bytes > GIVEN_ROOM) kr_port_clear(at, bytes);
+    else memcpy(kr_port_edit(at, bytes), given[given_next++].below + GIVEN_ROOM - bytes, bytes);
+}
+
 /* ---- one call -------------------------------------------------------------------------------------- */
+
+static uint32_t second;               /* its second argument */
+static uint32_t spare;                /* the word of its result that means nothing, or 1 */
 
 static void compare_registers(const kr_ctx *c, const kr_ctx *mine) {
     for (unsigned r = 8; r < 16; r++)
         if (c->r[r] != mine->r[r]) differs("register r", r, c->r[r], mine->r[r]);
     for (unsigned r = 12; r < 16; r++)
         if (!same(c->fr[r], mine->fr[r])) differs("register fr", r, c->fr[r], mine->fr[r]);
+    unsigned results = second < 32 && now->unread >> second & 1 ? now->reads & ~(unsigned)READS_R0 : now->reads;
     for (unsigned r = 0; r < 2; r++) {
-        if (now->reads >> r & 1 && c->r[r] != mine->r[r]) differs("result r", r, c->r[r], mine->r[r]);
+        if (results >> r & 1 && c->r[r] != mine->r[r]) differs("result r", r, c->r[r], mine->r[r]);
         if (now->reads >> (2 + r) & 1 && !same(c->fr[r], mine->fr[r])) differs("result fr", r, c->fr[r], mine->fr[r]);
     }
     if (c->fpscr != mine->fpscr) differs("fpscr", 0, c->fpscr, mine->fpscr);
@@ -417,11 +460,15 @@ static void compare(kr_ctx *c, check_routine *f) {
     memcpy(targets_before, queue_targets(), sizeof targets_before);
     memset(they_wrote, 0, PAGES);
     access_count = access_next = event_count = event_next = change_count = answer_count = answer_next = 0;
+    given_count = given_next = 0;
     clock_off.found = 0;
     now = f;
+    second = c->r[5];
+    spare = f->spare_of && c->r[f->spare_of] ? (c->r[f->spare_of] + f->spare) & (RAM_BYTES - 1u) : 1;
 
     where = IN_ORIGINAL;
     trail_from = kr_trace_pos;
+    if (f->unset) remember_given(c);
     f->original(c);
     where = GAME;
     static struct trail to_the_end;
@@ -464,7 +511,7 @@ static void compare(kr_ctx *c, check_routine *f) {
         if (!memcmp(kr_ram + p * PAGE, twin + p * PAGE, PAGE)) continue;
         for (uint32_t o = p * PAGE; o < (p + 1u) * PAGE; o += 4) {
             uint32_t a = word_at(kr_ram, o), b = word_at(twin, o);
-            if (!same(a, b) && !(o >= low && o < stack) && !check_may_differ(f->address, 0x8C000000u + o))
+            if (!same(a, b) && !(o >= low && o < stack) && o != spare && !check_may_differ(f->address, 0x8C000000u + o))
                 differs("word", 0x8C000000u + o, a, b);
         }
     }
@@ -490,6 +537,111 @@ static void clear_used_stack(uint32_t pointer) {
     if (end <= top && top - end < STACK_BYTES && end >= USED_BYTES) memset(kr_ram + end - USED_BYTES, 0, USED_BYTES);
 }
 
+/* ---- calls that the game would not make by itself ----------------------------------------------------------------- */
+
+/* PORT_CHECK_CALL="5000 8c0790e0(8c078a20(37),1f4); 5100 ...": at the beginning of the 5,000th frame the game's routine at
+ * that address is called, as if the game did it: here with what another one returns and a number. So a run gets to what
+ * its player never does. Numbers are hexadecimal, but for the frame's; [x] is the word at x, which can be a routine's
+ * address too (0 is not called), x + y a sum, x = y writes a word, x ? y does y only if x is not 0, and an argument with
+ * an f in front is a float. What each comes to is said. */
+static const char *calls;
+static uint32_t frames;
+
+static uint32_t value(kr_ctx *c, const char **at);
+static void skip(const char **at) { while (**at == ' ') ++*at; }
+static uint32_t one_value(kr_ctx *c, const char **at) {
+    char *end;
+    uint32_t number;
+    skip(at);
+    if (**at == '[') {
+        ++*at;
+        uint32_t address = value(c, at);
+        if (**at == ']') ++*at;
+        number = kr_read32(c, address);
+    } else {
+        number = (uint32_t)strtoul(*at, &end, 16);
+        *at = end;
+    }
+    if (**at != '(') return number;
+    uint32_t arguments[4] = {0};
+    float floats[4] = {0};
+    unsigned count = 0, float_count = 0;
+    do {
+        ++*at;
+        skip(at);
+        if (**at == ')') break;
+        if (**at == 'f' && float_count < 4) {
+            floats[float_count++] = strtof(*at + 1, &end);
+            *at = end;
+        } else if (count < 4) {
+            arguments[count++] = value(c, at);
+        }
+        skip(at);
+    } while (**at == ',');
+    if (**at == ')') ++*at;
+    if (!number) return 0;
+    memcpy(&c->r[4], arguments, sizeof arguments);
+    for (int i = 0; i < 4; i++) kr_setf(c, 4 + i, floats[i]);
+    kr_port_call(c, number);
+    return c->r[0];
+}
+static uint32_t value(kr_ctx *c, const char **at) {
+    uint32_t sum = one_value(c, at);
+    for (skip(at); **at == '+'; skip(at)) {
+        ++*at;
+        sum += one_value(c, at);
+    }
+    return sum;
+}
+static uint32_t outcome(kr_ctx *c, const char **at) {
+    uint32_t is = value(c, at);
+    if (**at == '?') {
+        ++*at;
+        return is ? outcome(c, at) : 0;
+    }
+    if (**at == '=') {
+        uint32_t to = is;
+        ++*at;
+        is = value(c, at);
+        kr_write32(c, to, is);
+    }
+    return is;
+}
+static void make_calls(kr_ctx *c) {
+    for (const char *at = calls; at && *at;) {
+        char *end;
+        unsigned long when = strtoul(at, &end, 10);
+        const char *next = strchr(at, ';');
+        if (when == frames) {
+            kr_ctx before = *c;
+            at = end;
+            c->r[15] -= 64;                         /* The game may have something below its stack pointer. */
+            uint32_t is = outcome(c, &at);
+            fprintf(stderr, "port check: frame %u: %.*s: %08x\n", frames, next ? (int)(next - end) : (int)strlen(end), end, is);
+            uint32_t sr = kr_get_sr(c);
+            *c = before;
+            if (kr_get_sr(c) != sr) kr_set_sr(c, kr_get_sr(&before));
+        }
+        at = next ? next + 1 : NULL;
+        while (at && *at == ' ') at++;
+    }
+}
+
+static const char *show;
+static void show_call(const kr_ctx *c, const check_routine *f) {
+    fprintf(stderr, "port check show: %08x in frame %u from %08x r4-7 %08x %08x %08x %08x fr4-7 %g %g %g %g\n", f->address, frames, c->pr, c->r[4],
+            c->r[5], c->r[6], c->r[7], kr_f(c, 4), kr_f(c, 5), kr_f(c, 6), kr_f(c, 7));
+}
+
+/* What a routine is for is often said by its second argument, a small number. The first 1,000 calls for each of those are
+ * compared, and then one of so many. What such a call calls itself can be compared in all the others. */
+static int is_known(check_routine *f, uint32_t kind) {
+    uint16_t *compared_so_far = &f->of_kind[kind < 32 ? kind : 32];
+    if (*compared_so_far >= 1000) return f->calls % every != 0;
+    ++*compared_so_far;
+    return 0;
+}
+
 void check_enter(kr_ctx *c, check_routine *f) {
     static int started;
     if (!started) {
@@ -497,9 +649,20 @@ void check_enter(kr_ctx *c, check_routine *f) {
         memset(kr_ram_pages, 1, PAGES);
     }
     f->calls++;
-    if (where == IN_ORIGINAL || where == IN_EVENT || !f->ours || f->mode == OFF) f->original(c);
+    if (f->address == check_frame && where == GAME) {
+        frames++;
+        if (calls) make_calls(c);
+    }
+    if (show) {
+        char address[16];
+        snprintf(address, sizeof address, "%08x", f->address);
+        if (strstr(show, address)) show_call(c, f);
+    }
+    if (f->unset && where == IN_ORIGINAL) remember_given(c);
+    if (tidy && f->unset && f->ours) f->ours(c);
+    else if (where == IN_ORIGINAL || where == IN_EVENT || !f->ours || f->mode == OFF) f->original(c);
     else if (where == IN_OURS || f->mode == PLAY) f->ours(c);
-    else if (f->compared >= 20000 && f->calls % every) f->original(c);
+    else if (is_known(f, c->r[5])) f->original(c);
     else compare(c, f);
     if (tidy) clear_used_stack(c->r[15]);
 }
@@ -507,9 +670,13 @@ void check_enter(kr_ctx *c, check_routine *f) {
 static void report(void);
 __attribute__((constructor)) static void set_up(void) {
     const char *how = getenv("PORT_CHECK"), *only = getenv("PORT_CHECK_ONLY"), *one_in = getenv("PORT_CHECK_EVERY");
+    show = getenv("PORT_CHECK_SHOW");
+    calls = getenv("PORT_CHECK_CALL");
     if (!how) return;
     tidy = strcmp(how, "check") != 0;
     if (one_in && strtoul(one_in, NULL, 0)) every = strtoul(one_in, NULL, 0);
+    kr_port_given = give;
+    kr_port_given_room = give_room;
     twin = calloc(1, RAM_BYTES);
     before_event = calloc(1, RAM_BYTES);
     if (!twin || !before_event || atexit(report)) exit(1);
@@ -537,11 +704,19 @@ static void report(void) {
     fprintf(stderr, "\n");
 }
 
+#ifdef CHECK_COUNTS_LINES
+void __gcov_dump(void);               /* how often each line of the port was played */
+#define WRITE_COUNTS() __gcov_dump()
+#else
+#define WRITE_COUNTS() (void)0
+#endif
+
 /* The headless runner leaves with _Exit, which skips atexit: the linker sends it here first. */
 void __real__Exit(int status) __attribute__((noreturn));
 void __wrap__Exit(int status) __attribute__((noreturn));
 void __wrap__Exit(int status) {
     report();
     fflush(stderr);
+    WRITE_COUNTS();
     __real__Exit(status);
 }

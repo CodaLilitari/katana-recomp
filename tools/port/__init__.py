@@ -52,6 +52,18 @@ class Game:
     idle: tuple[tuple[int, str], ...] = ()          # registers a routine reads though nothing comes of it, like the last
                                                     # column of a matrix that is only used for x, y and z: (routine, names)
 
+    unset: tuple[int, ...] = ()                     # routines that the game calls without setting all of their arguments,
+                                                    # or that read their own stack before they have written there: the C
+                                                    # says what it takes instead (UNSET and UNSET_ROOM in kr_port.h)
+    spare: dict[int, tuple[int, int]] = dataclasses.field(default_factory=dict)
+                                                    # {routine: (register, offset)}: behind what the register points to there
+                                                    # is a word that the original fills with whatever its stack holds, since
+                                                    # it copies more than it has worked out
+    unread: dict[int, tuple[int, ...]] = dataclasses.field(default_factory=dict)
+                                                    # {routine: values of its second argument} with which nobody reads what it
+                                                    # returns, like the answer of an object that is only told of something,
+                                                    # and the original gives back whatever the register holds
+
     def path(self, name):
         return self.root / name
 

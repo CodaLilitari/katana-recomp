@@ -41,6 +41,8 @@ def pref(n): return 0x0083 | n << 8
 def low_bits(mask): return 0xC900 | mask                                 # and #imm,R0
 def any_of(mask): return 0xC800 | mask                                   # tst #imm,R0
 def times(n, m): return 0x0007 | n << 8 | m << 4                         # mul.l Rm,Rn
+def one(n): return 0xF09D | n << 8                                       # fldi1 FRn
+def store_float(n, m): return 0xF00A | n << 8 | m << 4                   # fmov.s FRm,@Rn
 RTS, NOP, PUSH_PR, POP_PR = 0x000B, 0x0009, 0x4F22, 0x4F26
 PUSH_MACL, POP_MACL, PRODUCT_TO_R0 = 0x4F12, 0x4F16, 0x001A
 
@@ -385,10 +387,10 @@ class Building(MadeUpGame):
         (self.disc / "disc.toc").write_text("3 data 45000 16 track03.iso\n")
         self.run_tool("map", self.boot, "--cache", self.cache)
 
-    def outcome(self, command, text):
+    def outcome(self, command, text, *more):
         (self.root / "port/a.c").write_text(text)
         self.run_tool("table")
-        return self.run_tool(command, self.boot, self.disc, "--work", self.folder / "work")
+        return self.run_tool(command, self.boot, self.disc, "--work", self.folder / "work", *more)
 
 
 class TestCheck(Building):
@@ -404,6 +406,13 @@ class TestCheck(Building):
         status, said = outcome("runs", right)
         self.assertEqual(status, 0, said)
         self.assertRegex(said, r"short: \d+ frames, all the same\n")
+
+        if shutil.which("gcov"):
+            rare = right.replace("        SPEND(5);\n", "        SPEND(5);\n        if (n == 99999999u)\n            sum = 1;\n")
+            for text, left in ((rare, r" Not these:\n  a\.c: 12\n$"), (right, "$")):
+                status, said = outcome("check", text, "--lines")
+                self.assertEqual(status, 0, said)
+                self.assertRegex(said, r"Lines of the port that were played: \d+ of \d+\.?" + left)
 
         for old, new, seen in (
                 ("sum += *VIEW(uint32_t, table) + n;", "sum += *VIEW(uint32_t, table) + (n == 99 ? 0 : n);", "result r"),
@@ -452,9 +461,10 @@ class TestCheck(Building):
                "port check: 8c06b4e0 lists.c, call 3: word 8c001000 is 00000001, ours 00000002\n"
                "port check total: 8c06b4e0 lists.c 5 5 0 1 0 24\nport check unmarked: 2\n"
                "port check entered: 8c06b300 8c06b4e0\n")
-        totals, notes, unmarked, entered = check.add_up({"a": log, "b": log})
+        totals, notes, unmarked, entered, where = check.add_up({"a": log, "b": log})
         self.assertEqual(totals[0x8C06B300], check.Total("lists.c", 20, 16, 2, 0, 0, 24))
         self.assertEqual((totals[0x8C06B4E0].wrong, len(notes), unmarked, len(entered)), (2, 2, 4, 2))
+        self.assertEqual(where[0x8C06B300], {"a": 10, "b": 10})
 
 
 class TestWaiting(Building):
@@ -495,6 +505,77 @@ class TestBootRom(Building):
                 status, said = self.outcome("check", right.replace(old, new))
                 self.assertEqual(status, 1, said)
                 self.assertIn(seen, said)
+
+
+HEAD = '#include "kr/kr_port.h"\n#include "revision.h"\nPORT_REVISION(MADE_UP_REVISION)\n'
+
+
+class TestLeftToChance(Building):
+    """what the original leaves to chance: a word that it copies too much, a result that nobody reads, an argument that the
+    game forgets, and a word on its stack that nobody has written"""
+    routines = (lambda at: [literal(15, STACK), one(4), imm(8, 0), label("again"), literal(4, TABLE), literal(1, at[1]), jsr(1),
+                            NOP, move(4, 8), move(0, 8), low_bits(1), move(5, 0), literal(1, at[2]), jsr(1), NOP, literal(2, RESULT),
+                            store(2, 0), literal(4, RESULT + 16), literal(1, at[3]), jsr(1), NOP, literal(4, RESULT + 20),
+                            literal(1, at[5]), jsr(1), NOP, literal(1, at[4]), jsr(1), NOP, branch("bra", "again"), add(8, 1)],
+                # three words, and one from the stack
+                lambda at: [push(8), pop(1), imm(1, 5), store(4, 1), store(4, 1, 4), store(4, 1, 8), add(15, -4), fetch(2, 15),
+                            add(15, 4), RTS, store(4, 2, 12)],
+                # 7, or if its second argument is even whatever its first one is
+                lambda at: [move(0, 5), any_of(1), branch("bf", "told"), RTS, move(0, 4), label("told"), RTS, imm(0, 7)],
+                lambda at: [RTS, store_float(4, 4)], nothing,
+                lambda at: [add(15, -4), fetch(2, 15), add(15, 4), RTS, store(4, 2)])
+
+    def port(self):
+        words, tell, shade, _, find = self.at[1:6]
+        return (f"{HEAD}PORT({words:08x}) {{\n    ENTER(0x{words:08x}u);\n    uint32_t *to = kr_port_edit(c->r[4], 12);\n"
+                "    to[0] = to[1] = to[2] = 5;\n}\n"
+                f"PORT({tell:08x}) {{\n    ENTER(0x{tell:08x}u);\n    c->r[0] = c->r[5] & 1 ? 7 : 0;\n}}\n"
+                f"PORT({shade:08x}) {{\n    ENTER(0x{shade:08x}u);\n    float f = UNSET(4, 0.0f);\n"
+                "    *EDIT(float, c->r[4]) = f;\n}\n"
+                f"PORT({find:08x}) {{\n    ENTER(0x{find:08x}u);\n    WITH_ROOM(room, 4) {{\n        UNSET_ROOM(room, 4);\n"
+                "        *EDIT(uint32_t, c->r[4]) = *VIEW(uint32_t, room);\n    }\n}\n")
+
+    def test_each_has_to_be_said(self):
+        words, tell, shade, frame, find = self.at[1:6]
+        said_all = dataclasses.replace(self.game, frame=frame, spare={words: (4, 12)}, unread={tell: (0,)}, unset=(shade, find))
+        self.game = said_all
+        status, said = self.outcome("check", self.port())
+        self.assertEqual(status, 0, said)
+        for field, routine, seen in (("spare", words, f"word {TABLE + 12:08x}"), ("unread", tell, "result r 00000000"),
+                                     ("unset", shade, f"word {RESULT + 16:08x}"), ("unset", find, f"word {RESULT + 20:08x}")):
+            with self.subTest(field):
+                self.game = dataclasses.replace(said_all, **{field: type(getattr(said_all, field))()})
+                status, said = self.outcome("check", self.port())
+                self.assertEqual(status, 1, said)
+                self.assertRegex(said, rf"{routine:08x} a\.c, call \d+: {seen}")
+
+    def test_calls_the_game_does_not_make(self):
+        words, tell, _, frame = self.at[1:5]
+        self.game = dataclasses.replace(self.game, frame=frame, spare={words: (4, 12)}, unread={tell: (0,)})
+        self.outcome("check", self.port())
+        log = check.run_cases(self.game, self.folder / "work/port_check", self.boot, self.disc, ["short"], {
+            "PORT_CHECK": "check", "PORT_CHECK_SHOW": f"{tell:08x}", "PORT_CHECK_CALL":
+            f"5 {words:x}(8c200200); 6 8c200300 = {tell:x}(1234,1) + 3; 7 8c200304 = [8c200300]; 7 [8c200200] + [8c200304]; "
+            f"8 8c200308 = {tell:x}; 8 [8c200308](0,1); 8 0(0,1); 8 0 ? 8c200308 = 9; 8 1 ? [8c200308]"})["short"]
+        said = re.findall(r"port check: frame (\d+): .*: ([0-9a-f]{8})\n", log)
+        self.assertEqual([(frame, value) for frame, value in said][1:], [
+            ("6", "0000000a"), ("7", "0000000a"), ("7", "0000000f"), ("8", f"{tell:08x}"), ("8", "00000007"),
+            ("8", "00000000"), ("8", "00000000"), ("8", f"{tell:08x}")])
+        self.assertRegex(log, rf"port check show: {tell:08x} in frame 6 from \w+ r4-7 00001234 00000001")
+
+
+class TestLeftBehind(Building):
+    """the multiplier's result, which the original leaves behind and nobody reads"""
+    routines = (lambda at: [literal(15, STACK), imm(8, 0), label("again"), move(4, 8), literal(1, at[1]), jsr(1), NOP,
+                            literal(2, RESULT), store(2, 0), literal(1, at[2]), jsr(1), NOP, branch("bra", "again"), add(8, 1)],
+                lambda at: [imm(1, 3), times(4, 1), RTS, PRODUCT_TO_R0], nothing)
+
+    def test_two_runs_are_the_same(self):
+        self.game = dataclasses.replace(self.game, frame=self.at[2])
+        status, said = self.outcome("runs", f"{HEAD}PORT({self.at[1]:08x}) {{\n    ENTER(0x{self.at[1]:08x}u);\n"
+                                    "    c->r[0] = c->r[4] * 3u;\n}\n")
+        self.assertEqual(status, 0, said)
+        self.assertRegex(said, r"short: [\d,]+ frames, all the same\n")
 
 
 if __name__ == "__main__":

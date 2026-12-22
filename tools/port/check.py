@@ -24,7 +24,7 @@ import time
 
 import state_diff
 from . import table
-from .flow import MATRIX, Flow
+from .flow import MATRIX, PRODUCT, Flow
 from .program import FP, KATANA, MACH, MACL, Program
 
 HERE = Path(__file__).resolve().parent
@@ -73,15 +73,17 @@ def wrappers(game, program, flow, work):
             lines.append(f"void port_{a:08x}(kr_ctx *c);")
             ours = f"port_{a:08x}"
             reads = sum({READS[q] for q in flow.results(a)})
-        rows.append(f'    {{0x{a:08x}u, "{ported.get(a, "")}", f_{a:08x}, {ours}, {reads}, 0, 0, 0, 0, 0, 0, 0}},')
+        rows.append(f'    {{0x{a:08x}u, "{ported.get(a, "")}", f_{a:08x}, {ours}, {reads}, {int(a in game.unset)}, '
+                    f"{sum(1 << n for n in game.unread.get(a, ())):#x}, {', '.join(map(str, game.spare.get(a, (0, 0))))}, 0, 0, 0, 0, 0, 0, 0}},")
     path = work / "wrappers.c"
     write_if_changed(path, "\n".join(lines) + "\ncheck_routine check_table[] = {\n" + "\n".join(rows) +
-                     f"\n}};\nconst uint32_t check_count = {len(rows)};\n")
+                     f"\n}};\nconst uint32_t check_count = {len(rows)};\nconst uint32_t check_frame = 0x{game.frame:08x}u;\n")
     return path
 
 
-def compile_all(game, cc, generated, wrapper, work):
-    """the runner, compiling only what changed since last time"""
+def compile_all(game, cc, generated, wrapper, work, counted=None):
+    """the runner, compiling only what changed since last time. With a folder for `counted`, how often each line of the
+    port is played is written there when a run ends (played, below)."""
     objects = work / "objects"
     objects.mkdir(exist_ok=True)
     common = ["-std=c11", "-O1", "-DKR_TRACE", "-DKR_WITH_CHD", "-D_DEFAULT_SOURCE", "-ffp-contract=off",
@@ -102,11 +104,24 @@ def compile_all(game, cc, generated, wrapper, work):
     own = [*table.sources(game), HERE / "check.c", *([game.path(game.checker)] if game.checker else [])]
     jobs += [(p, strict, ours) for p in own] + [(wrapper, quiet, ours)]
 
+    if counted:
+        counted.mkdir(exist_ok=True)
+        jobs = [(p, [*flags, "-O0", "--coverage"] if p in table.sources(game) else flags, needs) for p, flags, needs in jobs]
+        jobs = [(p, [*flags, "-DCHECK_COUNTS_LINES"] if p == HERE / "check.c" else flags, needs) for p, flags, needs in jobs]
+
     def one(job):
         source, flags, needs = job
         key = hashlib.sha256(source.read_bytes() + needs + " ".join([cc, *common, *flags]).encode())
         made = objects / f"{source.stem}-{key.hexdigest()[:20]}.o"
-        if not made.is_file():
+        if "--coverage" in flags:                                   # The object knows its own name: no other for a while.
+            made, finished = counted / f"{source.stem}.o", counted / f"{source.stem}.key"
+            if not finished.is_file() or finished.read_text() != key.hexdigest():
+                finished.unlink(missing_ok=True)
+                if subprocess.run([cc, *common, *flags, "-c", source, "-o", made]).returncode:
+                    raise SystemExit(f"{cc} could not compile {source}")
+                finished.write_text(key.hexdigest())
+            made.with_suffix(".gcda").unlink(missing_ok=True)
+        elif not made.is_file():
             if subprocess.run([cc, *common, *flags, "-c", source, "-o", f"{made}.part"]).returncode:
                 raise SystemExit(f"{cc} could not compile {source}")
             os.replace(f"{made}.part", made)
@@ -114,8 +129,8 @@ def compile_all(game, cc, generated, wrapper, work):
 
     with ThreadPoolExecutor(os.cpu_count() or 1) as pool:
         made = list(pool.map(one, jobs))
-    runner = work / "port_check"
-    subprocess.run([cc, "-o", runner, *made, *(f"-Wl,--wrap={name}" for name in WRAPPED), "-lm", "-lpthread", "-ldl"],
+    runner = work / ("port_check_lines" if counted else "port_check")
+    subprocess.run([cc, *(["--coverage"] if counted else []), "-o", runner, *made, *(f"-Wl,--wrap={name}" for name in WRAPPED), "-lm", "-lpthread", "-ldl"],
                    check=True)
     return runner
 
@@ -144,28 +159,60 @@ def run_cases(game, runner, boot, disc, cases, settings):
 
 def add_up(logs):
     """({address: Total}, what the checker said, how many words were written without marking their page, the routines
-    the game entered)"""
-    totals, notes, unmarked, entered = {}, [], 0, set()
-    for log in logs.values():
+    the game entered, {address: {run: calls}})"""
+    totals, notes, unmarked, entered, where = {}, [], 0, set(), collections.defaultdict(dict)
+    for case, log in logs.items():
         for line in log.splitlines():
             m = re.match(r"port check total: (\w{8}) (\S+)" + r" (\d+)" * len(NOTHING) + "$", line)
             if m:
                 address, now = int(m.group(1), 16), Total(m.group(2), *map(int, m.groups()[2:]))
                 old = totals.get(address, Total(now.name, *NOTHING))
                 totals[address] = Total(now.name, *(x + y for x, y in zip(old[1:-1], now[1:-1])), max(old.longest, now.longest))
+                if now.calls:
+                    where[address][case] = now.calls
             elif line.startswith("port check unmarked:"):
                 unmarked += int(line.split()[-1])
             elif line.startswith("port check entered:"):
                 entered.update(int(a, 16) for a in line.split()[3:])
-            elif line.startswith("port check:"):
+            elif line.startswith("port check:") and not line.startswith("port check: frame"):       # what a call came to
                 notes.append(line)
-    return totals, notes, unmarked, entered
+    return totals, notes, unmarked, entered, where
+
+
+def played(game, counted):
+    """how many lines of the port's files were played since the runner was built, out of how many, and which were not"""
+    all_lines, all_played, missing = 0, 0, []
+    for source in table.sources(game):
+        said = subprocess.run(["gcov", "-t", "-o", counted / f"{source.stem}.o", source], cwd=counted, check=True,
+                              capture_output=True).stdout.decode("utf-8", "replace")
+        counts = {}
+        inside = False
+        for line in said.splitlines():
+            count, _, rest = line.partition(":")
+            number, _, code = rest.partition(":")
+            if number.strip() == "0":
+                inside = Path(code[7:]) == source if code.startswith("Source:") else inside
+            elif inside and re.fullmatch(r" *(\d+\*?|#+|=+)", count) and not table.LINE.match(code):
+                counts[int(number)] = count.strip()[0].isdigit() + counts.get(int(number), 0)
+        never = [number for number, times in sorted(counts.items()) if not times]
+        all_lines += len(counts)
+        all_played += len(counts) - len(never)
+        parts, known = [], sorted(counts)
+        for number in never:                                        # one after the other, but for lines without code
+            if parts and known.index(number) == known.index(parts[-1][1]) + 1:
+                parts[-1][1] = number
+            else:
+                parts.append([number, number])
+        if parts:
+            missing.append(f"  {source.name}: " + ", ".join(f"{a}-{b}" if a != b else f"{a}" for a, b in parts))
+    return all_played, all_lines, missing
 
 
 def check_calls(game, runner, args, cases):
     totals, notes, unmarked, entered, chosen, started = {}, [], 0, set(), args.only, time.time()
+    told = set()
     for turn in range(8):
-        found, more, lost, seen = add_up(run_cases(game, runner, args.boot, args.disc, cases, {
+        found, more, lost, seen, where = add_up(run_cases(game, runner, args.boot, args.disc, cases, {
             "PORT_CHECK": "check", "PORT_CHECK_ONLY": chosen, "PORT_CHECK_EVERY": str(args.every)}))
         notes += more
         unmarked += lost
@@ -174,14 +221,22 @@ def check_calls(game, runner, args, cases):
             old = totals.get(address, Total(now.name, *NOTHING))
             totals[address] = Total(now.name, max(old.calls, now.calls), *(x + y for x, y in zip(old[2:-1], now[2:-1])),
                                     max(old.longest, now.longest))
-        # A routine that is only called from inside others was never compared by itself: do those alone.
-        inside = ",".join(f"{a:08x}" for a, t in sorted(totals.items())
-                          if t.calls and not t.compared and (not args.only or f"{a:08x}" in args.only))
+        # A routine that is only called from inside others was hardly compared by itself: do those alone, in the runs that
+        # call them most.
+        few = [a for a, t in sorted(totals.items())
+               if t.compared < min(t.calls, 100) and (not args.only or f"{a:08x}" in args.only)]
+        inside = ",".join(f"{a:08x}" for a in few)
         print(f"Pass {turn + 1}: {sum(t.compared for t in found.values()):,} calls compared, "
               f"{sum(t.wrong for t in found.values())} differences", flush=True)
+        for address, t in sorted(found.items()):
+            if (t.wrong or t.other_time) and address not in told:
+                told.add(address)
+                print(f"  {address:08x} {t.name}: {t.wrong} differences, {t.other_time} took other cycles", flush=True)
+                print("".join(f"    {note}\n" for note in more if f" {address:08x} " in note[:22])[:1200], end="", flush=True)
         if not inside or inside == chosen:
             break
         chosen = inside
+        cases = sorted({case for a in few for case in sorted(where[a], key=where[a].get)[-4:]}, key=cases.index)
 
     for line in notes[:40]:
         print(line)
@@ -200,6 +255,10 @@ def check_calls(game, runner, args, cases):
     print(f"These runs enter {len(needed & entered)} of the {len(needed)} routines the game can reach, {size:.0%} of their bytes.")
     if entered - needed:
         print(f"Entered, though {game.routines} says nothing leads there: " + " ".join(f"{a:08x}" for a in sorted(entered - needed)))
+    if args.lines:
+        number, lines, missing = played(game, args.work / "lines")
+        print(f"Lines of the port that were played: {number:,} of {lines:,}" + ("" if number == lines else ". Not these:"))
+        print("\n".join(missing), end="\n" if missing else "")
     return not (wrong or unmarked or other)
 
 
@@ -224,7 +283,7 @@ def different(files, without):
             found += [register for register, before, after in words if before != after and register in keeps]
         elif name == "ram":
             top = (struct.unpack_from("<I", a["cpu"][1], 60)[0] & 0xFFFFFF) or 1 << 24
-            ends = [w.split("-") for w in without if w != "matrix"]
+            ends = [w.split("-") for w in without if "-" in w]
             hidden = [(top - DEAD_STACK, top)] + [(int(low, 16) & 0xFFFFFF, (int(high, 16) - 1 & 0xFFFFFF) + 1) for low, high in ends]
             for low, high in hidden:
                 x = x[:low] + y[low:high] + x[high:]
@@ -239,8 +298,8 @@ def check_runs(game, runner, args, cases, flow):
     prints.mkdir(exist_ok=True)
     fine = True
     without = [f"{low:08x}-{high:08x}" for low, high in game.leftovers]
-    if not flow.wanted(game.frame, flow.results(game.frame))[0][game.frame] & MATRIX:
-        without.append("matrix")
+    still_read = flow.wanted(game.frame, flow.results(game.frame))[0][game.frame]
+    without += [name for name, registers in (("matrix", MATRIX), ("mac", PRODUCT)) if not still_read & registers]
 
     def both(case, stop=None):
         """play a run in both ways: ([its fingerprints], [the log]) of each, or the two save states at a frame"""
@@ -292,8 +351,10 @@ def main(game, command, argv):
     parser.add_argument("--cases", default="", help="which runs to play, with commas (default: all)")
     parser.add_argument("--only", default="", help="addresses with commas: just these routines")
     if command == "check":
-        parser.add_argument("--every", type=int, default=16, help="after a routine's first 20,000 calls in a run, compare one "
-                            "in so many (default: 16; 1 for all)")
+        parser.add_argument("--every", type=int, default=16, help="after a routine's first 1,000 calls in a run (for each "
+                            "small second argument), compare one in so many (default: 16; 1 for all)")
+        parser.add_argument("--lines", action="store_true", help="also say which lines of the port none of the runs plays "
+                            "(needs gcc and gcov)")
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
     args = parser.parse_args(argv)
     args.work = args.work.resolve()
@@ -310,7 +371,8 @@ def main(game, command, argv):
     flow = Flow(program, args.work)
     generated = generate(game, program, args.boot, args.work)
     wrapper = wrappers(game, program, flow, args.work)
-    runner = compile_all(game, args.cc, generated, wrapper, args.work)
+    counted = args.work / "lines" if command == "check" and args.lines else None
+    runner = compile_all(game, args.cc, generated, wrapper, args.work, counted)
     print(f"Built {runner} in {time.time() - started:.0f} s", flush=True)
     fine = check_calls(game, runner, args, cases) if command == "check" else check_runs(game, runner, args, cases, flow)
     return 0 if fine else 1

@@ -36,6 +36,7 @@ The recompiled routine stays in the build. It is what a check compares with, and
 | `CALL(address)` | A routine that is not in C. Its arguments go into `c` first. |
 | `FRAME(bytes)` | After `ENTER`: takes as much stack as the original does, where that [matters](#what-the-c-has-to-respect) |
 | `WITH_ROOM(at, bytes) { ... }` | Room on the game's stack, for such a routine to write to: `at` is its address |
+| `UNSET(4, 0.0f)`, `UNSET_ROOM(at, bytes)` | After `ENTER`: a float argument that the game forgets to give, or room on its stack that the original reads though it has not written it, and what the C [takes instead](#what-the-original-leaves-to-chance) |
 
 **Time.** The recompiled game counts virtual time: 24 cycles for entering a routine, and for a jump back one for every instruction it goes back over. Interrupts and timers come at those points and nowhere else. If the C spends the same in the same places, a run stays the same to the cycle. The reader prints what a jump costs, as `(+27)`.
 
@@ -90,7 +91,9 @@ add_up(r4, r5) returns r0  // 8C01004C, 28 bytes
 
 If ours takes other cycles, or an event comes at another moment, `check` prints which routines both entered around the place where their ways part. That is mostly enough to find the mistake.
 
-The game goes on from the original's work, so a mistake cannot spread. A routine that is only ever called from inside others gets a pass of its own.
+The game goes on from the original's work, so a mistake cannot spread.
+
+Not every call is compared, or a check would take days. In each run it is the first 1,000 calls of a routine and then one in 16 (`--every`), and that for each small second argument by itself: there many routines are told what to do, and what is rare should not drown in what is not. While one routine is compared, those it calls are not. What was hardly compared because of that gets a pass of its own afterwards, in the runs that call it most.
 
 `runs` is the other half: the C really takes the original's place for a whole run. At every frame it compares a fingerprint of all that the game can still read (`KR_WATCH_HASH` in [headless builds](headless.md#repeat-a-guest-time-checkpoint)), with the same virtual clock. Where two runs part, it plays both again up to that frame and says which addresses differ, and in which registers.
 
@@ -100,9 +103,34 @@ Both of these runs clear the stack a routine has used when it returns. What the 
 
 Two things a check cannot see. If all calls of a routine come through a pointer, its result is what any such call reads, which may be too much. (Of those that a library makes only `r0` counts.) And a run only reaches part of the game: `check` says how much.
 
-Now and then a routine reads a register that nobody has set, because nothing comes of it: the last column of a matrix that is only used for x, y and z, for example. One such routine makes everything before it look as if it mattered. A game's script lists them under `idle`.
+### What the original leaves to chance
 
-When an interrupt comes, or the disc library's task runs, the game keeps the registers of whatever was interrupted in main memory. The C has something else in those it does not need. A game's script names such places under `leftovers`, and `runs` leaves them out: for Demolition the stack that interrupts have for themselves, the word that keeps the other stack's pointer, and a few floats of that task.
+Compiled code now and then uses what nobody has set. C cannot do that, so a game's script says where it is:
+
+| | |
+| --- | --- |
+| `idle` | A routine reads registers though nothing comes of it: the last column of a matrix that is only used for x, y and z, for example. One such routine makes everything before it look as if it mattered. |
+| `unset` | The game calls a routine without one of its arguments, or a routine reads its own stack before it has written there. The C says what it takes instead: `float size = UNSET(4, 0.0f)`, and `UNSET_ROOM` makes such room zero. Call by call it is given what the original had, and `runs` has the C in both. |
+| `unread` | With some second arguments nobody reads what a routine returns, like the answer of an object that is only told that time goes by, and the original gives back whatever the register holds. |
+| `spare` | Behind a result is a word that the original fills from its stack, as it copies four words where there are only three. |
+| `leftovers` | When an interrupt comes, or the disc library's task runs, the game keeps the registers of whatever was interrupted in main memory. The C has something else in those it does not need, so `runs` leaves these places out: for Demolition the stack that interrupts have for themselves, the word that keeps the other stack's pointer, and that task's floats and last product. |
+
+It takes a look at the original's code before a routine goes into one of these. A mistake of ours can look the same.
+
+### Where no run gets
+
+`check --lines` says which lines of the port none of its runs has played. For that it builds the port's files once more, with GCC's own counting, and asks `gcov`. What such a line does has never been compared, whatever the numbers of calls say.
+
+A run of a few minutes has no luck: nobody drives into the gate, and the creature in the swamp sleeps on. So the program that `check` builds (`port_check` in the work folder) can be told to call routines that nobody calls. A game's script can give a run such calls along with its input, or they are given by hand, with the headless runner's variables and `PORT_CHECK=check`:
+
+```
+PORT_CHECK_CALL="5000 8c0790e0(8c078a20(37),1f4); 5100 8c200300 = [8c20c150] + 50; 5100 8c0a1234([8c200300],f1.5)"
+PORT_CHECK_CALL="5000 8c200300 = 8c077900(8c20c160,8c0afa20); 5001 [8c200300] ? [[8c200300]]([8c200300],8,32)"
+```
+
+Before frame 5,000 the routine at `8C0790E0` is called with what another one returns and a number, before frame 5,100 a word is written, and so on. Numbers are hexadecimal, but for the frame's. `[x]` is the word at `x`, and `f` stands before a float. `x ? y` does `y` only if `x` is not 0. The second line looks for an object and, if there is one, calls its method, whose address is the object's first word. The log says what each came to. Everything that follows is the game's own reaction, compared like all the rest. `PORT_CHECK_ONLY` limits that to some routines, and `PORT_CHECK_SHOW` prints what the ones it names are called with, from where and in which frame: that is how one finds the addresses of a run's objects. Such calls are made up, so give them something that could happen. An object without the parts that it always has sends the original into the void as well.
+
+This goes further than one would think. In OpenDemolition a script of a page has each thing that an arena has for itself driven into, shot at and destroyed, one after the other. Those eight runs play three quarters of the port.
 
 ## Online play
 
@@ -113,6 +141,6 @@ Two players compare their whole memory, the dead stack included, so both have to
 ## Tests
 
 - [`tests/test_port.c`](../tests/test_port.c), in `tools/test_runtime.py`: time, interrupts at an entry and in a loop, another task in between, calls from C into code that unwinds, room on the stack, the registers it gives back, and the pages that get marked
-- [`tests/test_port.py`](../tests/test_port.py): the tools on a made-up game of five routines assembled in the test. On Linux it also builds that game with a port, which has to pass, and then with seven mistakes that have to be found. A second one asks the boot ROM about the drive, and a third has a routine that waits for a frame.
+- [`tests/test_port.py`](../tests/test_port.py): the tools on a made-up game of five routines assembled in the test. On Linux it also builds that game with a port, which has to pass, and then with seven mistakes that have to be found. Others ask the boot ROM about the drive, wait for a frame, and leave [something to chance](#what-the-original-leaves-to-chance), and one is made to do what it never does by itself.
 - `tools/test_net.c`: agreeing on the port, with a build from before ports on either side
 - `tools/test_play.py`: a rollback session with frames that have no safe point
