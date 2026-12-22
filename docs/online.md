@@ -45,7 +45,7 @@ Lockstep makes every frame wait for the latest reading: on a line slower than th
 - **Mixed sessions.** Rollback is each machine's own choice, so one player may use it and another not; the readings and the packets are the same.
 - **Trying it on one machine.** `KR_NET_LAG=MS[:JITTER]` holds every packet a machine sends for MS ms and up to JITTER ms more, in the order sent: a long, uneven line between two windows on one machine.
 
-When it ends, a run says how many rollbacks it made, how many frames it played again (and at most at once), how many frames waited for the others, and what a checkpoint and a rewind took on average.
+When it ends, a run says how many rollbacks it made, how many frames it played again (and at most at once), how many frames waited for the others, what a checkpoint, a rewind and a frame played again took on average, and the longest stall while a machine caught up. That last number says whether a machine is quick enough for its window: more than a frame's 16.7 ms and the picture hesitates.
 
 ## Checks
 

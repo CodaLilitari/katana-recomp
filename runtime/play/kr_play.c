@@ -137,7 +137,10 @@ static uint64_t compared[KR_NET_PORTS];          /* frames whose readings were c
 static uint64_t final_frames;                    /* frames final and handed on */
 typedef struct { uint64_t safe_point, cycles, game, host; } frame_print;    /* a frame's fingerprints, until final */
 static frame_print tentative[USED];
-static struct { uint64_t rollbacks, frames_again, longest, waits, checkpoints, checkpoint_ns, rewind_ns, held; } rollback_stats;
+static struct {
+    uint64_t rollbacks, frames_again, longest, waits, checkpoints, checkpoint_ns, rewind_ns, held;
+    uint64_t again_since, again_ns, stall_ns;    /* catching up: when it began, in all, and the longest */
+} rollback_stats;
 static int log_time;                             /* KR_LOG_TIME: the line and how far ahead, every second */
 static const kr_net_pad neutral_pad = {0, 0x80u, 0x80u, 0, 0};
 #define FRAME_NS (UINT64_C(1000000000) / 60u)
@@ -776,9 +779,12 @@ static void finish(int status) {
                 (unsigned long long)rollback_stats.frames_again, (unsigned long long)rollback_stats.longest,
                 (unsigned long long)rollback_stats.waits, (unsigned long long)rollback_stats.held, kr_net_rtt(net));
         if (rollback_stats.checkpoints)
-            fprintf(stderr, "katana-recomp: online: a checkpoint took %.2f ms on average, a rewind %.2f ms\n",
+            fprintf(stderr, "katana-recomp: online: a checkpoint took %.2f ms on average, a rewind %.2f ms, a frame "
+                    "played again %.2f ms; the longest stall to catch up was %.1f ms\n",
                     rollback_stats.checkpoint_ns / 1e6 / (double)rollback_stats.checkpoints,
-                    rollback_stats.rollbacks ? rollback_stats.rewind_ns / 1e6 / (double)rollback_stats.rollbacks : 0.0);
+                    rollback_stats.rollbacks ? rollback_stats.rewind_ns / 1e6 / (double)rollback_stats.rollbacks : 0.0,
+                    rollback_stats.frames_again ? rollback_stats.again_ns / 1e6 / (double)rollback_stats.frames_again : 0.0,
+                    rollback_stats.stall_ns / 1e6);
     }
     if (net) {
         if (kr_net_desync(net)) {
@@ -1606,7 +1612,12 @@ static void hand_on(uint64_t sure) {
 
 static void rollback_safe_point(kr_ctx *c) {
     kr_net_poll(net, 0);
-    if (again && frame >= head) again = 0;              /* caught up: what comes next is seen and heard */
+    if (again && frame >= head) {                       /* caught up: what comes next is seen and heard */
+        uint64_t stall = SDL_GetTicksNS() - rollback_stats.again_since;
+        again = 0;
+        rollback_stats.again_ns += stall;
+        if (stall > rollback_stats.stall_ns) rollback_stats.stall_ns = stall;
+    }
     tentative[frame % USED].safe_point = safe_points;
     tentative[frame % USED].cycles = kr_cycles;
     if (frame % 30u == 0 || state_hashes) tentative[frame % USED].game = kr_state_hash(c, KR_STATE_GAME);
@@ -1635,6 +1646,7 @@ static void rollback_safe_point(kr_ctx *c) {
         rollback_stats.rewind_ns += SDL_GetTicksNS() - took_back;
         for (unsigned port = 0; port < KR_NET_PORTS; port++)
             if (compared[port] > to) compared[port] = to;
+        if (!again) rollback_stats.again_since = took_back;    /* else further back, still catching up */
         again = 1;
         rollback_stats.rollbacks++;
         rollback_stats.frames_again += head - to;

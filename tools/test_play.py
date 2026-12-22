@@ -296,6 +296,10 @@ def check_online(run, exe, boot, tmp, env):
             return f"rollback, {side}: status {status}, {len(lines)} lines against lockstep's {len(lockstep)}\n{log}"
     if len(again) != 2 or not sum(again):
         return f"rollback: no frame was played again ({again})\n{host_log}\n{guest_log}"
+    for side, count, log in zip(("host", "guest"), again, (host_log, guest_log)):
+        took = re.search(r"a frame played again ([\d.]+) ms; the longest stall to catch up was ([\d.]+) ms", log)
+        if not took or (float(took[1]) > 0) != (count > 0) or float(took[2]) + 0.1 < float(took[1]):
+            return f"rollback, {side}: {count} rollbacks, but the time to catch up reads {took and took[0]}\n{log}"
     # A menu open on one machine (kr_overlay.h) from frame 20 up to 30: that player's controller is
     # let go for as long, the game goes on for both, and what the player presses after it arrives.
     for name, extra, line in (("menu", (), {}), ("menu-rollback", ("--rollback", "8"), {"KR_NET_LAG": "120:20"})):
