@@ -334,6 +334,42 @@ static int valid_vector(uint32_t address) {
     return kr_is_ram(address) && !(address & 3u) && (address & 0xFFFFFFu) <= 0x1000000u - 12u;
 }
 
+/* KR_WATCH_HASH=ADDRESS:FILE: at every entry of this watched function a line with its number, the
+ * virtual cycle and a fingerprint of what the game may still read (kr_state_hash_live).
+ * KR_WATCH_HASH_WITHOUT=FROM-TO,...: leaving these parts of main memory out, and with "matrix" as
+ * one of them the second bank of floats too. */
+static uint32_t hash_at;
+static int hash_no_matrix;
+static FILE *hash_file;
+static kr_state_range hash_without[KR_STATE_RANGES];
+static unsigned hash_ranges;
+
+static int parse_hash(const char *p, const char *without) {
+    if (without) {
+        for (;;) {
+            kr_state_range r;
+            if (!strncmp(without, "matrix", 6)) {
+                without += 6;
+                hash_no_matrix = 1;
+            } else {
+                if (hash_ranges == KR_STATE_RANGES || !parse_word(&without, &r.from) || *without++ != '-' ||
+                        !parse_word(&without, &r.to) || !kr_is_ram(r.from) || !kr_is_ram(r.to - 1u)) return 0;
+                r.from &= 0x00FFFFFFu;
+                r.to = ((r.to - 1u) & 0x00FFFFFFu) + 1u;
+                if (r.from >= r.to) return 0;
+                hash_without[hash_ranges++] = r;
+            }
+            if (!*without) break;
+            if (*without++ != ',') return 0;
+        }
+    }
+    if (!p) return !without;
+    if (!parse_word(&p, &hash_at) || *p++ != ':' || !*p) return 0;
+    unsigned i = kr_watch_heads[KR_WATCH_BUCKET(hash_at)];
+    while (i && watches[i].address != hash_at) i = watches[i].next;
+    return i && (hash_file = fopen(p, "w"));
+}
+
 static int parse_vectors(const char *p) {
     if (!p) return 1;
     for (;;) {
@@ -386,6 +422,13 @@ void kr_trace_hit(uint32_t address, const kr_ctx *c) {
         watches[i].last_pr = c->pr;
         if (n_vectors && watches[i].count <= VECTOR_HITS)
             sample_vectors(address, c, watches[i].count);
+        if (hash_file && address == hash_at) {
+            kr_ctx seen = *c;
+            if (hash_no_matrix) memset(seen.xf, 0, sizeof seen.xf);
+            fprintf(hash_file, "%llu %llu %016llx\n", (unsigned long long)watches[i].count, (unsigned long long)kr_cycles,
+                    (unsigned long long)kr_state_hash_live(&seen, hash_without, hash_ranges));
+            fflush(hash_file);
+        }
         if (watches[i].count <= watch_args) {
             fprintf(stderr, "katana-recomp: args %08x hit=%llu cycle=%llu pr=%08x "
                     "r4=%08x r5=%08x r6=%08x r7=%08x\n", address,
@@ -574,6 +617,8 @@ int main(int argc, char **argv) {
                         "KR_STATE_REWIND (E:B, B from 1 to 1000 and E above it)\n");
         return 2;
     }
+    const char *no_port = getenv("KR_NO_PORT");         /* the recompiled routines instead of a port's C */
+    kr_port_off = no_port && strcmp(no_port, "0");
 #ifdef KR_TRACE
     signal(SIGABRT, dump_trace);
     uint64_t seconds = 20;
@@ -608,6 +653,12 @@ int main(int argc, char **argv) {
     }
     if (!kr_boundary_configure(getenv("KR_BOUNDARY"))) {
         fprintf(stderr, "katana-recomp: invalid KR_BOUNDARY (expected LOW:HIGH, even hexadecimal addresses)\n");
+        return 2;
+    }
+    if (!parse_hash(getenv("KR_WATCH_HASH"), getenv("KR_WATCH_HASH_WITHOUT"))) {
+        fprintf(stderr, "katana-recomp: invalid KR_WATCH_HASH (expected ADDRESS:FILE, with the address in KR_WATCH) or "
+                        "KR_WATCH_HASH_WITHOUT (up to %u of FROM-TO in main RAM and \"matrix\", with commas)\n",
+                KR_STATE_RANGES);
         return 2;
     }
     if (!parse_vectors(getenv("KR_WATCH_VEC"))) {

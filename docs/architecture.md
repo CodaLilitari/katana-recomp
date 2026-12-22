@@ -90,5 +90,5 @@ The [one-request CPU preview](preview.md) runs on the trace thread and reads the
 | Repository | Holds |
 | --- | --- |
 | katana-recomp (this one) | the recompiler, runtime, library replacements, signature sets and tools; nothing specific to one game |
-| one repository per game, e.g. [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) | the game's config, symbol names, patches and feature glue; uses this repository as a submodule |
-| a decompilation repository per game, later | matching C source of a game's own code, which is game-derived and so never lives in the repositories above |
+| one repository per game, e.g. [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) | the game's config, symbol names, patches and feature glue, and its [port](port.md): the game's own routines written anew in C, from what they do; uses this repository as a submodule |
+| a decompilation repository per game, if anyone wants one | matching C source of a game's own code, which gives the original bytes when it is compiled. That is game-derived and so never lives in the repositories above. |

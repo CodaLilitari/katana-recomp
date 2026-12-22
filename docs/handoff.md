@@ -8,6 +8,13 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
+**A game's own code can now be rewritten in C, one routine at a time (Red, 22 December).** [port.md](port.md) has the method. [`kr_port.h`](../runtime/include/kr/kr_port.h) lets a routine in C take a recompiled one's place, to the cycle and with interrupts. [`tools/port`](../tools/port) reads routines, lists what each needs, and compares the C with the original at every call and every frame. OpenDemolition uses it: 17 routines, the whole ground of an arena, 3.7 million calls compared in its 21 reference runs without a difference, and every frame of those runs the same. For whoever works here next:
+
+- **What made it exact** is in `kr_port_event` and `kr_port_call` (`kr_core.c`). Generated code unwinds after an interrupt and is entered again. C cannot do that, so the handler, and any other task it wakes, runs on top of the waiting C. A routine that is interrupted as it is entered takes its 24 cycles twice, as generated code does.
+- **OpenMKGold has its own tools and header** from the same day. They came first, and its registers in memory need more than these know. Nothing there was changed. It could take over `kr_port_event`, which would spare it `MKG_PORT_EXACT`.
+- **Online, `HELLO` and `WELCOME` are four bytes longer** ([online.md](online.md#how-it-works)). Older builds take the longer packets and ignore the end.
+- **`kr_ta_track` waits for memory.** A tenth of a replayed frame goes by at its first load, which reads four words at once that were stored one by one. Reading them one by one moved the wait elsewhere and was slower. Keeping short parameters in 32 bytes instead of 72 might help.
+
 **Online play is steadier, and the controls are fresher alone (Red, 22 December).** The player's timing has its own file now, [`kr_pace.h`](../runtime/play/kr_pace.h), with a test on a made-up clock. With rollback a machine goes back once for each picture instead of for every reading, makes up for late frames, keeps time by an average and shows pictures on an even beat ([online.md](online.md#rollback)); what made it stall, what the rules do on paper and what they did on Andrei's PC is in [speed.md](speed.md#a-smooth-line). Nothing the game sees changed, so it plays older versions. For whoever works here next:
 
 - **On the PC**, with both players steering all the time over 100 to 130 ms, 89 and 97 pictures of 4,899 came more than half a frame late instead of 412 and 389, and 12 and 15 with three frames of delay. What is left is what a frame costs with two games on one processor.

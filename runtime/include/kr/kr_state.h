@@ -81,6 +81,15 @@ size_t kr_state_save(const kr_ctx *c, uint8_t *out, size_t size);   /* bytes wri
 int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size);
 /* A 64-bit fingerprint of the context and the parts with any of flags set. */
 uint64_t kr_state_hash(const kr_ctx *c, unsigned flags);
+/* A fingerprint of what the game may still read as it enters a routine: all it can observe but
+ * the registers a routine need not keep, its arguments among them, what the last interrupt left
+ * in its own, and KR_STATE_STACK bytes of stack below the stack pointer. A routine written in C
+ * leaves something else there than the recompiled one (kr_port.h). `without` names other parts of
+ * main memory to leave out, by offset: say, where a task's registers are kept while another runs. */
+#define KR_STATE_STACK 0x8000u
+#define KR_STATE_RANGES 8u
+typedef struct { uint32_t from, to; } kr_state_range;
+uint64_t kr_state_hash_live(const kr_ctx *c, const kr_state_range *without, unsigned count);
 
 /* Rewinding, for rollback (docs/state.md#rewinding): checkpoints in memory, each costing
  * the pages written since the one before and the parts without pages. kr_state_ring keeps

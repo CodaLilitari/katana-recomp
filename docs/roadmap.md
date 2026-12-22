@@ -78,7 +78,18 @@ Register-level handling for what the scanner shows a game's own code doing, one 
 - [ ] Verify geometry, texture references, sampling and material state against independent hardware captures
 - [ ] Guest framebuffer writes that bypass the tile accelerator; presentation at the display flip
 
-## Phase 6: platform features
+## Phase 6: a game's own code in C
+
+The step from a recompiled game to a port ([port.md](port.md)). Each game writes its own; what is here is how a routine in C takes a recompiled one's place, and the tools.
+
+- [x] A routine in C behaves as the recompiled one to the cycle, with interrupts, the game's other tasks and rewinding (`kr_port.h`, 22 December)
+- [x] Tools to read a game's routines, list what each needs, and [compare every call and every frame](port.md#how-a-routine-is-checked) with the recompiled game
+- [x] Two players [agree on whether to use it](port.md#online-play), so different versions still play each other
+- [ ] Try routines on made-up values too, where the reference runs do not lead
+- [ ] A safe point that a game's main loop can offer from C
+- [ ] A build without the recompiled routines, for a game that is wholly C
+
+## Phase 7: platform features
 
 - [x] [Keyboard, mouse and gamepads](input.md) through a table of bindings: a built-in one, a file per game, mouse buttons, wheel and steering, and presses shorter than a frame. Checked by staged input on Linux, and on Windows by computer use; not yet tried by a person or with a physical gamepad
 - [x] [Frames a game reads back](play.md#the-gpu-renderer) from video memory: drawn again on the CPU and written there when the game reads it, the same on every machine

@@ -26,6 +26,7 @@ typedef int SOCKET;
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 static const uint64_t identity = UINT64_C(0x1234567887654321);
+enum { HELLO = 1, WELCOME = 2, HELLO_SIZE = 20, WELCOME_SIZE = 24, BEFORE_PORTS = 4 };   /* so much shorter then */
 
 static kr_net *peer(unsigned players, unsigned short port, uint8_t offer) {
     char address[32], error[160];
@@ -85,10 +86,9 @@ static void receive_packet(SOCKET s, kr_net *from, uint8_t *packet, int type, in
     CHECK(0 && "missing handshake packet");
 }
 
-/* A loopback intermediary lets us drop or alter a WELCOME without changing
+/* A loopback intermediary lets us drop or alter a packet without changing
  * the transport. Both endpoints use their normal public entry points. */
-static void routed(unsigned players, int unsupported) {
-    kr_net *host = peer(players, 0, 0x81);
+static SOCKET between(unsigned short *port) {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     CHECK(s != INVALID_SOCKET);
     struct sockaddr_in addr = {0};
@@ -97,15 +97,23 @@ static void routed(unsigned players, int unsupported) {
     socklen_t length = sizeof addr;
     CHECK(!bind(s, (struct sockaddr *)&addr, length));
     CHECK(!getsockname(s, (struct sockaddr *)&addr, &length));
-    kr_net *guest = peer(players, ntohs(addr.sin_port), 0x83);
+    *port = ntohs(addr.sin_port);
+    return s;
+}
+
+static void routed(unsigned players, int unsupported) {
+    kr_net *host = peer(players, 0, 0x81);
+    unsigned short port;
+    SOCKET s = between(&port);
+    kr_net *guest = peer(players, port, 0x83);
     uint8_t packet[2048];
-    receive_packet(s, guest, packet, 1, 16, 0x83);
-    forward(s, host, packet, 16);
-    receive_packet(s, host, packet, 2, 20, players == 2 ? 0x81 : 0);
+    receive_packet(s, guest, packet, HELLO, HELLO_SIZE, 0x83);
+    forward(s, host, packet, HELLO_SIZE);
+    receive_packet(s, host, packet, WELCOME, WELCOME_SIZE, players == 2 ? 0x81 : 0);
     CHECK(!kr_net_ready(guest) && !kr_net_features(guest));
     if (unsupported) {
         packet[7] = players == 2 ? 0x85 : 1;  /* unoffered bit, or any bit in a larger session */
-        forward(s, guest, packet, 20);
+        forward(s, guest, packet, WELCOME_SIZE);
         CHECK(!kr_net_poll(guest, 100));
         CHECK(!kr_net_ready(guest) && !kr_net_features(guest));
         CHECK(strstr(kr_net_status(guest), "unsupported"));
@@ -114,14 +122,38 @@ static void routed(unsigned players, int unsupported) {
          * Even a duplicate HELLO with different bits gets the same answer. */
         kr_net_offer(guest, 0);
         kr_net_offer(host, 0);
-        receive_packet(s, guest, packet, 1, 16, 0x83);
+        receive_packet(s, guest, packet, HELLO, HELLO_SIZE, 0x83);
         packet[7] = 0;
-        forward(s, host, packet, 16);
-        receive_packet(s, host, packet, 2, 20, 0x81);
-        forward(s, guest, packet, 20);
+        forward(s, host, packet, HELLO_SIZE);
+        receive_packet(s, host, packet, WELCOME, WELCOME_SIZE, 0x81);
+        forward(s, guest, packet, WELCOME_SIZE);
         CHECK(kr_net_poll(guest, 100) && kr_net_ready(guest) && kr_net_ready(host));
         CHECK(kr_net_features(guest) == 0x81 && kr_net_features(host) == 0x81);
     }
+    kr_net_close(guest);
+    kr_net_close(host);
+    closesocket(s);
+}
+
+/* Two players run the same port only if both have the same. `old` is who has a build from before ports: the guest (1) or
+ * the host (2) neither sends its number nor reads the other's. */
+static void ports(uint32_t of_host, uint32_t of_guest, int old, int expected) {
+    kr_net *host = peer(2, 0, 0);
+    unsigned short port;
+    SOCKET s = between(&port);
+    kr_net *guest = peer(2, port, 0);
+    kr_net_offer_port(host, of_host);
+    kr_net_offer_port(guest, of_guest);
+    uint8_t packet[2048];
+    receive_packet(s, guest, packet, HELLO, HELLO_SIZE, 0);
+    forward(s, host, packet, old == 1 ? HELLO_SIZE - BEFORE_PORTS : HELLO_SIZE);
+    receive_packet(s, host, packet, WELCOME, WELCOME_SIZE, 0);
+    CHECK(!kr_net_same_port(guest));                    /* not before it is ready */
+    kr_net_offer_port(guest, of_host);                  /* too late to matter */
+    forward(s, guest, packet, old == 2 ? WELCOME_SIZE - BEFORE_PORTS : WELCOME_SIZE);
+    CHECK(kr_net_poll(guest, 100) && kr_net_ready(guest) && kr_net_ready(host));
+    if (old != 2) CHECK(kr_net_same_port(host) == expected);
+    if (old != 1) CHECK(kr_net_same_port(guest) == expected);
     kr_net_close(guest);
     kr_net_close(host);
     closesocket(s);
@@ -172,6 +204,14 @@ int main(void) {
     routed(2, 1);
     routed(3, 1);
     puts("Loopback feature negotiation passed");
+    ports(7, 7, 0, 1);
+    ports(7, 8, 0, 0);
+    ports(7, 0, 0, 0);
+    ports(0, 7, 0, 0);
+    ports(0, 0, 0, 0);
+    ports(7, 7, 1, 0);
+    ports(7, 7, 2, 0);
+    puts("Loopback agreement on the port passed");
     keeping_time();
     puts("Loopback time keeping passed");
     return 0;

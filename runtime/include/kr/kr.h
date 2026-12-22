@@ -274,6 +274,21 @@ uint32_t kr_get_sr(const kr_ctx *c);
 void kr_set_fpscr(kr_ctx *c, uint32_t v);
 void kr_rte(kr_ctx *c);
 
+/* ---- a port: the game's own code in C (kr_port.h, docs/port.md) ---------------------- */
+
+extern int kr_port_off;                                   /* nonzero: every call goes to the recompiled routine */
+extern unsigned kr_port_depth;                            /* routines in C that are running, one inside the other */
+void kr_port_event(kr_ctx *c, uint32_t entry);
+void kr_port_event_at(kr_ctx *c, uint32_t pc);
+void kr_port_call(kr_ctx *c, uint32_t target);
+
+/* A routine in C leaves other values than the recompiled one in registers and stack that nobody
+ * reads, and two players compare those too. So a port has a number that says which one it is, made
+ * from its sources by the port tools. An online match runs the C only if both players have the
+ * same; otherwise both run the recompiled routines. 0: there is no port. */
+void kr_port_register(uint32_t revision);
+uint32_t kr_port_revision(void);
+
 /* ---- integer helpers ---------------------------------------------------------------- */
 
 static inline void kr_div1(kr_ctx *c, int m, int n) {
@@ -414,6 +429,7 @@ KR_NEAR void kr_store_pair_near(kr_ctx *c, int m, uint32_t a) {
 }
 
 void kr_fsca(kr_ctx *c, int n);   /* sin/cos of FPUL (a 16-bit fraction of a turn) into FR(n), FR(n+1) */
+float kr_turn_sine(uint32_t turn);          /* its sine; a quarter turn (0x4000) further on is the cosine */
 void kr_fipr(kr_ctx *c, int m, int n);
 void kr_ftrv(kr_ctx *c, int n);
 

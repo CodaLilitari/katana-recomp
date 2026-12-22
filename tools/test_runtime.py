@@ -35,6 +35,7 @@ SUITES = {
     "integer": CORE,
     "disc_audio": CORE,
     "resume": CORE,
+    "port": CORE,
     "sample": (*CORE, "texture", "sample"),
     "scene": ("scene",),
     "geometry": ("geometry",),

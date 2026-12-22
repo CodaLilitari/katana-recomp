@@ -33,6 +33,7 @@ static part parts[MAX_PARTS];
 static unsigned part_count;
 
 int kr_safe_point_due;
+unsigned kr_port_depth;
 static int unwinding;
 static kr_safe_point_fn safe_fn;
 static void *safe_user;
@@ -123,6 +124,7 @@ void kr_safe_point_core(int (*fn)(uint32_t pc), const unsigned *calls) {
 
 void kr_safe_point_offer(kr_ctx *c, uint32_t pc) {
     if (!kr_safe_point_due || !safe_fn || !open_calls || *open_calls != 1u) return;
+    if (kr_port_depth) return;              /* nothing can go back into the middle of a C function: wait until it is done */
     /* Already unwinding (an interrupt returned): the outermost call goes on from c->resume,
      * which is a safe point. Otherwise make one where a continuation resumes exactly at
      * this poll. A function's entry has none: resuming there would run its entry again,
@@ -282,7 +284,17 @@ static uint64_t mix(uint64_t h, const uint8_t *p, size_t n) {
     return h;
 }
 
-uint64_t kr_state_hash(const kr_ctx *c, unsigned flags) {
+/* Main memory without the stretches in `without`, which are in order. */
+static uint64_t mix_ram(uint64_t h, const uint8_t *ram, size_t size, const kr_state_range *without, unsigned count) {
+    size_t at = 0;
+    for (unsigned i = 0; i < count; i++) {
+        h = mix(h, ram + at, without[i].from - at);
+        at = without[i].to;
+    }
+    return mix(h, ram + at, size - at);
+}
+
+static uint64_t hash(const kr_ctx *c, unsigned flags, const kr_state_range *without, unsigned count) {
     uint64_t h = UINT64_C(0xCBF29CE484222325);
     if (flags & KR_STATE_GAME) h = mix(mix(h, (const uint8_t *)"cpu", 3), (const uint8_t *)c, sizeof *c);
     for (unsigned i = 0; i < part_count; i++) {
@@ -290,7 +302,7 @@ uint64_t kr_state_hash(const kr_ctx *c, unsigned flags) {
         if (!(p->flags & flags)) continue;
         h = mix(h, (const uint8_t *)p->name, strlen(p->name));
         if (!p->has_code) {
-            h = mix(h, p->data, p->size);
+            h = strcmp(p->name, "ram") ? mix(h, p->data, p->size) : mix_ram(h, p->data, p->size, without, count);
             continue;
         }
         size_t n = p->code.size(p->code.user);
@@ -307,6 +319,30 @@ uint64_t kr_state_hash(const kr_ctx *c, unsigned flags) {
         h = mix(h, scratch, n);
     }
     return h;
+}
+
+uint64_t kr_state_hash(const kr_ctx *c, unsigned flags) { return hash(c, flags, NULL, 0); }
+
+uint64_t kr_state_hash_live(const kr_ctx *c, const kr_state_range *without, unsigned count) {
+    kr_ctx live = *c;
+    memset(live.r, 0, 8 * sizeof live.r[0]);
+    memset(live.rbank, 0, sizeof live.rbank);
+    memset(live.fr, 0, 12 * sizeof live.fr[0]);
+    live.t = live.fpul = live.ssr = live.spc = live.sgr = 0;
+    uint32_t top = c->r[15] & 0x00FFFFFFu;
+    if (!top) top = 16u << 20;
+    kr_state_range out[KR_STATE_RANGES + 1u] = {{top > KR_STATE_STACK ? top - KR_STATE_STACK : 0, top}};
+    unsigned n = 1;
+    for (unsigned i = 0; i < count && n <= KR_STATE_RANGES; i++) {          /* put each in its place */
+        unsigned at = n++;
+        for (; at && out[at - 1u].from > without[i].from; at--) out[at] = out[at - 1u];
+        out[at] = without[i];
+    }
+    for (unsigned i = 1; i < n; i++) {                                       /* one that reaches into the next ends there */
+        if (out[i].from < out[i - 1u].to) out[i].from = out[i - 1u].to;
+        if (out[i].to < out[i].from) out[i].to = out[i].from;
+    }
+    return hash(&live, KR_STATE_GAME, out, n);
 }
 
 /* ---- rewinding ------------------------------------------------------------------------------------

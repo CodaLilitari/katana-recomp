@@ -496,6 +496,32 @@ static void kr_call_once(kr_ctx *c, uint32_t target) {
     abort();
 }
 
+/* Goes on at c->resume, whose native callers have all returned. If the code there returns with
+ * rts, what follows is at its guest PR: c->resume is left there for the next turn. */
+static void go_on(kr_ctx *c) {
+    uint32_t target = c->resume;
+    if (kr_is_ram(target)) target = 0x8C000000u | (target & 0x00FFFFFFu);
+#ifdef KR_TRACE
+    if (kr_boundary_on) kr_boundary_resume(target, c);
+#endif
+    /* A loop can resume at its own entry address. Prefer the continuation
+     * so the generated switch bypasses KR_ENTER and its event poll. */
+    kr_fn fn = lookup_continuation(target);
+    if (fn) {
+        c->resume = target;   /* the switch also expects the canonical P1 address */
+    } else {
+        c->resume = 0;
+        fn = lookup(target);
+        if (!fn) {
+            fprintf(stderr, "katana-recomp: unknown non-local resume target %08x (pr %08x)\n",
+                    target, c->pr);
+            abort();
+        }
+    }
+    fn(c);
+    if (c->resume == 0) c->resume = c->pr;
+}
+
 void kr_call(kr_ctx *c, uint32_t target) {
     unsigned depth = kr_call_depth++;
     kr_call_once(c, target);
@@ -506,32 +532,63 @@ void kr_call(kr_ctx *c, uint32_t target) {
     if (depth == 0) {
         while (c->resume != 0) {
             kr_safe_point_reached(c);           /* nothing generated is on the stack here */
-            target = c->resume;
-            if (kr_is_ram(target)) target = 0x8C000000u | (target & 0x00FFFFFFu);
-#ifdef KR_TRACE
-            if (kr_boundary_on) kr_boundary_resume(target, c);
-#endif
-            /* A loop can resume at its own entry address. Prefer the continuation
-             * so the generated switch bypasses KR_ENTER and its event poll. */
-            kr_fn fn = lookup_continuation(target);
-            if (fn) {
-                c->resume = target;   /* the switch also expects the canonical P1 address */
-            } else {
-                c->resume = 0;
-                fn = lookup(target);
-                if (!fn) {
-                    fprintf(stderr, "katana-recomp: unknown non-local resume target %08x (pr %08x)\n",
-                            target, c->pr);
-                    abort();
-                }
-            }
-            fn(c);
-            /* The restored context has no native caller left. If it returned with rts,
-             * continue through its guest PR instead of returning from the outer host call. */
-            if (c->resume == 0) c->resume = c->pr;
+            go_on(c);
         }
     }
     kr_call_depth--;
+}
+
+/* ---- a port (kr_port.h) --------------------------------------------------------------------- */
+
+int kr_port_off;
+static uint32_t port_revision;
+void kr_port_register(uint32_t revision) { port_revision = revision; }
+uint32_t kr_port_revision(void) { return port_revision; }
+
+/* Something is due. After an interrupt the game goes on where it was, at pc: generated code would
+ * unwind and be entered there again. Whoever calls this is still there and just goes on. A handler
+ * may also wake another of the game's tasks. That one runs from here until it gives the CPU back. */
+static int interrupted(kr_ctx *c, uint32_t pc) {
+    kr_event_at(c, pc);
+    if (c->resume == 0) return 0;
+    while (c->resume != pc) go_on(c);
+    c->resume = 0;
+    return 1;
+}
+
+/* Generated code that was interrupted as it entered a routine enters it once more, which takes
+ * its time once more. */
+static int entered_again(void) {
+    kr_cycles += KR_CYCLES_PER_CALL;
+    return kr_cycles >= kr_next_event;
+}
+
+void kr_port_event_at(kr_ctx *c, uint32_t pc) {
+    while (interrupted(c, pc) && !resumable(pc) && entered_again()) {}
+}
+
+/* The same for a routine in C, which is at no address: it gets one of its own while it waits.
+ * entry is the routine it stands for if it is only being entered, or 0. */
+void kr_port_event(kr_ctx *c, uint32_t entry) {
+    static uint32_t waiting;
+    uint32_t pc = 0x8C000003u + 4u * waiting++;
+    while (interrupted(c, pc) && entry) {
+        KR_TRACE_ENTRY(entry);
+        if (!entered_again()) break;
+    }
+    waiting--;
+}
+
+/* Calls generated code from a routine in C. If an interrupt unwinds that code, it goes on from
+ * here until it returns to an address that is no code's: ours. */
+#define BACK_IN_C 0x8C000001u
+void kr_port_call(kr_ctx *c, uint32_t target) {
+    uint32_t pr = c->pr;
+    c->pr = BACK_IN_C;
+    kr_call_once(c, target);
+    while (c->resume != 0 && c->resume != BACK_IN_C) go_on(c);
+    c->resume = 0;
+    c->pr = pr;
 }
 
 void kr_bad_jump(kr_ctx *c, uint32_t from, uint32_t target) {
@@ -591,7 +648,7 @@ void kr_rte(kr_ctx *c) {
  * results can differ by a binary32 step under FE_TOWARDZERO. The sine
  * series through x^19 on [0, pi/2] has remainder below 3e-16 before
  * rounding. Explicit endpoints keep whole quarter turns exact. */
-static float turn_sine(uint32_t phase) {
+float kr_turn_sine(uint32_t phase) {
     unsigned step = phase & 0x3FFFu;
     if (phase & 0x4000u) step = 0x4000u - step;
     if (!step) return 0.0f;
@@ -612,8 +669,8 @@ static float turn_sine(uint32_t phase) {
 }
 
 void kr_fsca(kr_ctx *c, int n) {
-    kr_setf(c, n, turn_sine(c->fpul));
-    kr_setf(c, n + 1, turn_sine(c->fpul + 0x4000u));
+    kr_setf(c, n, kr_turn_sine(c->fpul));
+    kr_setf(c, n + 1, kr_turn_sine(c->fpul + 0x4000u));
 }
 
 void kr_fipr(kr_ctx *c, int m, int n) {

@@ -1,0 +1,86 @@
+/* For a port: a game's own code rewritten in C, one routine at a time (docs/port.md).
+ *
+ * The rest of the game is still recompiled, so the C works on the same memory, takes its
+ * arguments from the same registers and can be called by either. What this header adds is
+ * how a routine in C stands in for a recompiled one without anyone being able to tell.
+ *
+ * Only a port's own sources include it: the names are short, and the macros in capitals take
+ * the CPU's context from the variable `c`.
+ *
+ * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+ */
+#ifndef KR_KR_PORT_H
+#define KR_KR_PORT_H
+
+#include "kr/kr.h"
+
+/* ---- the game's memory ----------------------------------------------------------------------- */
+
+/* What is at an address in main RAM or in the operand cache's. Rewinding and online play copy only
+ * the 4 KB pages of main RAM that are marked as written, so nothing may be written through a
+ * pointer that did not come from EDIT. VIEW's points at const to keep that honest. */
+static inline const void *kr_port_view(uint32_t address, uint32_t bytes) {
+    return KR_IN_CACHE_RAM(address) ? kr_cache_ram(address, bytes) : kr_ram + (address & 0x00FFFFFFu);
+}
+static inline void *kr_port_edit(uint32_t address, uint32_t bytes) {
+    if (KR_IN_CACHE_RAM(address)) return kr_cache_ram(address, bytes);
+    uint32_t first = address & 0x00FFFFFFu, page = first >> 12, last = (first + bytes - 1u) >> 12;
+    kr_ram_pages[page] = 1;
+    while (page < last) kr_ram_pages[++page & 4095u] = 1;
+    return kr_ram + first;
+}
+#define VIEW(type, address) ((const type *)kr_port_view((address), sizeof(type)))
+#define EDIT(type, address) ((type *)kr_port_edit((address), sizeof(type)))
+
+/* The same for what is always in the operand cache (0x7C000000 up), which the game must have
+ * switched on. An object must not go over the end of one of its two banks of 4 KB. */
+#define CACHE(type, address) ((type *)(void *)kr_cache_ram((address), sizeof(type)))
+
+/* ---- the tile accelerator --------------------------------------------------------------------- */
+
+/* The store queue at an address from 0xE0000000: eight words to fill. What is not written keeps
+ * what it had. SEND sends the queue off, as the SH-4's pref does. */
+#define QUEUE(type, address) ((type *)(void *)&c->sq[(address) >> 2 & 8u])
+#define SEND(address) kr_pref(c, (address))
+
+/* ---- standing in for a recompiled routine ------------------------------------------------------ */
+
+/* Virtual time, as the recompiled game counts it: 24 cycles to enter a routine, and for each jump
+ * back in it one for every instruction from the place it lands on to the jump. Interrupts come at
+ * those moments and no others. If the C spends the same in the same places, a run is the
+ * recompiled game's to the cycle. So a C function that does the work of one of the game's routines
+ * begins with ENTER and that routine's address, and a loop ends each turn but the last with SPEND.
+ * An interrupt's handler finds memory as it is at that point. */
+#define ENTER(address) do { KR_TRACE_ENTRY(address); kr_port_spend(c, KR_CYCLES_PER_CALL, (address)); } while (0)
+#define SPEND(cycles) kr_port_spend(c, (cycles), 0)
+static inline void kr_port_spend(kr_ctx *c, unsigned cycles, uint32_t entry) {
+    kr_cycles += cycles;
+    if (kr_cycles >= kr_next_event) kr_port_event(c, entry);
+}
+
+/* Calls a routine of the game by its address, in C or not. Arguments and results are in `c`. */
+#define CALL(address) kr_port_call(c, (address))
+
+/* PORT(8c123456) { ... } stands at that address in the game. `c` holds the arguments in r4 to r7 and
+ * fr4 to fr11, and takes the result in r0 or fr0: the braces hand them to the C function and back.
+ * While it runs, no frame can end for a rewind to go back to. That waits until it has returned. */
+#define PORT(address) \
+    void f_##address(kr_ctx *c); \
+    void port_##address(kr_ctx *c); \
+    static void port_body_##address(kr_ctx *c); \
+    void port_##address(kr_ctx *c) { \
+        if (kr_port_off) { \
+            f_##address(c); \
+            return; \
+        } \
+        kr_port_depth++; \
+        port_body_##address(c); \
+        kr_port_depth--; \
+    } \
+    static void port_body_##address(kr_ctx *c)
+
+/* Says which port this is (kr_port_register in kr.h). */
+#define PORT_REVISION(revision) \
+    __attribute__((constructor)) static void kr_port_say_which(void) { kr_port_register(revision); }
+
+#endif

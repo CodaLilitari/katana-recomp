@@ -1,0 +1,267 @@
+"""Compare the port with the recompiled game.
+
+check  runs the game and compares every routine that is in C with the recompiled one, call by call (check.c).
+runs   plays each run twice, once recompiled and once with the C in its place, and compares all that the game can read
+       at every frame, and what was drawn.
+
+Both need Linux and a C compiler. The first build takes several minutes; after that only what changed is compiled. The
+work folder must be outside the checkout: it holds code made from the game.
+
+SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
+"""
+
+import argparse
+import collections
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+from . import table
+from .flow import MATRIX, Flow
+from .program import FP, KATANA, Program
+
+HERE = Path(__file__).resolve().parent
+CHD = KATANA / "third_party/libchdr"
+WRAPPED = ("_Exit", "kr_read8_slow", "kr_read16_slow", "kr_read32_slow", "kr_write8_slow", "kr_write16_slow",
+           "kr_write32_slow", "kr_ta_write", "kr_event_at", "kr_event")
+READS = {0: 1, 1: 2, FP: 4, FP + 1: 8, **{q: 16 for q in MATRIX}}       # as check.h has them
+
+
+def write_if_changed(path, text):
+    if not path.is_file() or path.read_text(encoding="utf-8") != text:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+def generate(game, program, boot, work):
+    """the recompiled game with every routine of its own going through check_enter"""
+    tables = work / "every-routine.csv"
+    taken = set(table.claimed(game))
+    write_if_changed(tables, "address,function\n" +
+                     "".join(f"{a:08x},check_{a:08x}\n" for a in program.own if a not in taken))
+    libraries = [game.path(name) for name, _ in game.libraries]
+    out, done = work / "generated", work / "generated.key"
+    parts = [tables, *libraries, *sorted((KATANA / "recomp").rglob("*.py"))]
+    key = hashlib.sha256(b"".join(p.read_bytes() for p in parts)).hexdigest()
+    if out.is_dir() and done.is_file() and done.read_text() == key:
+        return out
+    command = [sys.executable, "-B", KATANA / "tools/recompile.py", boot, "--out", out, "--base", hex(game.base)]
+    for path in (tables, *libraries):
+        command += ["--overrides", path]
+    subprocess.run(command, check=True)
+    done.write_text(key)
+    return out
+
+
+def wrappers(game, program, flow, work):
+    """the C file with one wrapper and one line of the table for each routine"""
+    ported = dict(table.ported(game))
+    lines, rows = ['#include "check.h"'], []
+    for i, a in enumerate(program.own):
+        lines.append(f"void f_{a:08x}(kr_ctx *c); void check_{a:08x}(kr_ctx *c); "
+                     f"void check_{a:08x}(kr_ctx *c) {{ check_enter(c, &check_table[{i}]); }}")
+        ours, reads = "0", 0
+        if a in ported:
+            lines.append(f"void port_{a:08x}(kr_ctx *c);")
+            ours = f"port_{a:08x}"
+            reads = sum({READS[q] for q in flow.results(a)})
+        rows.append(f'    {{0x{a:08x}u, "{ported.get(a, "")}", f_{a:08x}, {ours}, {reads}, 0, 0, 0, 0, 0, 0, 0}},')
+    path = work / "wrappers.c"
+    write_if_changed(path, "\n".join(lines) + "\ncheck_routine check_table[] = {\n" + "\n".join(rows) +
+                     f"\n}};\nconst uint32_t check_count = {len(rows)};\n")
+    return path
+
+
+def compile_all(game, cc, generated, wrapper, work):
+    """the runner, compiling only what changed since last time"""
+    objects = work / "objects"
+    objects.mkdir(exist_ok=True)
+    common = ["-std=c11", "-O1", "-DKR_TRACE", "-DKR_WITH_CHD", "-D_DEFAULT_SOURCE", "-ffp-contract=off",
+              "-fno-strict-aliasing", f"-I{KATANA}/runtime/include", f"-I{generated}", f"-I{CHD}/include", f"-I{HERE}",
+              f"-I{game.path(game.port)}"]
+    quiet = ["-w", f"-I{CHD}/deps/lzma-26.02/include", f"-I{CHD}/deps/miniz-3.1.2", f"-I{CHD}/deps/zstd-1.6.0"]
+    strict = ["-Wall", "-Wextra", "-Werror"]
+
+    def headers(*folders):
+        return b"".join(h.read_bytes() for folder in folders for h in sorted(folder.glob("*.h")))
+
+    runtime = headers(KATANA / "runtime/include/kr", KATANA / "runtime/src", generated)
+    ours = runtime + headers(game.path(game.port), HERE)
+    jobs = [(p, quiet, runtime) for p in [*sorted(generated.glob("*.c")), CHD / "unity.c"]]
+    jobs += [(p, strict, runtime) for folder in ("src", "lib") for p in sorted((KATANA / "runtime" / folder).glob("*.c"))]
+    natives = [game.path(name) for _, name in game.libraries]
+    jobs += [(p, strict, runtime + headers(*{n.parent for n in natives})) for p in natives]
+    own = [*table.sources(game), HERE / "check.c", *([game.path(game.checker)] if game.checker else [])]
+    jobs += [(p, strict, ours) for p in own] + [(wrapper, quiet, ours)]
+
+    def one(job):
+        source, flags, needs = job
+        key = hashlib.sha256(source.read_bytes() + needs + " ".join([cc, *common, *flags]).encode())
+        made = objects / f"{source.stem}-{key.hexdigest()[:20]}.o"
+        if not made.is_file():
+            if subprocess.run([cc, *common, *flags, "-c", source, "-o", f"{made}.part"]).returncode:
+                raise SystemExit(f"{cc} could not compile {source}")
+            os.replace(f"{made}.part", made)
+        return made
+
+    with ThreadPoolExecutor(os.cpu_count() or 1) as pool:
+        made = list(pool.map(one, jobs))
+    runner = work / "port_check"
+    subprocess.run([cc, "-o", runner, *made, *(f"-Wl,--wrap={name}" for name in WRAPPED), "-lm", "-lpthread", "-ldl"],
+                   check=True)
+    return runner
+
+
+Total = collections.namedtuple("Total", "name calls compared interrupted wrong other_time longest")
+NOTHING = (0,) * 6
+
+
+def run_cases(game, runner, boot, disc, cases, settings):
+    """run cases side by side; {case: log}"""
+    def one(case):
+        cycles, variables = game.cases()[case]
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("KR_", "PORT_CHECK"))}
+        env.update(KR_CYCLES=str(cycles), KR_TIMEOUT="3600", KR_DISC=str(disc), **variables, **settings)
+        if "KR_LIBFLAC" in os.environ:
+            env["KR_LIBFLAC"] = os.environ["KR_LIBFLAC"]
+        result = subprocess.run([str(runner), str(boot), hex(game.base)], capture_output=True, env=env)
+        log = result.stderr.decode("utf-8", "replace")
+        if result.returncode:
+            raise RuntimeError(f"{case}: the runner exited {result.returncode}\n{log[-2000:]}")
+        return case, log
+
+    with ThreadPoolExecutor(os.cpu_count() or 1) as pool:
+        return dict(pool.map(one, cases))
+
+
+def add_up(logs):
+    """({address: Total}, what the checker said, how many words were written without marking their page, the routines
+    the game entered)"""
+    totals, notes, unmarked, entered = {}, [], 0, set()
+    for log in logs.values():
+        for line in log.splitlines():
+            m = re.match(r"port check total: (\w{8}) (\S+)" + r" (\d+)" * len(NOTHING) + "$", line)
+            if m:
+                address, now = int(m.group(1), 16), Total(m.group(2), *map(int, m.groups()[2:]))
+                old = totals.get(address, Total(now.name, *NOTHING))
+                totals[address] = Total(now.name, *(x + y for x, y in zip(old[1:-1], now[1:-1])), max(old.longest, now.longest))
+            elif line.startswith("port check unmarked:"):
+                unmarked += int(line.split()[-1])
+            elif line.startswith("port check entered:"):
+                entered.update(int(a, 16) for a in line.split()[3:])
+            elif line.startswith("port check:"):
+                notes.append(line)
+    return totals, notes, unmarked, entered
+
+
+def check_calls(game, runner, args, cases):
+    totals, notes, unmarked, entered, chosen, started = {}, [], 0, set(), args.only, time.time()
+    for turn in range(8):
+        found, more, lost, seen = add_up(run_cases(game, runner, args.boot, args.disc, cases, {
+            "PORT_CHECK": "check", "PORT_CHECK_ONLY": chosen, "PORT_CHECK_EVERY": str(args.every)}))
+        notes += more
+        unmarked += lost
+        entered |= seen
+        for address, now in found.items():
+            old = totals.get(address, Total(now.name, *NOTHING))
+            totals[address] = Total(now.name, max(old.calls, now.calls), *(x + y for x, y in zip(old[2:-1], now[2:-1])),
+                                    max(old.longest, now.longest))
+        # A routine that is only called from inside others was never compared by itself: do those alone.
+        inside = ",".join(f"{a:08x}" for a, t in sorted(totals.items())
+                          if t.calls and not t.compared and (not args.only or f"{a:08x}" in args.only))
+        print(f"Pass {turn + 1}: {sum(t.compared for t in found.values()):,} calls compared, "
+              f"{sum(t.wrong for t in found.values())} differences", flush=True)
+        if not inside or inside == chosen:
+            break
+        chosen = inside
+
+    for line in notes[:40]:
+        print(line)
+    for address, t in sorted(totals.items()):
+        if t.wrong or t.other_time:
+            print(f"{address:08x} {t.name}: {t.compared} calls compared, {t.wrong} differences, {t.other_time} took other cycles")
+    unseen = [f"{a:08x}" for a, t in sorted(totals.items()) if not t.compared and (not args.only or f"{a:08x}" in args.only)]
+    wrong, other = sum(t.wrong for t in totals.values()), sum(t.other_time for t in totals.values())
+    print(f"{len(totals)} routines in C: {sum(1 for t in totals.values() if t.compared)} compared in "
+          f"{sum(t.compared for t in totals.values()):,} calls, {sum(t.interrupted for t in totals.values()):,} of them with an "
+          f"interrupt or timer event in between. Differences: {wrong}. Other cycles: {other}. Unmarked writes: {unmarked}. "
+          f"Never compared: {' '.join(unseen) or 'none'}. ({time.time() - started:.0f} s)")
+    known = table.routines(game)
+    needed = {a for a, (_, reached, _) in known.items() if reached}
+    size = sum(known[a][0] for a in needed & entered) / max(1, sum(known[a][0] for a in needed))
+    print(f"These runs enter {len(needed & entered)} of the {len(needed)} routines the game can reach, {size:.0%} of their bytes.")
+    if entered - needed:
+        print(f"Entered, though {game.routines} says nothing leads there: " + " ".join(f"{a:08x}" for a in sorted(entered - needed)))
+    return not (wrong or unmarked or other)
+
+
+def drawn(log):
+    """what a run's summary says of what was sent to the tile accelerator"""
+    return [line for line in log.splitlines() if re.match(r"katana-recomp: (ta |yuv_textures=|cycle target)", line)]
+
+
+def check_runs(game, runner, args, cases, flow):
+    prints = args.work / "fingerprints"
+    prints.mkdir(exist_ok=True)
+    fine = True
+    without = [f"{low:08x}-{high:08x}" for low, high in game.leftovers]
+    if not flow.wanted(game.frame, flow.results(game.frame))[0][game.frame] & MATRIX:
+        without.append("matrix")
+    for case in cases:
+        logs, lines = [], []
+        for how in ("", "play"):
+            file = prints / f"{case}-{'C' if how else 'recompiled'}.txt"
+            settings = {"PORT_CHECK": how, "PORT_CHECK_ONLY": args.only} if how else {}
+            settings.update(KR_WATCH=f"{game.frame:08x}", KR_WATCH_HASH=f"{game.frame:08x}:{file}")
+            if without:
+                settings["KR_WATCH_HASH_WITHOUT"] = ",".join(without)
+            logs.append((case, file, settings))
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda job: run_cases(game, runner, args.boot, args.disc, [case], job[2])[case], logs))
+        lines = [file.read_text().splitlines() for _, file, _ in logs]
+        first = next((i for i, (x, y) in enumerate(zip(*lines)) if x != y), None)
+        if first is None and len(lines[0]) != len(lines[1]):
+            first = min(map(len, lines))
+        same_picture = drawn(results[0]) == drawn(results[1])
+        fine = fine and first is None and same_picture
+        print(f"{case}: {len(lines[0]):,} frames, " + ("all the same" if first is None else f"different from frame {first + 1}") +
+              ("" if same_picture else ", something else was drawn"), flush=True)
+    return fine
+
+
+def main(game, command, argv):
+    parser = argparse.ArgumentParser(prog=f"{game.script} {command}", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("boot", type=Path, help="the game's boot executable")
+    parser.add_argument("disc", type=Path, help="its disc: a .gdi, a .chd or a folder of tracks")
+    parser.add_argument("--work", type=Path, required=True, help="folder outside the checkout for the build")
+    parser.add_argument("--cases", default="", help="which runs to play, with commas (default: all)")
+    parser.add_argument("--only", default="", help="addresses with commas: just these routines")
+    if command == "check":
+        parser.add_argument("--every", type=int, default=16, help="after a routine's first 20,000 calls in a run, compare one "
+                            "in so many (default: 16; 1 for all)")
+    parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
+    args = parser.parse_args(argv)
+    args.work = args.work.resolve()
+    for checkout in (game.root.resolve(), KATANA):
+        if args.work == checkout or checkout in args.work.parents:
+            parser.error("choose --work outside the checkout")
+    known = game.cases()
+    cases = [c for c in args.cases.split(",") if c] or list(known)
+    if set(cases) - set(known):
+        parser.error(f"no such run: {', '.join(sorted(set(cases) - set(known)))}")
+    args.work.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    program = Program(game, args.boot, args.work)
+    flow = Flow(program, args.work)
+    generated = generate(game, program, args.boot, args.work)
+    wrapper = wrappers(game, program, flow, args.work)
+    runner = compile_all(game, args.cc, generated, wrapper, args.work)
+    print(f"Built {runner} in {time.time() - started:.0f} s", flush=True)
+    fine = check_calls(game, runner, args, cases) if command == "check" else check_runs(game, runner, args, cases, flow)
+    return 0 if fine else 1

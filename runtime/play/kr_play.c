@@ -116,6 +116,7 @@ static uint64_t last_fps, last_rendered;
 static int save_wanted, load_wanted;        /* F5 and F9: done at the next safe point */
 static kr_net *net;                          /* playing online (docs/online.md) */
 static int classic_mode;                     /* --classic or KR_CLASSIC_MODE=1 */
+static int no_port;                          /* --no-port */
 static int modal_text_active;                /* SDL_StartTextInput active for modal overlay */
 static char saved_exe[2048];                 /* argv[0] for clean online relaunch */
 static char saved_disc[2048];                /* active disc path */
@@ -1206,6 +1207,7 @@ static void execute_relaunch(const kr_online_launch_req *req) {
     if (!vsync) argv_new[n++] = "--no-vsync";
     if (mute) argv_new[n++] = "--mute";
     if (classic_mode) argv_new[n++] = "--classic";
+    if (no_port) argv_new[n++] = "--no-port";
     if (req) {
         if (req->mode == KR_ONLINE_HOST) {
             snprintf(port_buf, sizeof port_buf, "%u", (unsigned)(req->port ? req->port : KR_NET_DEFAULT_PORT));
@@ -1987,7 +1989,7 @@ static int usage(const char *program) {
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
             "       [--host [ADDRESS:]PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
-            "       [--rollback FRAMES] [--rollback-check FRAMES]\n"
+            "       [--rollback FRAMES] [--rollback-check FRAMES] [--no-port]\n"
             "       %s [--bindings FILE] --print-bindings\n"
             "DISC is a .chd or .gdi image, or a folder written by tools/dcdisc.py tracks (default:\n"
             "KR_DISC). Without a boot executable the program takes IP.BIN and the boot file from the\n"
@@ -2017,7 +2019,8 @@ static int usage(const char *program) {
             "same build and disc, and no memory units. --rollback FRAMES (1 to 30) waits for no one:\n"
             "the others' readings not in yet are guessed, up to that many frames ahead, and when a\n"
             "guess was wrong the frames since are played again at once, unseen. --rollback-check FRAMES\n"
-            "tries this machine alone: after every frame it goes back that many and plays them again.\n",
+            "tries this machine alone: after every frame it goes back that many and plays them again.\n"
+            "--no-port runs the recompiled routines where the game has its own code rewritten in C.\n",
             program, program);
     return 2;
 }
@@ -2079,6 +2082,7 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
     }
     uint8_t features = !classic_mode && net_probe ? net_probe() : 0;
     kr_net_offer(net, features);
+    kr_net_offer_port(net, kr_port_off ? 0 : kr_port_revision());
     if (hosting)
         fprintf(stderr, "katana-recomp: online: hosting %u players on UDP port %u\n", online_players,
                 (unsigned)kr_net_listening(net));
@@ -2099,6 +2103,12 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
     if (!classic_mode && net_probe)
         fprintf(stderr, "katana-recomp: online: features local=%02x shared=%02x\n",
                 (unsigned)features, (unsigned)kr_net_features(net));
+    /* A port without a number cannot be compared with anybody's, so it stays off too. */
+    kr_port_off |= !kr_net_same_port(net);
+    if (kr_port_revision()) {
+        fprintf(stderr, "katana-recomp: online: port %08x: %s\n", (unsigned)kr_port_revision(),
+                no_port ? "switched off" : kr_port_off ? "not used: the other side does not have it" : "both have it");
+    }
     set_title();
     return 1;
 }
@@ -2185,6 +2195,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--fullscreen")) fullscreen = 1;
         else if (!strcmp(a, "--wide")) wide = 1;
         else if (!strcmp(a, "--classic")) classic_mode = 1;
+        else if (!strcmp(a, "--no-port")) kr_port_off = no_port = 1;
         else if (!strcmp(a, "--relay-host")) relay_host = 1;
         else if (!strcmp(a, "--unthrottled")) unthrottled = 1;
         else if (!strcmp(a, "--no-vsync")) vsync = 0;

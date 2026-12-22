@@ -1,0 +1,106 @@
+# A port: the game's own code in C
+
+A recompiled game runs, but nobody can read it. This page is about the step after: rewriting a game's own routines in C, by hand and one at a time, inside the recompiled game. The game stays playable all the way, and every routine is compared with the one it replaces while the game runs.
+
+[OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) uses what is described here since 22 December 2026. [OpenMKGold](https://github.com/CodaLilitari/OpenMKGold) started its port a few hours earlier with tools of its own, which these grew out of; it has to deal with registers its game keeps in memory, and nothing there has changed.
+
+## How it fits in
+
+```c
+/* 0x8C058D40: the height of a corner of the map */
+static float corner_height(kr_ctx *c, uint32_t x, uint32_t z) {
+    ENTER(0x8c058d40u);
+    uint32_t block = *VIEW(uint32_t, BLOCKS + (x >> 6 << 7) + (z >> 6 << 2));
+    return (float)(*VIEW(uint32_t, block + (x & 63u) * 256u + (z & 63u) * 4u) & HEIGHT);
+}
+PORT(8c058d40) { kr_setf(c, 0, corner_height(c, c->r[4], c->r[5])); }
+```
+
+The routine is an ordinary C function that the rest of the port calls directly. The `PORT` line puts it at its address in the game: it takes the arguments from the registers the compiler passed them in and leaves the result where the caller looks. A table made from the `PORT` lines tells `tools/recompile.py --overrides` to send every call of that address there. Recompiled code and C work on the same memory, so each can call the other.
+
+The recompiled routine stays in the build. It is what a check compares with, and what runs when the port is [switched off](#online-play).
+
+## What the C has to respect
+
+[`kr_port.h`](../runtime/include/kr/kr_port.h) has all of it in one place.
+
+| | |
+| --- | --- |
+| `VIEW(type, address)` | A pointer to read through: main memory, or the operand cache used as memory from `0x7C000000` |
+| `EDIT(type, address)` | A pointer to write through. It marks the pages of main memory, and rewinding and online play copy only marked pages. |
+| `CACHE(type, address)` | The same for what is always in the operand cache, without looking which it is |
+| `QUEUE(type, address)`, `SEND(address)` | A store queue, and sending it off |
+| `kr_read32(c, address)` and its like | Hardware registers |
+| `ENTER(address)` | At the start of a function that stands for one of the game's routines |
+| `SPEND(cycles)` | Where the game's loop jumps back |
+| `CALL(address)` | A routine that is not in C. Its arguments go into `c` first. |
+
+**Time.** The recompiled game counts virtual time: 24 cycles for entering a routine, and for a jump back one for every instruction it goes back over. Interrupts and timers come at those points and nowhere else. If the C spends the same in the same places, a run stays the same to the cycle. The reader prints what a jump costs, as `(+27)`.
+
+**Interrupts.** One that comes at an `ENTER` or a `SPEND` is taken there. The game's handler runs, and the C goes on. The handler may also wake another of the game's tasks, as Demolition's disc library does: that task then runs on top of the waiting C until it gives the CPU back (`kr_port_event` in `kr_core.c`).
+
+**The end of a frame.** Rewinding goes back to a [safe point](state.md#safe-points), where nothing of the game is on the host's stack. Inside a C function there can be none, so a safe point waits until the function has returned. A port that has reached the game's main loop will have to make its own.
+
+**Floats.** Keep the order of the operations. The SH-4 rounds as the game told it to, Demolition's towards zero, and `a * b * c` in another order gives another number. A float becomes a whole number through `kr_ftrc_f`, which has an answer for every float.
+
+**What may differ** is what nobody can read any more: registers a routine need not keep, and the stack below its pointer. That goes for the matrix in the second bank of floats too. Most routines that load one use it themselves, and the tools know after which ones somebody else does.
+
+## The tools
+
+They are in [`tools/port`](../tools/port). A game has a small script that describes it and calls them, like OpenDemolition's [`tools/swd_port.py`](https://github.com/CodaLilitari/OpenDemolition/blob/main/tools/swd_port.py). `Game` in [`__init__.py`](../tools/port/__init__.py) says what goes in: the boot file's SHA-256, where the game's own code begins and ends, and where the port and its table are.
+
+| Command | What it does |
+| --- | --- |
+| `read BOOT ADDRESS ...` | Shows routines as short pseudo-code |
+| `list BOOT LOW HIGH` | The routines of a stretch: size, how often each is called, what each still needs before it can be ported |
+| `map BOOT` | Writes the list of the game's routines, and which of them anything leads to |
+| `table` | Writes the replacement table and the port's number, after any change to the port. `--check` only says whether they are up to date. |
+| `coverage` | How much of the game is C |
+| `check BOOT DISC --work D` | Compares every routine in C with the original, call by call |
+| `runs BOOT DISC --work D` | Plays each run with the C and without, and compares every frame |
+
+**What `read` prints is made from the game's code. Read it, never commit it.** It works out what a routine is given and what its callers read of what it returns ([`flow.py`](../tools/port/flow.py)), follows constants through branches, and names what the game's symbol tables name:
+
+```
+add_up(r4, r5) returns r0  // 8C01004C, 28 bytes
+   r0 = 0; r1 = (r4 & 7) + 1
+ L0058:
+   cond = (r1 - 1) == 0
+   { r0 = (r0 + r5[0]) + r4; r1 = r1 - 1; r5 = r5 + 4 } // together
+   unless cond goto L0058   (+5)
+   r5[0] = r0
+   return r0
+```
+
+(That is the made-up routine from the tests.)
+
+## How a routine is checked
+
+`check` builds the game with every routine of its own wrapped. When one that is in C is called, the recompiled one runs first, as it always does. Then ours runs from the same start in a second copy of main memory ([`check.c`](../tools/port/check.c)). These have to be the same:
+
+- every word of every page that either of them wrote, but for the dead stack, and the operand cache
+- the registers a routine has to keep, its result, the store queues, and the matrix where somebody reads it afterwards
+- everything sent to the tile accelerator, and every other access to the hardware, in order. Ours never reaches the hardware: it is given what the original was given.
+- the cycles taken, and the moments at which interrupts and timer events came. What a handler wrote then is written again at the same moment.
+
+The game goes on from the original's work, so a mistake cannot spread. A routine that is only ever called from inside others gets a pass of its own.
+
+`runs` is the other half: the C really takes the original's place for a whole run. At every frame it compares a fingerprint of all that the game can still read (`KR_WATCH_HASH` in [headless builds](headless.md#repeat-a-guest-time-checkpoint)), with the same virtual clock.
+
+Two things a check cannot see. If all calls of a routine come through a pointer, its result is what any such call reads, which may be too much. And a run only reaches part of the game: `check` says how much.
+
+Now and then a routine reads a register that nobody has set, because nothing comes of it: the last column of a matrix that is only used for x, y and z, for example. One such routine makes everything before it look as if it mattered. A game's script lists them under `idle`.
+
+When the disc library's task runs, the game keeps the float registers of whatever was interrupted in main memory. The C has something else in them. A game's script names such a place under `leftovers`, and `runs` leaves it out.
+
+## Online play
+
+Two players compare their whole memory, the dead stack included, so both have to run the same code. A port has a number, made from its sources by `table`, and one of its files hands it to the runtime with `PORT_REVISION`. When two players connect, each says which port it has, and the C runs only if the numbers are equal. If not, or if one build is older than ports, both run the recompiled routines. Nobody is refused, and nobody has to update to play. A port without a number stays off online: `table` refuses to write its files until there is one.
+
+`--no-port` switches a player's port off, and `KR_NO_PORT=1` the headless runner's. That is also the quickest way to find out whether a fault comes from the port.
+
+## Tests
+
+- [`tests/test_port.c`](../tests/test_port.c), in `tools/test_runtime.py`: time, interrupts at an entry and in a loop, another task in between, calls from C into code that unwinds, and the pages that get marked
+- [`tests/test_port.py`](../tests/test_port.py): the tools on a made-up game of five routines assembled in the test. On Linux it also builds that game with a port, which has to pass, and then with six mistakes that have to be found.
+- `tools/test_net.c`: agreeing on the port, with a build from before ports on either side

@@ -1,0 +1,389 @@
+"""The port tools (tools/port) on a made-up game: a few SH-4 routines assembled here. Run: python -m unittest discover tests"""
+
+from contextlib import redirect_stdout
+import dataclasses
+import hashlib
+import io
+from pathlib import Path
+import re
+import shutil
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+
+import port  # noqa: E402
+from port import check, flow, program, read, table  # noqa: E402
+
+BASE = 0x8C010000
+STACK, TABLE, RESULT, QUEUE_TARGET = 0x8CFF0000, 0x8C200000, 0x8C200100, 0x8C300000
+
+
+# ---- SH-4 instructions, as many as the made-up routines need ------------------------------------------
+
+def literal(n, value): return "literal", n, value                        # mov.l @(disp,PC),Rn
+def label(name): return "label", name
+def branch(kind, name): return "branch", {"bf": 0x8B00, "bt": 0x8900, "bra": 0xA000}[kind], name
+def imm(n, value): return 0xE000 | n << 8 | value & 0xFF                 # mov #imm,Rn
+def move(n, m): return 0x6003 | n << 8 | m << 4                          # mov Rm,Rn
+def fetch(n, m): return 0x6002 | n << 8 | m << 4                         # mov.l @Rm,Rn
+def fetch_next(n, m): return 0x6006 | n << 8 | m << 4                    # mov.l @Rm+,Rn
+def store(n, m, at=0): return 0x1000 | n << 8 | m << 4 | at // 4         # mov.l Rm,@(at,Rn)
+def push(m): return 0x2006 | 15 << 8 | m << 4                            # mov.l Rm,@-R15
+def pop(n): return 0x6006 | n << 8 | 15 << 4                             # mov.l @R15+,Rn
+def add(n, value): return 0x7000 | n << 8 | value & 0xFF                 # add #imm,Rn
+def plus(n, m): return 0x300C | n << 8 | m << 4                          # add Rm,Rn
+def dt(n): return 0x4010 | n << 8
+def jsr(n): return 0x400B | n << 8
+def pref(n): return 0x0083 | n << 8
+def low_bits(mask): return 0xC900 | mask                                 # and #imm,R0
+def any_of(mask): return 0xC800 | mask                                   # tst #imm,R0
+RTS, NOP, PUSH_PR, POP_PR = 0x000B, 0x0009, 0x4F22, 0x4F26
+
+
+def assemble(at, code):
+    """the bytes of one routine that begins at `at`, with its literals behind it"""
+    places, size = {}, 0
+    for item in code:
+        if isinstance(item, tuple) and item[0] == "label":
+            places[item[1]] = at + size
+        else:
+            size += 2
+    words, literals, behind = [], [], (at + size + 3) & ~3
+    for item in code:
+        here = at + 2 * len(words)
+        if isinstance(item, int):
+            words.append(item)
+        elif item[0] == "literal":
+            if item[2] not in literals:
+                literals.append(item[2])
+            words.append(0xD000 | item[1] << 8 | (behind + 4 * literals.index(item[2]) - ((here + 4) & ~3)) // 4)
+        elif item[0] == "branch":
+            away = (places[item[2]] - here - 4) // 2
+            words.append(item[1] | away & (0xFFF if item[1] == 0xA000 else 0xFF))
+    if (at + size) & 3:
+        words.append(NOP)
+    return struct.pack(f"<{len(words)}H", *words) + struct.pack(f"<{len(literals)}I", *literals)
+
+
+def link(*routines):
+    """(the program, where each routine begins): each is a function of those addresses that gives its code"""
+    starts = [BASE] * len(routines)
+    for _ in range(3):                              # once the sizes are known the addresses are right
+        parts, at = [], BASE
+        for i, routine in enumerate(routines):
+            starts[i] = at
+            parts.append(assemble(at, routine(starts)))
+            at += len(parts[-1])
+    return b"".join(parts), starts
+
+
+def main_loop(at):
+    """calls the other three for ever: the first with a number that counts up, the last every 256 times"""
+    return [literal(15, STACK), imm(1, 0x0C), literal(2, 0xFF000038), store(2, 1), imm(8, 0), label("again"),
+            move(4, 8), literal(5, TABLE), literal(1, at[1]), jsr(1), NOP, literal(2, RESULT), store(2, 0),
+            literal(1, at[2]), jsr(1), move(4, 8), move(0, 8), any_of(255), branch("bf", "on"), literal(1, at[3]), jsr(1), NOP,
+            label("on"), branch("bra", "again"), add(8, 1)]
+
+
+def add_up(at):
+    """r4: a number; r5: a table. Adds up as many words as the number's last digit says, the number each time, and keeps
+    the sum behind them."""
+    return [push(8), move(0, 4), low_bits(7), move(1, 0), add(1, 1), imm(0, 0), label("next"), fetch_next(2, 5), plus(0, 2),
+            plus(0, 4), dt(1), branch("bf", "next"), store(5, 0), RTS, pop(8)]
+
+
+def send(at):
+    """r4: a number. Reads a hardware register and sends both through a store queue to main memory."""
+    return [literal(1, 0xA05F8000), fetch(2, 1), literal(3, 0xE0000000 | QUEUE_TARGET & 0x03FFFFFF), store(3, 4),
+            store(3, 2, 4), pref(3), RTS, NOP]
+
+
+def nothing(at):
+    return [RTS, NOP]
+
+
+def never(at):
+    return [RTS, imm(0, 1)]
+
+
+PORT = """#include "kr/kr_port.h"
+#include "revision.h"
+PORT_REVISION(MADE_UP_REVISION)
+static uint32_t add_up(kr_ctx *c, uint32_t n, uint32_t table) {{
+    ENTER(0x{0:08x}u);
+    uint32_t sum = 0;
+    for (uint32_t left = (n & 7u) + 1u; ; table += 4u) {{
+        sum += *VIEW(uint32_t, table) + n;
+        if (!--left) break;
+        SPEND(5);
+    }}
+    *EDIT(uint32_t, table + 4u) = sum;
+    return sum;
+}}
+PORT({0:08x}) {{ c->r[0] = add_up(c, c->r[4], c->r[5]); }}
+PORT({1:08x}) {{
+    ENTER(0x{1:08x}u);
+    typedef struct {{ uint32_t number, id, rest[6]; }} block;
+    block *b = QUEUE(block, 0xE0300000u);
+    b->number = c->r[4];
+    b->id = kr_read32(c, 0xA05F8000u);
+    SEND(0xE0300000u);
+}}
+"""
+
+
+class MadeUpGame(unittest.TestCase):
+    routines = main_loop, add_up, send, nothing, never
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="kr port ")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+        self.root, self.cache = self.folder / "game", self.folder / "cache"
+        (self.root / "port").mkdir(parents=True)
+        image, self.at = link(*self.routines)
+        self.boot = self.folder / "boot.bin"
+        self.boot.write_bytes(image)
+        self.game = port.Game(
+            name="MadeUp", root=self.root, script="tools/made_up.py", boot_sha256=hashlib.sha256(image).hexdigest(),
+            code=(BASE, BASE + len(image)), table="port.csv", revision=("port/revision.h", "MADE_UP_REVISION"),
+            routines="routines.csv", names=("names.csv",), replaced=("others.csv",),
+            cases=lambda: {"short": (2_000_000, {})}, frame=self.at[3] if len(self.at) > 3 else 0)
+        (self.root / "others.csv").write_text("address,function\n")
+        (self.root / "names.csv").write_text(f"# ours\naddress,name\n{self.at[1]:08X},add_up\n{TABLE:08X},the_table\n")
+
+    def run_tool(self, *args):
+        """(what it returns, what it prints)"""
+        out = io.StringIO()
+        with redirect_stdout(out):
+            status = port.main(self.game, [str(a) for a in args])
+        return status, out.getvalue()
+
+    def program(self):
+        return program.Program(self.game, self.boot, self.cache)
+
+    def text(self, routine):
+        p = self.program()
+        return read.Reader(p, flow.Flow(p, self.cache)).lift(routine)
+
+
+class TestProgram(MadeUpGame):
+    def test_routines_and_calls(self):
+        p = self.program()
+        self.assertEqual(p.own, self.at[:4])                             # nothing leads to the fifth
+        self.assertEqual(set(p.calls(self.at[0])), set(self.at[1:4]))
+        self.assertEqual(p.calls(self.at[1]), [])
+        self.assertEqual(program.Program(self.game, self.boot, self.cache).entries, p.entries)     # as kept
+
+    def test_another_executable_is_refused(self):
+        self.boot.write_bytes(self.boot.read_bytes() + b"\0")
+        with self.assertRaisesRegex(ValueError, "not the executable"):
+            self.program()
+
+    def test_what_is_given_and_returned(self):
+        f = flow.Flow(self.program(), self.cache)
+        self.assertEqual({program.REGISTER[q] for q in f.given(self.at[1])}, {"r4", "r5"})
+        self.assertEqual({program.REGISTER[q] for q in f.given(self.at[2])}, {"r4"})
+        self.assertEqual(f.results(self.at[1]), {0})                     # the loop stores r0 after this call
+        self.assertEqual(f.results(self.at[2]), set())                   # and does not look at it after this one
+
+    def test_pseudo_code(self):
+        text = self.text(self.at[1])
+        self.assertRegex(text, rf"^add_up\(r4, r5\) returns r0  // {self.at[1]:08X}, \d+ bytes\n")
+        self.assertRegex(text, r"unless .* goto L[0-9A-F]{4}   \(\+5\)")   # from the jump back to the load: 5 instructions
+        self.assertNotIn("s_", text)                                     # r8 is only put away and taken back
+        text = self.text(self.at[0])
+        self.assertIn("add_up(r8, &the_table)", text)
+        self.assertRegex(text, r"g_200100 = c\d+")
+        text = self.text(self.at[2])
+        self.assertIn("[E0300000] = r4", text)
+        self.assertIn("pref(0xe0300000)", text)
+
+    def test_list_and_map(self):
+        self.assertEqual(self.run_tool("map", self.boot, "--cache", self.cache)[0], 0)
+        self.assertEqual([(size > 0, reached, name) for size, reached, name in table.routines(self.game).values()],
+                         [(True, True, ""), (True, True, "add_up"), (True, True, ""), (True, True, "")])
+        text = self.run_tool("list", self.boot, hex(self.at[1]), hex(self.at[3]), "--cache", self.cache)[1]
+        self.assertRegex(text, r"callers    1  calls nothing +add_up\n")
+        self.assertEqual(text.count("\n"), 2)
+
+
+class TestPointers(MadeUpGame):
+    """a routine that is only called through a pointer kept in a table"""
+    routines = (lambda at: [literal(15, STACK), literal(8, TABLE), literal(2, at[1]), store(8, 2), fetch(3, 8), jsr(3), NOP,
+                            store(8, 0, 4), RTS, NOP],
+                lambda at: [push(8), imm(0, 5), RTS, pop(8)])
+
+    def test_its_result_is_what_such_a_call_reads(self):
+        f = flow.Flow(self.program(), self.cache)
+        self.assertEqual(self.program().calls(self.at[0]), [None])
+        self.assertIn(self.at[1], f.pointed_at)
+        self.assertEqual((f.by_pointer, f.results(self.at[1])), ({0}, {0}))
+        self.assertIn(self.at[1], f.reached)
+
+
+class TestEither(MadeUpGame):
+    """one call that may go to either of two routines, depending on which way leads there"""
+    routines = (lambda at: [literal(15, STACK), literal(8, TABLE), move(0, 4), any_of(1), branch("bf", "odd"), literal(3, at[1]),
+                            branch("bra", "go"), NOP, label("odd"), literal(3, at[2]), label("go"), jsr(3), NOP, store(8, 0),
+                            RTS, NOP], add_up, send)
+
+    def test_both_are_called(self):
+        p = self.program()
+        self.assertEqual(p.calls(self.at[0]), self.at[1:])
+        f = flow.Flow(p, self.cache)
+        self.assertEqual((f.results(self.at[1]), f.results(self.at[2])), ({0}, {0}))
+        self.assertEqual({program.REGISTER[q] for q in f.given(self.at[0])}, {"r4", "r5"})
+        self.assertIn(f"c1 = (*one of(add_up, f_{self.at[2]:08X}))(r4, r5)", read.Reader(p, f).lift(self.at[0]))
+
+
+class TestFloats(MadeUpGame):
+    """fschg: a move takes two registers; frchg: the banks change places; ftrv: the other bank is a matrix"""
+    # fschg; fmov @r4,dr4; fschg; ftrv xmtrx,fv4; fmov.s fr5,@r4
+    # frchg; fmov.s @r4,fr0; frchg; ftrv xmtrx,fv4; fmov.s fr5,@r4
+    routines = (lambda at: [literal(1, at[1]), jsr(1), NOP, 0xF3FD, 0xF448, 0xF3FD, 0xF5FD, 0xF45A, RTS, NOP],
+                lambda at: [0xFBFD, 0xF048, 0xFBFD, 0xF5FD, 0xF45A, RTS, NOP])
+
+    def test_a_pair_then_the_matrix(self):
+        text = self.text(self.at[0])
+        self.assertRegex(text, r"v\d = XMTRX \* \(\?r4\[0\], \?r4\[4\], \?f6, \?f7\)")
+
+    def test_a_matrix_loaded_in_the_other_bank(self):
+        text = self.text(self.at[1])
+        self.assertRegex(text, r"v1 = matrix\(r4\[0\], x1, .*, x15\) \* \(f4, f5, f6, f7\)")
+        self.assertIn("r4[0] = v1.y", text)
+        self.assertRegex(text, r"^add_up\(r4, f4, f5, f6, f7, XMTRX\) returns XMTRX")
+
+    def test_a_matrix_counts_as_a_result_where_it_is_read(self):
+        f = flow.Flow(self.program(), self.cache)
+        self.assertEqual((f.results(self.at[1]) & flow.MATRIX, f.results(self.at[0])), (flow.MATRIX, set()))
+        self.game = dataclasses.replace(self.game, idle=((self.at[0], " ".join(f"x{i}" for i in range(16))),))
+        self.assertEqual(flow.Flow(self.program(), self.cache).results(self.at[1]) & flow.MATRIX, set())
+
+
+class TestStack(MadeUpGame):
+    """a routine whose address waits on the stack while another call loses the register it was in"""
+    routines = (lambda at: [literal(15, STACK), literal(3, at[1]), jsr(3), NOP, RTS, NOP],
+                lambda at: [PUSH_PR, literal(3, at[2]), push(3), jsr(3), NOP, fetch(3, 15), jsr(3), NOP, add(15, 4), POP_PR,
+                            RTS, NOP], nothing)
+
+    def test_the_second_call_is_known_too(self):
+        self.assertEqual(self.program().calls(self.at[1]), [self.at[2]] * 2)
+
+
+class TestHelper(MadeUpGame):
+    """one of the compiler's own helpers in the library: the code that calls it knows that it leaves r7 alone"""
+    routines = (lambda at: [literal(15, STACK), literal(7, at[1]), jsr(7), NOP, jsr(7), NOP, RTS, NOP],
+                lambda at: [fetch(0, 5), RTS, store(4, 0)])
+
+    def test_what_a_call_loses(self):
+        self.game = dataclasses.replace(self.game, code=(BASE, self.at[1]))
+        p = self.program()
+        self.assertEqual((p.lost((self.at[1],)), p.lost((self.at[0],)), p.lost(())), ({0}, program.LOST, program.LOST))
+        self.assertEqual(p.calls(self.at[0]), [self.at[1]] * 2)
+        self.assertEqual({program.REGISTER[q] for q in flow.Flow(p, self.cache).given(self.at[0])}, {"r4", "r5"})
+
+
+class TestTable(MadeUpGame):
+    def write(self, name, text):
+        (self.root / "port" / name).write_text(text)
+
+    def test_table_and_revision(self):
+        self.run_tool("map", self.boot, "--cache", self.cache)
+        self.write("a.c", PORT.format(self.at[1], self.at[2]))
+        self.assertEqual(self.run_tool("table", "--check"), (1, "out of date: port.csv, revision.h; run python3 -B "
+                                                                "tools/made_up.py table\n"))
+        self.assertEqual(self.run_tool("table"), (0, "port.csv: 2 routines\n"))
+        self.assertEqual(self.run_tool("table", "--check"), (0, "up to date\n"))
+        self.assertEqual((self.root / "port.csv").read_text(),
+                         "address,function\n" + "".join(f"{a:08x},port_{a:08x}\n" for a in self.at[1:3]))
+        before = (self.root / "port/revision.h").read_text()
+        self.assertRegex(before, r"#define MADE_UP_REVISION 0x[0-9a-f]{8}u\n")
+        self.write("a.c", PORT.format(self.at[1], self.at[2]) + "/* changed */\n")
+        self.run_tool("table")
+        self.assertNotEqual((self.root / "port/revision.h").read_text(), before)
+        done, files = table.coverage(self.game)
+        self.assertEqual((done["done"], done["routines"], files["a.c"][0]), (2, 4, 2))
+        self.assertRegex(self.run_tool("coverage")[1], r"In C: +2 of 4 routines")
+
+    def test_what_a_port_line_may_not_say(self):
+        for text, wrong in ((f"PORT({self.at[1]:08X}) {{}}\n", "eight lower-case digits"),
+                            (f"PORT(0x{self.at[1]:08x}) {{}}\n", "eight lower-case digits"),
+                            (f"PORT({BASE - 16:08x}) {{}}\n", "outside the game's code"),
+                            (f"PORT({self.at[1]:08x}) {{}}\n" * 2, "is in a.c and in a.c")):
+            with self.subTest(text):
+                self.write("a.c", text)
+                with self.assertRaisesRegex(ValueError, wrong):
+                    table.table_text(self.game)
+        self.write("a.c", f"PORT({self.at[1]:08x}) {{}}\n")
+        (self.root / "others.csv").write_text(f"address,function\n{self.at[1]:08x},someone_else\n")
+        with self.assertRaisesRegex(ValueError, "already replaced by others.csv"):
+            table.table_text(self.game)
+
+    def test_the_number_is_in_one_file(self):
+        self.write("a.c", f"PORT({self.at[1]:08x}) {{}}\n")
+        with self.assertRaisesRegex(ValueError, r"PORT_REVISION\(MADE_UP_REVISION\) .* it is in none"):
+            table.written(self.game)
+        for name in ("a.c", "b.c"):
+            self.write(name, "PORT_REVISION(MADE_UP_REVISION)\n")
+        with self.assertRaisesRegex(ValueError, "it is in a.c, b.c"):
+            table.written(self.game)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs Linux and a C compiler")
+class TestCheck(MadeUpGame):
+    """builds the made-up game with its port: about a minute"""
+
+    def test_a_right_port_and_wrong_ones(self):
+        disc = self.folder / "disc"
+        disc.mkdir()
+        (disc / "track03.iso").write_bytes(bytes(16 * 2048))
+        (disc / "disc.toc").write_text("3 data 45000 16 track03.iso\n")
+        self.run_tool("map", self.boot, "--cache", self.cache)
+        right = PORT.format(self.at[1], self.at[2])
+        work = ("--work", self.folder / "work")
+
+        def outcome(command, text):
+            (self.root / "port/a.c").write_text(text)
+            self.run_tool("table")
+            return self.run_tool(command, self.boot, disc, *work)
+
+        status, said = outcome("check", right)
+        self.assertEqual(status, 0, said)
+        self.assertRegex(said, r"2 routines in C: 2 compared in [\d,]{5,} calls, \d+ of them with an interrupt or timer event")
+        self.assertIn("Never compared: none", said)
+        self.assertIn("enter 4 of the 4 routines the game can reach, 100% of their bytes", said)
+        status, said = outcome("runs", right)
+        self.assertEqual(status, 0, said)
+        self.assertRegex(said, r"short: \d+ frames, all the same\n")
+
+        for old, new, seen in (
+                ("sum += *VIEW(uint32_t, table) + n;", "sum += *VIEW(uint32_t, table) + (n == 99 ? 0 : n);", "result r"),
+                ("*EDIT(uint32_t, table + 4u) = sum;", "if (n != 7) *EDIT(uint32_t, table + 4u) = sum;", "word 8c2000"),
+                ("SPEND(5);", "SPEND(4);", "takes"),
+                ("kr_read32(c, 0xA05F8000u)", "0x17FD11DBu", "accesses to the hardware"),
+                ("b->number = c->r[4];", "b->number = 0;", "store queues")):
+            with self.subTest(new):
+                self.assertIn(old, right)
+                status, said = outcome("check", right.replace(old, new))
+                self.assertEqual(status, 1, said)
+                self.assertIn(seen, said)
+        status, said = outcome("runs", right.replace("(n & 7u) + 1u", "(n & 7u) + (n == 300 ? 2u : 1u)"))
+        self.assertEqual(status, 1, said)
+        self.assertRegex(said, r"different from frame 3")                # 300 is called before the third time 256 divides it
+
+    def test_adding_up_reports(self):
+        log = ("port check total: 8c06b300 lists.c 10 8 1 0 0 24\n"
+               "port check: 8c06b4e0 lists.c, call 3: word 8c001000 is 00000001, ours 00000002\n"
+               "port check total: 8c06b4e0 lists.c 5 5 0 1 0 24\nport check unmarked: 2\n"
+               "port check entered: 8c06b300 8c06b4e0\n")
+        totals, notes, unmarked, entered = check.add_up({"a": log, "b": log})
+        self.assertEqual(totals[0x8C06B300], check.Total("lists.c", 20, 16, 2, 0, 0, 24))
+        self.assertEqual((totals[0x8C06B4E0].wrong, len(notes), unmarked, len(entered)), (2, 2, 4, 2))
+
+
+if __name__ == "__main__":
+    unittest.main()
