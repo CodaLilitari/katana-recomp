@@ -61,9 +61,26 @@ static inline void kr_port_spend(kr_ctx *c, unsigned cycles, uint32_t entry) {
 /* Calls a routine of the game by its address, in C or not. Arguments and results are in `c`. */
 #define CALL(address) kr_port_call(c, (address))
 
+/* FRAME(24) after ENTER takes as much of the game's stack as the game's routine does, until the C function returns. That
+ * matters only if something below it is called whose time depends on where its own stack is, as that of a copy does which
+ * is faster between two aligned places. The reader prints the number. */
+struct kr_port_frame { kr_ctx *c; uint32_t bytes; };
+static inline void kr_port_leave(struct kr_port_frame *f) { f->c->r[15] += f->bytes; }
+#define FRAME(size) \
+    __attribute__((cleanup(kr_port_leave))) struct kr_port_frame kr_frame = {c, (size)}; \
+    c->r[15] -= kr_frame.bytes
+
+/* Room on the game's stack, for what such a routine is given the address of: in WITH_ROOM(at, 12) { ... } `at` is the
+ * address of 12 bytes. They are gone when the braces end, so nothing may jump out of these. */
+#define WITH_ROOM(at, bytes) \
+    for (uint32_t at = (c->r[15] -= ((bytes) + 7u) & ~7u), at##_open = 1; at##_open; \
+         c->r[15] += ((bytes) + 7u) & ~7u, at##_open = 0)
+
 /* PORT(8c123456) { ... } stands at that address in the game. `c` holds the arguments in r4 to r7 and
  * fr4 to fr11, and takes the result in r0 or fr0: the braces hand them to the C function and back.
- * While it runs, no frame can end for a rewind to go back to. That waits until it has returned. */
+ * The registers for products come back as they were: a recompiled caller may count on that, and what
+ * the C calls may not know it. While it runs, no frame can end for a rewind to go back to. That waits
+ * until it has returned. */
 #define PORT(address) \
     void f_##address(kr_ctx *c); \
     void port_##address(kr_ctx *c); \
@@ -73,9 +90,12 @@ static inline void kr_port_spend(kr_ctx *c, unsigned cycles, uint32_t entry) {
             f_##address(c); \
             return; \
         } \
+        uint32_t macl = c->macl, mach = c->mach; \
         kr_port_depth++; \
         port_body_##address(c); \
         kr_port_depth--; \
+        c->macl = macl; \
+        c->mach = mach; \
     } \
     static void port_body_##address(kr_ctx *c)
 

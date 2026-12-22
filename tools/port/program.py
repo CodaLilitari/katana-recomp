@@ -456,6 +456,18 @@ class Program:
             starts |= set(blocks)
 
     @functools.lru_cache(None)
+    def frame(self, routine):
+        """how many bytes of stack it has taken where it calls something, 0 if it calls nothing"""
+        taken = [0]
+
+        def visit(a, to, regs):
+            if a is None and SP in regs:
+                taken.append(STACK - regs[SP])
+
+        self.explore(routine, visit)
+        return max(taken)
+
+    @functools.lru_cache(None)
     def sites(self, routine):
         """{a call or a jump out of the routine, by its delay slot: where it may go, () if that is only known while the
         game runs}"""

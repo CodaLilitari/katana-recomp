@@ -47,6 +47,7 @@ class Game:
     checker: str | None = None                      # C file with what the checker has to know about the game
     cases: Callable[[], dict] = dict                # {name: (cycles, {variable: value})}, the runs a check plays
     frame: int = 0                                  # a routine the game enters about once a frame, for `runs`
+    stack: int = 0x8D000000                         # where the stack begins that the game runs on, for `runs` too
     leftovers: tuple[tuple[int, int], ...] = ()     # main memory that `runs` leaves out: where what the C had in its
                                                     # registers may end up (docs/port.md)
     idle: tuple[tuple[int, str], ...] = ()          # registers a routine reads though nothing comes of it, like the last

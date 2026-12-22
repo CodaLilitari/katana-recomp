@@ -7,7 +7,8 @@
 
 #include "kr/kr.h"
 
-enum { READS_R0 = 1, READS_R1 = 2, READS_FR0 = 4, READS_FR1 = 8, READS_MATRIX = 16 };
+enum { READS_R0 = 1, READS_R1 = 2, READS_FR0 = 4, READS_FR1 = 8, READS_MATRIX = 16, READS_MACL = 32,
+       READS_MACH = 64 };
 
 typedef struct check_routine {
     uint32_t address;

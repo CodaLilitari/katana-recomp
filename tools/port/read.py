@@ -410,7 +410,8 @@ class Reader:
         if read:
             text += " returns " + ", ".join(gives)
         pointed = ", also called through a pointer" if routine in self.flow.pointed_at else ""
-        return f"{text}  // {routine:08X}, {self.program.size(routine)} bytes{pointed}"
+        stack = f", {self.program.frame(routine)} of stack" if self.program.frame(routine) else ""
+        return f"{text}  // {routine:08X}, {self.program.size(routine)} bytes{stack}{pointed}"
 
     def lift(self, routine):
         nexts, _, _ = self.shape(routine)

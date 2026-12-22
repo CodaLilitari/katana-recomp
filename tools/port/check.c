@@ -5,9 +5,9 @@
  * copy of main memory, and the two are compared: every word of every page that either wrote, the
  * operand cache's memory, the store queues, what was sent to the tile accelerator, every access to
  * the hardware in order, the registers a caller may still use, and the cycles taken. Ours never
- * reaches the hardware: it is given what the original was given. Interrupts that came during the
- * original come at the same moments again, as what their handlers wrote. The game goes on from
- * the original's work, so checking does not change a run.
+ * reaches the hardware or the boot ROM: it is given what the original was given. Interrupts that
+ * came during the original come at the same moments again, as what their handlers wrote. The game
+ * goes on from the original's work, so checking does not change a run.
  *
  * Not compared: what is thrown away. That is the stack below its pointer, and what is left in
  * the registers a routine need not keep, unless some caller reads it as a result (flow.py).
@@ -62,10 +62,13 @@ static int same(uint32_t a, uint32_t b) { return a == b || (is_nan(a) && is_nan(
 /* What the original did to it, in order: a read or a write of up to four bytes, or a block of 32 sent
  * to the tile accelerator. */
 static struct access {
+    uint64_t at;
     uint32_t address, value[8], took;
     uint8_t size, write;
 } *accesses;
 static uint32_t access_count, access_room, access_next;
+/* Where our clock was first found to be off, which is worth knowing once that shows */
+static struct { int found; uint32_t access, address; int64_t late; } clock_off;
 
 static void remember(uint32_t address, unsigned size, int write, const uint32_t *value, uint32_t took) {
     if (access_count == access_room) {
@@ -74,7 +77,7 @@ static void remember(uint32_t address, unsigned size, int write, const uint32_t 
         if (!accesses) exit(1);
     }
     struct access *a = &accesses[access_count++];
-    *a = (struct access){.address = address, .took = took, .size = (uint8_t)size, .write = (uint8_t)write};
+    *a = (struct access){.at = kr_cycles - took, .address = address, .took = took, .size = (uint8_t)size, .write = (uint8_t)write};
     memcpy(a->value, value, size > 4 ? size : 4);
 }
 
@@ -83,6 +86,11 @@ static uint32_t repeat(uint32_t address, unsigned size, int write, const uint32_
     static const char *const what[2] = {"read of hardware at", "write to hardware at"};
     const struct access *a = access_next < access_count ? &accesses[access_next] : NULL;
     access_next++;
+    if (a && a->at != kr_cycles && !clock_off.found++) {
+        clock_off.access = access_next - 1;
+        clock_off.address = address;
+        clock_off.late = (int64_t)(kr_cycles - a->at);
+    }
     if (!a || a->address != address || a->size != size || a->write != write) {
         differs(write ? "order of the hardware's writes, at" : "order of the hardware's reads, at", access_next - 1,
                 a ? a->address : 0, address);
@@ -185,11 +193,47 @@ static void compare_words(const char *what, const void *theirs, const void *mine
         if (!same(word_at(theirs, o), word_at(mine, o))) differs(what, o, word_at(theirs, o), word_at(mine, o));
 }
 
+/* ---- the way through the program ---------------------------------------------------------------------- */
+
+/* Which routines were entered since the last event, to show where ours goes another way than the original. The runtime
+ * keeps the last 256. */
+#define TRAIL 160u
+struct trail { uint32_t count, entered[TRAIL]; };
+static uint32_t trail_from;
+
+static void take_trail(struct trail *t) {
+    uint32_t count = kr_trace_pos - trail_from;
+    t->count = count < TRAIL ? count : TRAIL;
+    for (uint32_t i = 0; i < t->count; i++) t->entered[i] = kr_trace_ring[(trail_from + i) & 255u];
+    if (count > 256u) t->count = 0;
+    trail_from = kr_trace_pos;
+}
+
+static void show_way(const char *whose, const struct trail *t, uint32_t from) {
+    fprintf(stderr, "port check:     %s", whose);
+    for (uint32_t i = from; i < from + 8u && i < t->count; i++) fprintf(stderr, " %08x", t->entered[i]);
+    fprintf(stderr, "\n");
+}
+
+static void show_parting(const struct trail *theirs) {
+    struct trail mine;
+    take_trail(&mine);
+    uint32_t same_way = 0;
+    while (same_way < theirs->count && same_way < mine.count && theirs->entered[same_way] == mine.entered[same_way]) same_way++;
+    if (clock_off.found)
+        fprintf(stderr, "port check:     Our clock is %+lld at access %u to the hardware, %08x\n", (long long)clock_off.late,
+                clock_off.access, clock_off.address);
+    if (same_way == theirs->count && same_way == mine.count) return;
+    uint32_t from = same_way > 3 ? same_way - 3 : 0;
+    show_way("The original entered", theirs, from);
+    show_way("Ours entered        ", &mine, from);
+}
+
 /* ---- interrupts ------------------------------------------------------------------------------------- */
 
 /* What came during the original: when it was noticed, when the routine went on, and the words of
  * main memory that the handler changed, or another of the game's tasks that it woke. */
-static struct event { uint64_t from, to; uint32_t first, count; } *events;
+static struct event { uint64_t from, to; uint32_t first, count; struct trail before; } *events;
 static struct change { uint32_t offset, value; } *changes;
 static uint32_t event_count, event_room, event_next, change_count, change_room;
 static uint8_t they_wrote[PAGES];     /* pages the original wrote before the event */
@@ -212,6 +256,20 @@ static void note_changes(void) {
     }
 }
 
+/* Around something that is not the original's own work */
+static void look_away(void) {
+    for (unsigned p = 0; p < PAGES; p++) {
+        they_wrote[p] |= kr_ram_pages[p];
+        if (they_wrote[p]) memcpy(before_event + p * PAGE, kr_ram + p * PAGE, PAGE);
+    }
+    memset(kr_ram_pages, 0, PAGES);
+    where = IN_EVENT;
+}
+static void look_again(void) {
+    where = IN_ORIGINAL;
+    note_changes();
+}
+
 static void original_event(kr_ctx *c, uint32_t pc) {
     if (event_count == event_room) {
         event_room = event_room ? 2 * event_room : 64;
@@ -219,30 +277,33 @@ static void original_event(kr_ctx *c, uint32_t pc) {
         if (!events) exit(1);
     }
     struct event *e = &events[event_count++];
-    *e = (struct event){.from = kr_cycles, .first = change_count};
-    for (unsigned p = 0; p < PAGES; p++) {
-        they_wrote[p] |= kr_ram_pages[p];
-        if (they_wrote[p]) memcpy(before_event + p * PAGE, kr_ram + p * PAGE, PAGE);
-    }
-    memset(kr_ram_pages, 0, PAGES);
-    where = IN_EVENT;
+    e->from = kr_cycles;
+    e->first = change_count;
+    take_trail(&e->before);
+    look_away();
     kr_port_event_at(c, pc);                       /* it comes back, so the original need not unwind */
-    where = IN_ORIGINAL;
-    note_changes();
+    look_again();
     e->count = change_count - e->first;
     e->to = kr_cycles;
+    trail_from = kr_trace_pos;
+}
+
+static void take_changes(uint32_t first, uint32_t count) {
+    for (uint32_t i = first; i < first + count; i++) {
+        memcpy(kr_ram + changes[i].offset, &changes[i].value, 4);
+        kr_ram_pages[changes[i].offset / PAGE] = 1;
+    }
 }
 
 static void our_event(void) {
     const struct event *e = event_next < event_count ? &events[event_next] : NULL;
-    if (!e || kr_cycles != e->from)
+    if (!e || kr_cycles != e->from) {
         differs("moment of an interrupt or timer event", event_next, e ? (uint32_t)e->from : 0, (uint32_t)kr_cycles);
+        if (e && now->wrong == 1) show_parting(&e->before);
+    }
+    trail_from = kr_trace_pos;
     if (e) {
-        for (uint32_t i = 0; i < e->count; i++) {
-            const struct change *w = &changes[e->first + i];
-            memcpy(kr_ram + w->offset, &w->value, 4);
-            kr_ram_pages[w->offset / PAGE] = 1;
-        }
+        take_changes(e->first, e->count);
         kr_cycles += e->to - e->from;
         event_next++;
     }
@@ -256,6 +317,72 @@ void __wrap_kr_event_at(kr_ctx *c, uint32_t pc) {
 }
 
 void __wrap_kr_event(kr_ctx *c) { __wrap_kr_event_at(c, 0); }
+
+/* The console's boot ROM keeps things to itself, such as what the drive is doing. So it is asked only once, and ours is
+ * given the answers: its registers, and what it wrote to main memory. An argument can be the address of something on the
+ * stack. That is not in the same place for both, so it is kept by itself. */
+#define ON_STACK 8u                    /* so many words of it */
+static struct answer {
+    uint32_t target, asked[4], given[4], first, count, put[4][ON_STACK];
+    uint8_t puts[4][ON_STACK];
+    uint64_t took;
+    int known;
+} *answers;
+static uint32_t answer_count, answer_room, answer_next;
+
+static uint32_t on_stack(uint32_t address) {            /* how many of them there are */
+    uint32_t at = address & (RAM_BYTES - 1u);
+    if (!kr_is_ram(address) || at < low || at >= stack) return 0;
+    uint32_t words = (stack - at) / 4u;
+    return words < ON_STACK ? words : ON_STACK;
+}
+
+int __real_kr_hle_call(kr_ctx *c, uint32_t target);
+int __wrap_kr_hle_call(kr_ctx *c, uint32_t target) {
+    if (where == IN_OURS) {
+        const struct answer *a = answer_next < answer_count ? &answers[answer_next] : NULL;
+        answer_next++;
+        int as_asked = a && a->target == target;
+        for (unsigned i = 0; as_asked && i < 4; i++)
+            as_asked = a->asked[i] == c->r[4 + i] || (on_stack(a->asked[i]) && on_stack(c->r[4 + i]));
+        if (!as_asked) {
+            differs("calls of the boot ROM, at", answer_next - 1, a ? a->target : 0, target);
+            return 1;
+        }
+        for (unsigned i = 0; i < 4; i++)
+            for (unsigned w = 0; w < on_stack(c->r[4 + i]); w++)
+                if (a->puts[i][w]) memcpy(kr_ram + (c->r[4 + i] & (RAM_BYTES - 1u)) + 4 * w, &a->put[i][w], 4);
+        memcpy(c->r, a->given, 4 * sizeof c->r[0]);
+        take_changes(a->first, a->count);
+        kr_cycles += a->took;
+        return a->known;
+    }
+    if (where != IN_ORIGINAL) return __real_kr_hle_call(c, target);
+    if (answer_count == answer_room) {
+        answer_room = answer_room ? 2 * answer_room : 64;
+        answers = realloc(answers, answer_room * sizeof *answers);
+        if (!answers) exit(1);
+    }
+    struct answer *a = &answers[answer_count++];
+    *a = (struct answer){.target = target, .first = change_count};
+    memcpy(a->asked, &c->r[4], sizeof a->asked);
+    for (unsigned i = 0; i < 4; i++)
+        memcpy(a->put[i], kr_ram + (a->asked[i] & (RAM_BYTES - 1u)), 4 * on_stack(a->asked[i]));
+    uint64_t start = kr_cycles;
+    look_away();
+    a->known = __real_kr_hle_call(c, target);
+    look_again();
+    for (unsigned i = 0; i < 4; i++)
+        for (unsigned w = 0; w < on_stack(a->asked[i]); w++) {
+            uint32_t v = word_at(kr_ram, (a->asked[i] & (RAM_BYTES - 1u)) + 4 * w);
+            a->puts[i][w] = v != a->put[i][w];
+            a->put[i][w] = v;
+        }
+    a->count = change_count - a->first;
+    a->took = kr_cycles - start;
+    memcpy(a->given, c->r, sizeof a->given);
+    return a->known;
+}
 
 /* ---- one call -------------------------------------------------------------------------------------- */
 
@@ -271,8 +398,8 @@ static void compare_registers(const kr_ctx *c, const kr_ctx *mine) {
     if (c->fpscr != mine->fpscr) differs("fpscr", 0, c->fpscr, mine->fpscr);
     if (c->sr != mine->sr) differs("sr", 0, c->sr, mine->sr);
     if (c->gbr != mine->gbr) differs("gbr", 0, c->gbr, mine->gbr);
-    if (c->macl != mine->macl) differs("macl", 0, c->macl, mine->macl);
-    if (c->mach != mine->mach) differs("mach", 0, c->mach, mine->mach);
+    if (now->reads & READS_MACL && c->macl != mine->macl) differs("macl", 0, c->macl, mine->macl);
+    if (now->reads & READS_MACH && c->mach != mine->mach) differs("mach", 0, c->mach, mine->mach);
     compare_words("the store queues' byte", c->sq, mine->sq, sizeof c->sq);
     if (now->reads & READS_MATRIX) compare_words("the matrix's byte", c->xf, mine->xf, sizeof c->xf);
 }
@@ -289,12 +416,16 @@ static void compare(kr_ctx *c, check_routine *f) {
     memcpy(cache_before, kr_ocram, sizeof kr_ocram);
     memcpy(targets_before, queue_targets(), sizeof targets_before);
     memset(they_wrote, 0, PAGES);
-    access_count = access_next = event_count = event_next = change_count = 0;
+    access_count = access_next = event_count = event_next = change_count = answer_count = answer_next = 0;
+    clock_off.found = 0;
     now = f;
 
     where = IN_ORIGINAL;
+    trail_from = kr_trace_pos;
     f->original(c);
     where = GAME;
+    static struct trail to_the_end;
+    take_trail(&to_the_end);
     for (unsigned p = 0; p < PAGES; p++) they_wrote[p] |= kr_ram_pages[p];
     uint64_t end = kr_cycles, event = kr_next_event;
     uint8_t *real = kr_ram;
@@ -305,6 +436,7 @@ static void compare(kr_ctx *c, check_routine *f) {
     memcpy(queue_targets(), targets_before, sizeof targets_before);
 
     where = IN_OURS;
+    trail_from = kr_trace_pos;
     kr_ram = twin;
     kr_cycles = start;
     kr_next_event = event_count ? events[0].from : UINT64_MAX;
@@ -321,9 +453,11 @@ static void compare(kr_ctx *c, check_routine *f) {
     f->compared++;
     if (event_count) f->interrupted++;
     if (end - start > f->longest) f->longest = end - start;
-    if (end - start != took && f->other_time++ < 2)
+    if (end - start != took && f->other_time++ < 2) {
         fprintf(stderr, "port check: %08x %s, call %lu: takes %llu cycles, ours %llu\n", f->address, f->name, f->calls,
                 (unsigned long long)(end - start), (unsigned long long)took);
+        if (!f->wrong) show_parting(&to_the_end);
+    }
     for (unsigned p = 0; p < PAGES; p++) {
         if (!(kr_ram_pages[p] | they_wrote[p])) continue;
         kr_ram_pages[p] = 1;                       /* whatever differed is copied before the next check */
@@ -338,6 +472,7 @@ static void compare(kr_ctx *c, check_routine *f) {
     compare_registers(c, &mine);
     if (access_next < access_count) differs("number of accesses to the hardware", 0, access_count, access_next);
     if (event_next < event_count) differs("number of interrupts and timer events", 0, event_count, event_next);
+    if (answer_next < answer_count) differs("number of calls of the boot ROM", 0, answer_count, answer_next);
     if (++compared % 200000 == 0) look_for_unmarked();
 }
 

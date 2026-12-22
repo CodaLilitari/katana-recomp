@@ -104,14 +104,21 @@ static void inner(kr_ctx *c) {
     KR_POLL_AT(2, INSIDE);
 inside:
     c->r[0]++;
+    c->macl = c->mach = 0xDEADu;                            /* it multiplies, and nobody looks at that */
 }
 
 void f_8c200100(kr_ctx *c) { (void)c; assert(0); }
 PORT(8c200100) {
     ENTER(0x8c200100u);
+    FRAME(24);                                              /* given back when it returns */
     uint32_t stack = c->r[15];
-    c->r[0] = 0;
-    CALL(GENERATED);
+    assert(stack == 0x8CFF0000u - 24u);
+    WITH_ROOM(at, 12) {
+        assert(at == stack - 16 && c->r[15] == at);
+        *EDIT(uint32_t, at + 8u) = 0;
+        c->r[0] = *VIEW(uint32_t, at + 8u);
+        CALL(GENERATED);
+    }
     assert(c->r[0] == 101 && c->r[15] == stack && !c->resume);
     CALL(0x8C200000u);                                      /* and one in C the same way */
 }
@@ -141,6 +148,8 @@ static uint64_t run(uint32_t routine, uint32_t *result) {
     c.r[5] = 0x8C300FF8u;                                   /* the sum lands on the next page */
     c.r[8] = 0x1234u;
     c.r[15] = 0x8CFF0000u;
+    c.macl = 5;
+    c.mach = 6;
     c.pr = FINISH;
     c.vbr = HANDLER - 0x600u;
     for (uint32_t i = 0; i < 3; i++) kr_write32(&c, c.r[5] + 4u * i, 1u << i);
@@ -150,6 +159,7 @@ static uint64_t run(uint32_t routine, uint32_t *result) {
     kr_call(&c, routine);
     assert(!c.resume && !kr_port_depth && c.r[8] == 0x1234u && c.r[15] == 0x8CFF0000u);
     assert(c.pr == (routine == INNER ? 0 : FINISH));        /* from C nothing unwinds */
+    assert(routine == INNER || (c.macl == 5 && c.mach == 6));
     *result = c.r[0];
     return kr_cycles - start;
 }

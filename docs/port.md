@@ -34,8 +34,12 @@ The recompiled routine stays in the build. It is what a check compares with, and
 | `ENTER(address)` | At the start of a function that stands for one of the game's routines |
 | `SPEND(cycles)` | Where the game's loop jumps back |
 | `CALL(address)` | A routine that is not in C. Its arguments go into `c` first. |
+| `FRAME(bytes)` | After `ENTER`: takes as much stack as the original does, where that [matters](#what-the-c-has-to-respect) |
+| `WITH_ROOM(at, bytes) { ... }` | Room on the game's stack, for such a routine to write to: `at` is its address |
 
 **Time.** The recompiled game counts virtual time: 24 cycles for entering a routine, and for a jump back one for every instruction it goes back over. Interrupts and timers come at those points and nowhere else. If the C spends the same in the same places, a run stays the same to the cycle. The reader prints what a jump costs, as `(+27)`.
+
+**Where the stack is.** It hardly ever matters that a C function does not use the game's stack. But a library may copy something from or to its own stack, and do that faster between two places that are both aligned to eight bytes. Then what is below a C function takes another time than below the original. Demolition's music and movies do that while the game waits for the disc. `FRAME` puts the stack pointer where the original would have it; the reader prints the number, as in `96 bytes, 12 of stack`.
 
 **Interrupts.** One that comes at an `ENTER` or a `SPEND` is taken there. The game's handler runs, and the C goes on. The handler may also wake another of the game's tasks, as Demolition's disc library does: that task then runs on top of the waiting C until it gives the CPU back (`kr_port_event` in `kr_core.c`).
 
@@ -43,7 +47,7 @@ The recompiled routine stays in the build. It is what a check compares with, and
 
 **Floats.** Keep the order of the operations. The SH-4 rounds as the game told it to, Demolition's towards zero, and `a * b * c` in another order gives another number. A float becomes a whole number through `kr_ftrc_f`, which has an answer for every float.
 
-**What may differ** is what nobody can read any more: registers a routine need not keep, and the stack below its pointer. That goes for the matrix in the second bank of floats too. Most routines that load one use it themselves, and the tools know after which ones somebody else does.
+**What may differ** is what nobody can read any more: registers a routine need not keep, and the stack below its pointer. That goes for the matrix in the second bank of floats too. Most routines that load one use it themselves, and the tools know after which ones somebody else does. The registers a product is left in (MACL, MACH) are among those a routine gives back. `PORT` sees to that, since the C may call something that does not.
 
 ## The tools
 
@@ -81,11 +85,16 @@ add_up(r4, r5) returns r0  // 8C01004C, 28 bytes
 - every word of every page that either of them wrote, but for the dead stack, and the operand cache
 - the registers a routine has to keep, its result, the store queues, and the matrix where somebody reads it afterwards
 - everything sent to the tile accelerator, and every other access to the hardware, in order. Ours never reaches the hardware: it is given what the original was given.
+- every call of the boot ROM, with its arguments. The drive's side of it is not in main memory, so it is asked only once, and ours gets the same answers.
 - the cycles taken, and the moments at which interrupts and timer events came. What a handler wrote then is written again at the same moment.
+
+If ours takes other cycles, or an event comes at another moment, `check` prints which routines both entered around the place where their ways part. That is mostly enough to find the mistake.
 
 The game goes on from the original's work, so a mistake cannot spread. A routine that is only ever called from inside others gets a pass of its own.
 
 `runs` is the other half: the C really takes the original's place for a whole run. At every frame it compares a fingerprint of all that the game can still read (`KR_WATCH_HASH` in [headless builds](headless.md#repeat-a-guest-time-checkpoint)), with the same virtual clock. Where two runs part, it plays both again up to that frame and says which addresses differ, and in which registers.
+
+The stack that is in use has a fingerprint of its own. If a frame comes while a routine in C is waiting for one that is not, as when Demolition draws its loading picture, the C has nothing on the stack where the original keeps its registers. `runs` says in how many frames that was so and takes it for equal.
 
 Both of these runs clear the stack a routine has used when it returns. What the C leaves there is not what the recompiled routine leaves, and a later routine can bring it back to light: a name in a buffer of 32 bytes has something behind its end that nobody ever set or reads.
 
@@ -103,6 +112,6 @@ Two players compare their whole memory, the dead stack included, so both have to
 
 ## Tests
 
-- [`tests/test_port.c`](../tests/test_port.c), in `tools/test_runtime.py`: time, interrupts at an entry and in a loop, another task in between, calls from C into code that unwinds, and the pages that get marked
-- [`tests/test_port.py`](../tests/test_port.py): the tools on a made-up game of five routines assembled in the test. On Linux it also builds that game with a port, which has to pass, and then with six mistakes that have to be found.
+- [`tests/test_port.c`](../tests/test_port.c), in `tools/test_runtime.py`: time, interrupts at an entry and in a loop, another task in between, calls from C into code that unwinds, room on the stack, the registers it gives back, and the pages that get marked
+- [`tests/test_port.py`](../tests/test_port.py): the tools on a made-up game of five routines assembled in the test. On Linux it also builds that game with a port, which has to pass, and then with seven mistakes that have to be found. A second one asks the boot ROM about the drive.
 - `tools/test_net.c`: agreeing on the port, with a build from before ports on either side

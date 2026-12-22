@@ -40,7 +40,9 @@ def jsr(n): return 0x400B | n << 8
 def pref(n): return 0x0083 | n << 8
 def low_bits(mask): return 0xC900 | mask                                 # and #imm,R0
 def any_of(mask): return 0xC800 | mask                                   # tst #imm,R0
+def times(n, m): return 0x0007 | n << 8 | m << 4                         # mul.l Rm,Rn
 RTS, NOP, PUSH_PR, POP_PR = 0x000B, 0x0009, 0x4F22, 0x4F26
+PUSH_MACL, POP_MACL, PRODUCT_TO_R0 = 0x4F12, 0x4F16, 0x001A
 
 
 def assemble(at, code):
@@ -135,6 +137,29 @@ PORT({1:08x}) {{
 """
 
 
+DRIVE = 0x8C0000BC                                                       # where the boot ROM has the address of its drive calls
+ASKS = """#include "kr/kr_port.h"
+#include "revision.h"
+PORT_REVISION(MADE_UP_REVISION)
+static uint32_t ask(kr_ctx *c, uint32_t what, uint32_t result, uint32_t function) {{
+    c->r[4] = what;
+    c->r[5] = result;
+    c->r[6] = 0;
+    c->r[7] = function;
+    CALL(*VIEW(uint32_t, 0x8C0000BCu));
+    return c->r[0];
+}}
+PORT({0:08x}) {{
+    ENTER(0x{0:08x}u);
+    uint32_t number = ask(c, 24, 0, 0);
+    WITH_ROOM(result, 16) {{
+        ask(c, number, result, 1);
+        c->r[0] = number + *VIEW(uint32_t, result);
+    }}
+}}
+"""
+
+
 class MadeUpGame(unittest.TestCase):
     routines = main_loop, add_up, send, nothing, never
 
@@ -151,7 +176,7 @@ class MadeUpGame(unittest.TestCase):
             name="MadeUp", root=self.root, script="tools/made_up.py", boot_sha256=hashlib.sha256(image).hexdigest(),
             code=(BASE, BASE + len(image)), table="port.csv", revision=("port/revision.h", "MADE_UP_REVISION"),
             routines="routines.csv", names=("names.csv",), replaced=("others.csv",),
-            cases=lambda: {"short": (2_000_000, {})}, frame=self.at[3] if len(self.at) > 3 else 0)
+            cases=lambda: {"short": (2_000_000, {})}, frame=self.at[3] if len(self.at) > 3 else 0, stack=STACK)
         (self.root / "others.csv").write_text("address,function\n")
         (self.root / "names.csv").write_text(f"# ours\naddress,name\n{self.at[1]:08X},add_up\n{TABLE:08X},the_table\n")
 
@@ -273,6 +298,10 @@ class TestStack(MadeUpGame):
     def test_the_second_call_is_known_too(self):
         self.assertEqual(self.program().calls(self.at[1]), [self.at[2]] * 2)
 
+    def test_how_much_stack_it_takes(self):
+        self.assertEqual([self.program().frame(a) for a in self.at], [0, 8, 0])
+        self.assertIn(" bytes, 8 of stack", self.text(self.at[1]))
+
 
 class TestHelper(MadeUpGame):
     """one of the compiler's own helpers in the library: the code that calls it knows that it leaves r7 alone"""
@@ -285,6 +314,19 @@ class TestHelper(MadeUpGame):
         self.assertEqual((p.lost((self.at[1],)), p.lost((self.at[0],)), p.lost(())), ({0}, program.LOST, program.LOST))
         self.assertEqual(p.calls(self.at[0]), [self.at[1]] * 2)
         self.assertEqual({program.REGISTER[q] for q in flow.Flow(p, self.cache).given(self.at[0])}, {"r4", "r5"})
+
+
+class TestProduct(MadeUpGame):
+    """the register of a product is a result where a caller reads it. Who puts it away and takes it back reads nothing."""
+    routines = (lambda at: [literal(15, STACK), literal(3, at[1]), jsr(3), NOP, PRODUCT_TO_R0, literal(3, at[2]), jsr(3), NOP,
+                            RTS, NOP],
+                lambda at: [times(5, 4), RTS, NOP],
+                lambda at: [PUSH_MACL, times(5, 4), POP_MACL, RTS, NOP])
+
+    def test_where_it_is_read(self):
+        f = flow.Flow(self.program(), self.cache)
+        self.assertEqual((f.results(self.at[1]), f.results(self.at[2])), ({program.MACL}, set()))
+        self.assertEqual({program.REGISTER[q] for q in f.given(self.at[2])}, {"r4", "r5"})
 
 
 class TestTable(MadeUpGame):
@@ -334,23 +376,26 @@ class TestTable(MadeUpGame):
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs Linux and a C compiler")
-class TestCheck(MadeUpGame):
+class Building(MadeUpGame):
+    def setUp(self):
+        super().setUp()
+        self.disc = self.folder / "disc"
+        self.disc.mkdir()
+        (self.disc / "track03.iso").write_bytes(bytes(16 * 2048))
+        (self.disc / "disc.toc").write_text("3 data 45000 16 track03.iso\n")
+        self.run_tool("map", self.boot, "--cache", self.cache)
+
+    def outcome(self, command, text):
+        (self.root / "port/a.c").write_text(text)
+        self.run_tool("table")
+        return self.run_tool(command, self.boot, self.disc, "--work", self.folder / "work")
+
+
+class TestCheck(Building):
     """builds the made-up game with its port: about a minute"""
 
     def test_a_right_port_and_wrong_ones(self):
-        disc = self.folder / "disc"
-        disc.mkdir()
-        (disc / "track03.iso").write_bytes(bytes(16 * 2048))
-        (disc / "disc.toc").write_text("3 data 45000 16 track03.iso\n")
-        self.run_tool("map", self.boot, "--cache", self.cache)
-        right = PORT.format(self.at[1], self.at[2])
-        work = ("--work", self.folder / "work")
-
-        def outcome(command, text):
-            (self.root / "port/a.c").write_text(text)
-            self.run_tool("table")
-            return self.run_tool(command, self.boot, disc, *work)
-
+        right, outcome = PORT.format(self.at[1], self.at[2]), self.outcome
         status, said = outcome("check", right)
         self.assertEqual(status, 0, said)
         self.assertRegex(said, r"2 routines in C: 2 compared in [\d,]{5,} calls, \d+ of them with an interrupt or timer event")
@@ -364,6 +409,8 @@ class TestCheck(MadeUpGame):
                 ("sum += *VIEW(uint32_t, table) + n;", "sum += *VIEW(uint32_t, table) + (n == 99 ? 0 : n);", "result r"),
                 ("*EDIT(uint32_t, table + 4u) = sum;", "if (n != 7) *EDIT(uint32_t, table + 4u) = sum;", "word 8c2000"),
                 ("SPEND(5);", "SPEND(4);", "takes"),
+                ("kr_read32(c, 0xA05F8000u);", f"kr_read32(c, 0xA05F8000u); CALL(0x{self.at[3]:08x}u);",
+                 f"Ours entered         {self.at[2]:08x} {self.at[3]:08x}"),
                 ("kr_read32(c, 0xA05F8000u)", "0x17FD11DBu", "accesses to the hardware"),
                 ("b->number = c->r[4];", "b->number = 0;", "store queues")):
             with self.subTest(new):
@@ -397,6 +444,9 @@ class TestCheck(MadeUpGame):
         self.assertEqual(check.different((one, one), []), [])
         self.assertEqual(check.different((one, two), ["matrix"]), ["fr13", "8c100000-8c100001", "8c200010-8c200011", "sound"])
         self.assertEqual(check.different((one, two), ["8c100000-8c100004"]), ["fr13", "xf2", "8c200010-8c200011", "sound"])
+        three = state("three", words=((0x8D000000 - 32, 1),))           # on the stack that is in use
+        self.assertEqual(check.different((one, three), []), ["8cffffe0-8cffffe1"])
+        self.assertEqual(check.different((one, three), ["stack-8d000000"]), [])
 
     def test_adding_up_reports(self):
         log = ("port check total: 8c06b300 lists.c 10 8 1 0 0 24\n"
@@ -406,6 +456,28 @@ class TestCheck(MadeUpGame):
         totals, notes, unmarked, entered = check.add_up({"a": log, "b": log})
         self.assertEqual(totals[0x8C06B300], check.Total("lists.c", 20, 16, 2, 0, 0, 24))
         self.assertEqual((totals[0x8C06B4E0].wrong, len(notes), unmarked, len(entered)), (2, 2, 4, 2))
+
+
+class TestBootRom(Building):
+    """a routine that has the boot ROM ask the drive something: it is given another number every time"""
+    routines = (lambda at: [literal(15, STACK), imm(8, 0), label("again"), literal(1, at[1]), jsr(1), NOP, literal(2, RESULT),
+                            store(2, 0), literal(1, at[2]), jsr(1), NOP, branch("bra", "again"), add(8, 1)],
+                lambda at: [PUSH_PR, push(8), literal(8, DRIVE), fetch(8, 8), add(15, -16), imm(4, 24), imm(5, 0), imm(6, 0),
+                            jsr(8), imm(7, 0), move(4, 0), push(0), move(5, 15), add(5, 4), imm(6, 0), jsr(8), imm(7, 1), pop(0),
+                            fetch(1, 15), plus(0, 1), add(15, 16), pop(8), POP_PR, RTS, NOP], nothing)
+
+    def test_a_right_port_and_wrong_ones(self):
+        self.game = dataclasses.replace(self.game, frame=self.at[2])
+        right = ASKS.format(self.at[1])
+        status, said = self.outcome("check", right)
+        self.assertEqual(status, 0, said)
+        self.assertRegex(said, r"1 routines? in C: 1 compared in [\d,]{3,} calls")
+        for old, new, seen in (("ask(c, number, result, 1);", "ask(c, number, 0, 1);", "calls of the boot ROM, at"),
+                               ("ask(c, number, result, 1);", "", "number of calls of the boot ROM")):
+            with self.subTest(new):
+                status, said = self.outcome("check", right.replace(old, new))
+                self.assertEqual(status, 1, said)
+                self.assertIn(seen, said)
 
 
 if __name__ == "__main__":

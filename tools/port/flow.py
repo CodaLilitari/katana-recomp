@@ -2,7 +2,8 @@
 
 A compiler for the Dreamcast passes the first arguments in r4 to r7 and fr4 to fr11 and returns a value in r0 or fr0.
 A routine that returns nothing still leaves something there. So what counts as a result is what some caller reads.
-The same goes for the matrix in the second bank of floats: most routines that load one use it themselves.
+The same goes for the matrix in the second bank of floats: most routines that load one use it themselves. And it goes for
+the registers a product is left in: a routine gives those back as it found them, but hardly any caller counts on that.
 
 SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
 """
@@ -17,11 +18,13 @@ import tempfile
 from .program import (FP, GBR, LOST, MACH, MACL, PR, REGISTER, SZ, T, XF, cache_folder, reads_nothing,
                       uses_and_sets)
 
-KEPT = frozenset([*range(8, 16), *range(FP + 12, FP + 16), MACL, MACH])     # and gives these back
+PRODUCT = frozenset([MACL, MACH])
+KEPT = frozenset([*range(8, 16), *range(FP + 12, FP + 16)]) | PRODUCT       # and gives these back
 MATRIX = frozenset(range(XF, XF + 16))
-RESULTS = frozenset([0, 1, FP, FP + 1]) | MATRIX
+RESULTS = frozenset([0, 1, FP, FP + 1]) | MATRIX | PRODUCT
 NEVER_GIVEN = KEPT | {PR, SZ, GBR}
 SWAP = 0xFBFD                                                               # frchg: the float banks change places
+PUTS_AWAY = {0x4F02: MACH, 0x4F12: MACL}                                    # sts.l mach/macl,@-r15: to give it back
 
 
 def other_bank(registers):
@@ -47,7 +50,8 @@ class Flow:
             if word == SWAP:
                 return [("swap", 0)]
             uses, sets = uses_and_sets(word, regs.get(SZ, 0))
-            return [(frozenset(() if reads_nothing(word) else uses), frozenset(sets))]
+            uses = frozenset(() if reads_nothing(word) else uses) - {PUTS_AWAY.get(word)}
+            return [(uses, frozenset(sets))]
 
         found, _ = self.program.explore(routine, visit)
         blocks = {}

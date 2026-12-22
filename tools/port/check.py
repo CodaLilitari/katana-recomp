@@ -25,13 +25,13 @@ import time
 import state_diff
 from . import table
 from .flow import MATRIX, Flow
-from .program import FP, KATANA, Program
+from .program import FP, KATANA, MACH, MACL, Program
 
 HERE = Path(__file__).resolve().parent
 CHD = KATANA / "third_party/libchdr"
 WRAPPED = ("_Exit", "kr_read8_slow", "kr_read16_slow", "kr_read32_slow", "kr_write8_slow", "kr_write16_slow",
-           "kr_write32_slow", "kr_ta_write", "kr_event_at", "kr_event")
-READS = {0: 1, 1: 2, FP: 4, FP + 1: 8, **{q: 16 for q in MATRIX}}       # as check.h has them
+           "kr_write32_slow", "kr_ta_write", "kr_event_at", "kr_event", "kr_hle_call")
+READS = {0: 1, 1: 2, FP: 4, FP + 1: 8, **{q: 16 for q in MATRIX}, MACL: 32, MACH: 64}       # as check.h has them
 DEAD_STACK = 0x8000                                                     # as kr_state.h has it: below the stack pointer
 
 
@@ -224,8 +224,8 @@ def different(files, without):
             found += [register for register, before, after in words if before != after and register in keeps]
         elif name == "ram":
             top = (struct.unpack_from("<I", a["cpu"][1], 60)[0] & 0xFFFFFF) or 1 << 24
-            hidden = [(top - DEAD_STACK, top)]
-            hidden += [tuple(int(end, 16) & 0xFFFFFF for end in w.split("-")) for w in without if w != "matrix"]
+            ends = [w.replace("stack", f"{top:x}").split("-") for w in without if w != "matrix"]
+            hidden = [(top - DEAD_STACK, top)] + [(int(low, 16) & 0xFFFFFF, (int(high, 16) - 1 & 0xFFFFFF) + 1) for low, high in ends]
             for low, high in hidden:
                 x = x[:low] + y[low:high] + x[high:]
             found += [f"{0x8C000000 + low:08x}-{0x8C000000 + high:08x}" for low, high, _ in state_diff.runs(x, y)]
@@ -238,7 +238,7 @@ def check_runs(game, runner, args, cases, flow):
     prints = args.work / "fingerprints"
     prints.mkdir(exist_ok=True)
     fine = True
-    without = [f"{low:08x}-{high:08x}" for low, high in game.leftovers]
+    without = [f"{low:08x}-{high:08x}" for low, high in game.leftovers] + [f"stack-{game.stack:08x}"]
     if not flow.wanted(game.frame, flow.results(game.frame))[0][game.frame] & MATRIX:
         without.append("matrix")
 
@@ -249,8 +249,7 @@ def check_runs(game, runner, args, cases, flow):
             file = prints / f"{case}-{how}.txt"
             settings = {"PORT_CHECK": how, "PORT_CHECK_ONLY": args.only}
             settings.update(KR_WATCH=f"{game.frame:08x}", KR_WATCH_HASH=f"{game.frame:08x}:{file}")
-            if without:
-                settings["KR_WATCH_HASH_WITHOUT"] = ",".join(without)
+            settings["KR_WATCH_HASH_WITHOUT"] = ",".join(without)
             if stop:
                 file = file.with_suffix(".state")
                 settings["KR_WATCH_HASH_SAVE"] = f"{stop}:{file}"
@@ -261,13 +260,14 @@ def check_runs(game, runner, args, cases, flow):
 
     for case in cases:
         files, logs = both(case)
-        lines = [file.read_text().splitlines() for file in files]
-        first = next((i for i, (x, y) in enumerate(zip(*lines)) if x != y), None)
+        lines = [[line.rpartition(" ") for line in file.read_text().splitlines()] for file in files]
+        first = next((i for i, (x, y) in enumerate(zip(*lines)) if x[0] != y[0]), None)
+        stacks = sum(x[2] != y[2] for x, y in zip(*lines))
         if first is None and len(lines[0]) != len(lines[1]):
             first = min(map(len, lines))
         same_picture = drawn(logs[0]) == drawn(logs[1])
         fine = fine and first is None and same_picture
-        text = "all the same"
+        text = "all the same" + (f", but for the stack in {stacks:,} of them" if stacks else "")
         if first is not None:
             text = f"different from frame {first + 1}"
             if first < min(map(len, lines)):
