@@ -138,6 +138,8 @@ These go through `SDL_PushEvent` and SDL's virtual joystick, so they take the sa
 
 With `KR_PLAY_INPUT` set, gamepads count while the window is not in front. SDL otherwise drops a gamepad's moves away from where it first saw each stick while the window does not have the keyboard, and takes the first value it sees for that centre, so a pad plugged in and pushed in the same frame keeps the push as its centre. On Windows on 15 December 2026, a run started by a script behind another window took a staged stick to the right and never brought it back; a window on Linux under Xvfb had the keyboard and showed nothing wrong. Without staged input SDL's rule stands, as a player expects: a gamepad steers nothing while the window is in the background, except back to the centre.
 
+Nor does a staged key come up because the window really loses the keyboard; only `f-` does that. Otherwise the player lets go of every key then, since no key-up comes for one let go elsewhere. On 22 December 2026 a key that a script held in a menu came up two frames early on a PC somebody was using, most likely for that reason, and 373 frames differed from the same run on Linux. With the key let go two frames early there too, all of them were the same.
+
 ## Not done yet
 
 - **Two people on one keyboard.** The keyboard plays one port; giving some of its keys to another player needs bindings per port.

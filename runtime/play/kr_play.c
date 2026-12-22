@@ -1004,6 +1004,7 @@ static void play_staged(void) {
             e.wheel.y = (float)atof(what + 1);
         } else if (!strcmp(what, "f-")) {
             e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+            e.window.data1 = 1;                 /* the script's; the window's own says 0 */
         } else if (!strcmp(op, "p+") && !*joystick) {
             SDL_VirtualJoystickDesc desc;
             SDL_INIT_INTERFACE(&desc);
@@ -1417,7 +1418,9 @@ static void read_input(void) {
                 kr_input_mouse_wheel(e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y);
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
-            kr_input_release_all();                   /* no key-up comes for a key let go elsewhere */
+            /* No key-up comes for a key let go elsewhere. A staged run loses the keyboard only
+             * where its script says so, whatever somebody does with the windows meanwhile. */
+            if (!staged || e.window.data1) kr_input_release_all();
             break;
         case SDL_EVENT_GAMEPAD_ADDED:
             add_pad(e.gdevice.which);
@@ -2100,6 +2103,23 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
     return 1;
 }
 
+/* Full speed, whether this window is in front or not. Windows may run a program behind another
+ * one more slowly, on a processor with two kinds of core on the slower ones, and let its waits
+ * grow to 15.6 ms; but a match goes on behind another window, and the others wait for it
+ * (docs/speed.md#two-kinds-of-core). A Windows too old for this says no, and nothing is lost. */
+static void full_speed(void) {
+#ifdef _WIN32
+    typedef void *(__stdcall *this_process)(void);
+    typedef int(__stdcall *set_information)(void *process, int which, void *state, unsigned long size);
+    SDL_SharedObject *kernel = SDL_LoadObject("kernel32.dll");
+    this_process self = kernel ? (this_process)SDL_LoadFunction(kernel, "GetCurrentProcess") : NULL;
+    set_information set = kernel ? (set_information)SDL_LoadFunction(kernel, "SetProcessInformation") : NULL;
+    /* ProcessPowerThrottling: version 1, about the speed (1) and the timers (4), both never held back */
+    unsigned long state[3] = {1, 1 | 4, 0};
+    if (self && set) set(self(), 4, state, sizeof state);
+#endif
+}
+
 /* stderr to a file, in player mode, where the program may have no console. */
 static void log_to(const char *path) {
     SDL_IOStream *probe = SDL_IOFromFile(path, "w");     /* if it cannot be written, keep stderr */
@@ -2324,6 +2344,7 @@ int main(int argc, char **argv) {
         tell("SDL cannot start: %s", SDL_GetError());
         return 1;
     }
+    full_speed();
     if (player_mode) {                   /* the disc and its boot file first: nothing to show without them */
         static char found[2400];
         if (!disc || !*disc) {

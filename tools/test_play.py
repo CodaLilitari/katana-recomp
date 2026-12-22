@@ -94,6 +94,38 @@ PORT_LINE = re.compile(r"katana-recomp: input: frame (\d+) port ([B-D]) buttons 
                        r"([0-9A-F]{2}) triggers ([0-9A-F]{2}) ([0-9A-F]{2})( fast)?$", re.M)
 
 
+# Runs a command, and meanwhile gives each window of the X display the keyboard and takes it away again.
+TAKE_THE_KEYBOARD = """
+import ctypes as c, subprocess, sys, time
+player, x = subprocess.Popen(sys.argv[1:]), c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype, x.XDefaultRootWindow.restype = c.c_void_p, c.c_ulong
+display = c.c_void_p(x.XOpenDisplay(None))
+root, count, windows = c.c_ulong(x.XDefaultRootWindow(display)), c.c_uint(), c.POINTER(c.c_ulong)()
+go_on = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p)(lambda *_: 0)      # some windows cannot have it
+x.XSetErrorHandler(go_on)
+while player.poll() is None:
+    x.XQueryTree(display, root, c.byref(c.c_ulong()), c.byref(c.c_ulong()), c.byref(windows), c.byref(count))
+    for some in ([windows[i] for i in range(count.value)], [0]):
+        for window in some:
+            x.XSetInputFocus(display, c.c_ulong(window), 2, c.c_ulong(0))
+        x.XSync(display, 0)
+        time.sleep(0.4)
+sys.exit(player.returncode)
+"""
+
+
+def check_focus(run, exe, boot, tmp, env):
+    """A staged key stays down while the window loses the keyboard; only f- lets go of it. On a display of the test's own (xvfb-run)."""
+    if not run:
+        return None
+    result = subprocess.run([*run, sys.executable, "-c", TAKE_THE_KEYBOARD, exe, boot, "--scale", "1", "--mute", "--frames", "180"],
+                            cwd=tmp, env={**env, "KR_LOG_INPUT": "1", "KR_PLAY_INPUT": "5:+W,150:f-"}, capture_output=True, text=True, timeout=120)
+    log = result.stdout + result.stderr
+    got = [(int(m[1]), int(m[2], 16)) for m in INPUT_LINE.finditer(log)]
+    if result.returncode or got != [(5, 0x0010), (150, 0)]:
+        return f"a staged key and the window's focus: status {result.returncode}, {got}\n{log}"
+
+
 def check_input(run, exe, boot, tmp, env):
     """Run the play build with staged input. Returns what is wrong, or None."""
     for name, bindings, staged, expected, expected_ports in INPUT_RUNS:
@@ -719,7 +751,7 @@ def main(argv=None):
         if args.keep:
             shutil.copy2(frame, args.keep / "frame.ppm")
         wrong_textures = check_textures(wrapper, exe, boot, tmp, env, frame)
-        wrong_input = check_input(wrapper, exe, boot, tmp, env)
+        wrong_input = check_input(wrapper, exe, boot, tmp, env) or check_focus(wrapper, exe, boot, tmp, env)
         wrong_states = check_states(wrapper, exe, boot, tmp, env)
         wrong_read_back = check_read_back(wrapper, exe, boot, tmp, env)
         wrong_pace = check_pace(wrapper, exe, boot, tmp, env)

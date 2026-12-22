@@ -51,3 +51,25 @@ On paper, 1,200 frames with both players steering all the time, 2.4 ms for a fra
 | 100 to 130 ms, three frames of delay | now | 54 | 2 | 56 ms | 23 ms |
 
 A frame of input delay is a frame less to play again after every reading, for 16.7 ms between a press and the game. On a PC half as quick (4 ms a frame) it is what makes the 60 to 70 ms line smooth: 245 late pictures with two frames of delay, 27 with three.
+
+**On the PC, 22 December 2026.** Both players in windows on that one PC, from power-on into the arena: 4,900 frames at 60 a second, both steering all the time for the last 1,200. The host's number, then the guest's:
+
+| Line, each way | Rules | Pictures more than 4 ms late | By more than half a frame | Time lost | The sound broke off |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 30 to 35 ms | now | 14, 14 | 7, 7 | 87, 71 ms | 1, 1 times |
+| 60 to 70 ms | now | 67, 38 | 29, 19 | 503, 277 ms | 5, 4 |
+| 100 to 130 ms | before | 479, 465 | 412, 389 | 1,581, 1,387 ms | 23, 20 |
+| | now | 327, 294 | 89, 97 | 1,096, 1,002 ms | 15, 14 |
+| 100 to 130 ms, three frames of delay | now | 60, 77 | 12, 15 | 201, 136 ms | 2, 2 |
+
+- **Two games on one PC cost each other time.** A frame played again took 2.4 to 2.8 ms there, and 1.8 ms with one game running. On the longest line 2.4 ms leave 275 pictures late on paper and 2.8 ms 487, about what came out; 1.8 ms leave 10. A match between two PCs should be nearer to that. Nobody has played one yet.
+- **A PC is less even than paper.** About 14 pictures of each run are the game loading, as on the shortest line. On the middle one that leaves 53 and 24 late where the model has 3.
+- **One frame more of delay** leaves a fifth to a quarter of the late pictures on the longest line.
+- **One pair is missing from the table.** By the rules before, the 60 to 70 ms line had 878 and 803 late pictures and lost 11.5 and 8.6 seconds. The evening before it had lost 0.3 to 0.5 seconds with the same rules, so something else kept the PC busy in that minute.
+- **Alone, going back after every frame** (`--rollback-check`), 5 of 599 pictures came late with 5 frames played again each time, and 85 with 8.
+
+### Two kinds of core
+
+That PC's processor has fast cores and slow ones. Alone in the arena, with five frames played again after each, a frame took 1.68 ms on the fast ones only, 2.44 ms on the slow ones only, and 1.92 and 1.86 ms where Windows put it, first and last of five runs. With Windows told not to hold the program back (`SetProcessInformation`, `ProcessPowerThrottling`) it took 1.73 ms.
+
+On Windows the player now asks for that itself as it starts. It counts most when the window is covered or not in front: Windows may then also let a program's waits grow from 1 ms to 15.6 ms, and in a match the others would feel it. The measurement gave the same order from outside the program; the player's own call has not been timed yet.
