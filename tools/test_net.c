@@ -1,4 +1,4 @@
-/* Test feature negotiation with real UDP peers on loopback. No SDL or disc.
+/* Test feature negotiation and time keeping with real UDP peers on loopback. No SDL or disc.
  * From the Katana root (add -lws2_32 on Windows):
  *   cc -std=c11 -Wall -Wextra -Werror tools/test_net.c runtime/play/kr_net.c -o /tmp/test-net
  *   timeout 10s /tmp/test-net
@@ -127,6 +127,39 @@ static void routed(unsigned players, int unsupported) {
     closesocket(s);
 }
 
+/* One machine goes on to frame 30, the other stops at 10. Each knows how far apart they are: the
+ * first is ahead, by less and less as the time goes on that the other's readings do not show,
+ * and the other is behind. A line of 5 ms each way (KR_NET_LAG), or there would be none to measure. */
+static void keeping_time(void) {
+#ifdef _WIN32
+    CHECK(!_putenv("KR_NET_LAG=5"));
+#else
+    CHECK(!setenv("KR_NET_LAG", "5", 1));
+#endif
+    kr_net *p[2] = {peer(2, 0, 0)};
+    p[1] = peer(2, kr_net_listening(p[0]), 0);
+    for (unsigned i = 0; i < 1000 && !(kr_net_ready(p[0]) && kr_net_ready(p[1])); i++)
+        CHECK(kr_net_poll(p[0], 1) && kr_net_poll(p[1], 1));
+    CHECK(kr_net_ready(p[0]) && kr_net_ready(p[1]));
+    CHECK(kr_net_ahead(p[0], 1) == 0 && kr_net_ahead(p[1], 1) == 0);    /* nothing known yet */
+    const kr_net_pad pad = {0, 128, 128, 0, 0};
+    for (uint64_t frame = 1; frame <= 30; frame++) {
+        kr_net_local(p[0], frame + kr_net_delay(p[0]), &pad);
+        if (frame <= 10) kr_net_local(p[1], frame + kr_net_delay(p[1]), &pad);
+        for (unsigned i = 0; i < 4; i++) CHECK(kr_net_poll(p[0], 1) && kr_net_poll(p[1], 1));
+    }
+    for (unsigned i = 0; i < 1000 && !(kr_net_known(p[1], 0) == 32 && kr_net_known(p[0], 1) == 12 && kr_net_rtt(p[0]) &&
+                                       kr_net_rtt(p[1])); i++)
+        CHECK(kr_net_poll(p[0], 1) && kr_net_poll(p[1], 1));
+    double first = kr_net_ahead(p[0], 30), second = kr_net_ahead(p[1], 10);
+    unsigned line = kr_net_rtt(p[0]);
+    CHECK(line >= 10 && line < 1000);
+    CHECK(first < 20 - line / 2 * 0.06 + 0.001 && second <= -20 - kr_net_rtt(p[1]) / 2 * 0.06 + 0.001);
+    CHECK(kr_net_ahead(p[0], 40) - first > 9 && kr_net_ahead(p[0], 40) - first < 10.001);
+    kr_net_close(p[0]);
+    kr_net_close(p[1]);
+}
+
 int main(void) {
     session(2, 0, 0, 0);
     session(2, 1, 0, 0);
@@ -139,5 +172,7 @@ int main(void) {
     routed(2, 1);
     routed(3, 1);
     puts("Loopback feature negotiation passed");
+    keeping_time();
+    puts("Loopback time keeping passed");
     return 0;
 }

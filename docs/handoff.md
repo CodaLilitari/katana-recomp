@@ -8,6 +8,15 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
+**Online play is steadier, and the controls are fresher alone (Red, 22 December).** The player's timing has its own file now, [`kr_pace.h`](../runtime/play/kr_pace.h), with a test on a made-up clock. With rollback a machine goes back once for each picture instead of for every reading, makes up for late frames, keeps time by an average and shows pictures on an even beat ([online.md](online.md#rollback)); what made it stall, and what the rules do on paper, is in [speed.md](speed.md#a-smooth-line). Nothing the game sees changed, so it plays older versions. For whoever works here next:
+
+- **`tools/model_rollback.py`** plays two machines on a made-up clock. Try a rule there before building it.
+- **`KR_PLAY_SLOW=MS`** makes a machine that much slower a frame, as `KR_NET_LAG` makes a line long.
+- **Alone, the controls are read after the frame's wait** ([input.md](input.md#a-bindings-file)), some 14 ms fresher on a quick PC. Online they are read before it, as they were, and sent at once.
+- **On Windows `kr_net.c` keeps time by the performance counter.** `GetTickCount64` moves every 10 to 16 ms, about a frame.
+- **A state saved by a run without sound** can be loaded with sound: the player no longer hands over minutes of sound that were never mixed.
+- **Next here:** an input delay that suits itself to the line. Each player's delay is their own: a reading says which frame it is for, so a machine can give one twice to raise its delay, or leave one out to lower it, and the packets stay as they are.
+
 **A frame costs half of what it did (Red, 21 December, late).** OpenDemolition's rollback was tried on Andrei's PC for the first time, at full speed. Matches with button presses were smooth. Then both players steered with a stick all the time: nearly every frame rolled back, three to five frames were played again each time, and at 100 to 130 ms each way the match ran a sixth slow, on a fast PC. Only a quarter of a frame's cost was the game's own code. [speed.md](speed.md) says where the rest went and what was done; nothing a game can see changed, and all 21 of Demolition's reference cases give the same report byte for byte. For whoever works here next:
 
 - **`--rollback-check FRAMES`** ([online.md](online.md#is-this-pc-quick-enough)) goes back that many frames after every frame, alone and offline. It times rollback on any PC, and it finds native code that keeps something outside its save state. OpenMKGold's native code has not been through it.

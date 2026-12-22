@@ -31,3 +31,23 @@ Demolition, one player driving in the Desert arena, in the cloud workspace (Xeon
 - Generated code asks at each floating-point instruction whether it is single or double precision. With all 7,678 of those questions simply taken out, the game's frames were 2% faster at most, so settling the mode ahead of time would not repay the work.
 
 What is left is mostly the game's own code, whose registers live in memory (`kr_ctx`). Keeping them in local variables between calls would be the next big step, and a much bigger one.
+
+## A smooth line
+
+Cheaper frames were not the whole of it. On Andrei's PC (i9-12900K, RTX 5070 Ti) a frame played again went from 2.8 to 3.3 ms before to 2.0 to 2.7 ms after, less than the half it was here, and a match with both players steering all the time still stalled for up to 58 ms at 100 to 130 ms each way. Nine frames, the most the window allows, should have taken 25.
+
+[`tools/model_rollback.py`](../tools/model_rollback.py) showed why. It plays two machines by the player's rules on a made-up clock, with what a frame was measured to cost, and came out with late frames, rollbacks and stalls close to the PC's. While frames were played again the next reading came, showed another guess to be wrong, and the machine went back again at once, before it had shown anything. The rules that follow from it were tried there first and are described with [rollback](online.md#rollback): back once for each picture, late frames made up for, time kept by an average, and pictures on an even beat.
+
+On paper, 1,200 frames with both players steering all the time, 2.4 ms for a frame played again and two frames of input delay:
+
+| Line, each way | Rules | Pictures more than 4 ms late | By more than half a frame | Time lost | Longest stall |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 30 to 35 ms | before | 252 | 28 | 0 ms | 13 ms |
+| | now | 0.5 | 0.1 | 0 ms | 11 ms |
+| 60 to 70 ms | before | 478 | 209 | 40 ms | 63 ms |
+| | now | 1.0 | 0.5 | 9 ms | 18 ms |
+| 100 to 130 ms | before | 461 | 448 | 2,978 ms | 80 ms |
+| | now | 275 | 7 | 456 ms | 24 ms |
+| 100 to 130 ms, three frames of delay | now | 54 | 2 | 56 ms | 23 ms |
+
+A frame of input delay is a frame less to play again after every reading, for 16.7 ms between a press and the game. On a PC half as quick (4 ms a frame) it is what makes the 60 to 70 ms line smooth: 245 late pictures with two frames of delay, 27 with three.

@@ -54,6 +54,7 @@ Keys are named by where they are on a US keyboard, so `key:W` is the same physic
 - **A pad's stick has a round dead zone**, `pad-deadzone` of its travel (0.15 unless set), and the rest of the travel is stretched over the whole range. So a worn stick rests at rest and full push is still full.
 - **A wheel notch is a press three frames long**, with two frames up before the next, so a game sees each notch as its own press. At most eight wait their turn.
 - **A press shorter than a frame still counts.** The game reads its controller once a frame. A key, mouse button or gamepad button that went down and came up again between two readings shows as pressed for one frame instead of not at all.
+- **Read at the last moment.** Alone, the controls are read after the frame's wait, right before the game asks for them. Until 22 December 2026 they were read before it, and on a quick PC, which waits most of a frame, that made every press some 14 ms older than it had to be. Online they are still read before the wait and sent at once, because the reading has a line to travel. Every run says at its end [how old they were](play.md#how-a-run-went).
 - **Losing the keyboard lets go of everything.** When the window stops being the one typed into, every key and mouse button counts as released, because no key-up arrives for a key let go somewhere else.
 
 ## The mouse

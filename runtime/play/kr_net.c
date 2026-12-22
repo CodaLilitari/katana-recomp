@@ -16,7 +16,7 @@
  */
 #ifdef _WIN32
 #ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600              /* GetTickCount64 */
+#define _WIN32_WINNT 0x0600
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -118,7 +118,13 @@ static const kr_net_pad neutral = {0, 0x80u, 0x80u, 0, 0};
 
 static uint64_t now_ms(void) {
 #ifdef _WIN32
-    return (uint64_t)GetTickCount64();
+    /* Not GetTickCount64, which moves only every 10 to 16 ms: a whole frame. */
+    static LARGE_INTEGER a_second;
+    LARGE_INTEGER now;
+    if (!a_second.QuadPart) QueryPerformanceFrequency(&a_second);
+    QueryPerformanceCounter(&now);
+    return (uint64_t)(now.QuadPart / a_second.QuadPart) * 1000u +
+           (uint64_t)(now.QuadPart % a_second.QuadPart) * 1000u / (uint64_t)a_second.QuadPart;
 #else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -457,12 +463,13 @@ double kr_net_ahead(const kr_net *n, uint64_t frame) {
     if (!n->ready || !n->rtt) return 0;
     uint64_t now = now_ms();
     double ahead = 0;
+    int seen = 0;
     for (unsigned p = 0; p < n->players; p++) {
         if (p == n->port || n->known[p] <= n->delay) continue;
         /* Its newest reading was given at its frame known - delay, half the line ago, and it
          * has gone on since at 60 frames a second. */
         double there = (double)(n->known[p] - n->delay) + ((double)n->rtt / 2.0 + (double)(now - n->newest_at[p])) * 0.06;
-        if ((double)frame - there > ahead) ahead = (double)frame - there;
+        if (!seen++ || (double)frame - there > ahead) ahead = (double)frame - there;
     }
     return ahead;
 }

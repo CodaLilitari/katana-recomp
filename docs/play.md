@@ -45,7 +45,7 @@ That is the built-in table. `--bindings FILE` changes it and can give the mouse 
 
 ### Save states
 
-F5 saves the whole machine in `states/quick.state` and F9 loads it back, each at the next [safe point](state.md#safe-points), which comes after every vertical blank: the game goes on from exactly where it was, sound and picture included. `--states FOLDER` keeps the file somewhere else. `--load-state FILE` starts from a snapshot, and `--save-state N:FILE` writes one at the Nth frame's safe point; `KR_STATE_HASHES=FILE` writes each safe point's fingerprints as the [headless runner](state.md#the-headless-runner) does. A snapshot belongs to one build: another build, or the same one with other options, refuses it and says so. Memory units are not part of it, as a real one would not be. [state.md](state.md#the-play-build) has what the front end adds and how it is checked.
+F5 saves the whole machine in `states/quick.state` and F9 loads it back, each at the next [safe point](state.md#safe-points), which comes after every vertical blank: the game goes on from exactly where it was, sound and picture included. `--states FOLDER` keeps the file somewhere else. `--load-state FILE` starts from a snapshot, and `--save-state N:FILE` writes one at the Nth frame's safe point; `KR_STATE_HASHES=FILE` writes each safe point's fingerprints as the [headless runner](state.md#the-headless-runner) does. A snapshot belongs to one build: another build, or the same one with other options, refuses it and says so. Memory units are not part of it, as a real one would not be. One saved by a run without sound (`--mute`, `--unthrottled`) can be loaded with sound: the mixer makes up for what it did not mix, unheard, within the frame that loads it. [state.md](state.md#the-play-build) has what the front end adds and how it is checked.
 
 ## Player mode
 
@@ -82,14 +82,14 @@ A front end attaches a [`kr_host`](../runtime/src/kr_host.h) before calling the 
 
 | Hook | When | What the play front end does |
 | --- | --- | --- |
-| `vblank` | every vertical blank, before the controller is read | reads host input, shows the frame, waits for the next 1/60 s |
+| `vblank` | every vertical blank, before the controller is read | shows the frame, waits for the next 1/60 s, reads host input (online it reads and sends it first) |
 | `ta_begin`, `ta_parameter` | tile accelerator initialised or continued; each completed parameter | records the scene ([kr_scene.c](../runtime/src/kr_scene.c)) |
 | `pvr_write` | writes to `PT_ALPHA_REF` and `HALF_OFFSET` | tells a written zero from the reset value |
 | `render` | a write to `STARTRENDER` | draws the recorded scene on the GPU |
 
 With no host attached every hook is skipped, so headless runs behave exactly as before. A host must not change anything the game can observe except through the controller ([kr_maple.h](../runtime/include/kr/kr_maple.h)), which is sampled once per vertical blank. A run therefore stays a pure function of the disc and the per-frame input, which is what save states and online play will rely on. `KR_MAPLE_SCRIPT` ([maple.md](maple.md)) still works and is combined with live input.
 
-**Pacing.** The virtual clock is exactly 60 frames per second of 3,333,333 cycles. The front end sleeps at each vertical blank until the next 1/60 s of host time. More than a quarter of a second late, it starts again from "now" instead of racing to catch up. Demolition's logic runs about ten times faster than real time on one modest core, so there is plenty of room.
+**Pacing.** The virtual clock is exactly 60 frames per second of 3,333,333 cycles. The front end sleeps at each vertical blank until the next 1/60 s of host time ([`kr_pace.h`](../runtime/play/kr_pace.h)). More than 4 ms late, it starts again from "now" instead of racing to catch up; online with rollback [the rules differ](online.md#rollback). Demolition's logic runs about ten times faster than real time on one modest core, so there is plenty of room.
 
 ## The GPU renderer
 
@@ -162,7 +162,15 @@ Replacing a texture changes only what is drawn: the game runs the same, frame fo
 
 On 15 December 2026 Demolition's play build with every native library ran the `steer` script into the Desert level at `--scale 1` under Xvfb: 306 textures written over 4,400 frames, 3.2 MB. With a three-image pack (the sky as a grey 2,048 × 2,048 image with a grid painted on it, and both palettes of the gauge with their colours turned round, at four times the size), request 3,500 showed all three, and the run's frame, request and decode counts were the ones without the pack. The same two runs on Windows (a MinGW build, NVIDIA RTX 5070 Ti) wrote 350 textures too: 348 were the same files as Linux's, byte for byte, and the other two were the frame the game had read back, split in two, as drawn by a different GPU. The pack's frame at request 3,500 was within 8/255 of Linux's in every pixel (largest difference 6).
 
-**Is this PC quick enough?** A run that is held to 60 frames a second (no `--unthrottled`) says at its end how many frames came more than 4 ms late, by how much the latest, and how much time was lost in all; a long load, a dragged window or a display slower than 60 Hz shows here too. After a match with rollback there is also [how long catching up took](online.md#rollback), and [`--rollback-check`](online.md#is-this-pc-quick-enough) asks that of a PC without a match. Player mode writes both to `last-run.log`.
+## How a run went
+
+A run that is held to 60 frames a second (no `--unthrottled`) says at its end how evenly its pictures came:
+
+```text
+katana-recomp: held to 60 frames a second: 3 of 4899 frames came more than 4 ms late, 1 of them by more than half a frame, the latest by 9.8 ms, 12 ms lost in all; the controls read 0.0 ms before the game had them
+```
+
+A frame is late when its picture comes that much more than 1/60 s after the one before. A long load, a dragged window or a display slower than 60 Hz shows here too. Time lost is how much longer the run took than its frames should have. The last number is [the age of a reading of the controls](input.md#a-bindings-file) when the game gets it. After a match with rollback there is also [how long catching up took](online.md#rollback), and [`--rollback-check`](online.md#is-this-pc-quick-enough) asks that of a PC without a match. Player mode writes all of it to `last-run.log`.
 
 ## Checking it
 
@@ -170,7 +178,7 @@ On 15 December 2026 Demolition's play build with every native library ran the `s
 
 `python -B tools/test_upscale_pack.py` checks the [upscale tool](#upscaling-a-dump-with-a-model) with small models it makes itself, so it needs no download: a network whose last layer is zero must enlarge each texture texel for texel where it can be seen, and one with random weights must give a repeating texture edges that meet (the middle of nine copies of it), the same result in pieces as whole, each axis framed as the list says, and cut-outs only 0 or 255; one-colour and invisible textures are left out, a second run makes nothing, a model failing in bf16 falls back to fp32, and a `.pth` holding code is refused without running it. It exits with status 77 without torch, spandrel, numpy or Pillow.
 
-It then checks [save states](#save-states): in one run F9 with nothing saved, a state written at the tenth safe point, F5 at frame 20 and F9 at frame 30; in a second process the tenth safe point's state loaded at its start; and a state cut short refused. Every safe point that comes twice, in either run, has the same fingerprints both times.
+It then checks [save states](#save-states): in one run F9 with nothing saved, a state written at the tenth safe point, F5 at frame 20 and F9 at frame 30; in a second process the tenth safe point's state loaded at its start; a state saved two seconds in by a run without sound, loaded with sound and none of the two seconds heard; and a state cut short refused. Every safe point that comes twice, in either run, has the same fingerprints both times.
 
 Last it has the scene read its frame back, at `--scale 1` and `--scale 3`, and finds exactly the CPU preview in video memory both times ([state.md](state.md#checks)), and plays it [online](online.md#checks) between two processes on this machine.
 
@@ -188,7 +196,7 @@ The game and the device run on different clocks, so a cushion is kept between th
 - **Once a frame the stream's speed is nudged**, in proportion to how far the smoothed queue is from that target and never by more than 1%. That absorbs the difference between the two clocks, and a display a little off 60 Hz.
 - **A stream that has run dry** (the first sound, or the game stalled) starts again behind a cushion of silence. The test is "nothing to hand over", because a stream that converts the sample rate keeps a few samples back and never reports an empty queue.
 - **More than 300 ms queued is dropped.** Fast-forward (Tab) is silent.
-- **A frame that ends more than 4 ms late is not made up for.** The next one is timed from now. Racing to catch up would hand the device a burst it could only play late.
+- **A frame that ends more than 4 ms late is not made up for.** The next one is timed from now. Racing to catch up would hand the device a burst it could only play late. (Online with rollback up to a whole frame is made up for: that is less than the cushion.)
 
 Two lines report it, one at the start and one at exit:
 

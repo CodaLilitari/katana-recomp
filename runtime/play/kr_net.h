@@ -78,7 +78,9 @@ int kr_net_reading(const kr_net *n, unsigned port, uint64_t frame, kr_net_pad *p
 /* Keeping time: the line's length there and back, in ms (0 until it has been measured, from
  * the answers to this machine's readings), and how many frames this machine at `frame` is
  * ahead of the furthest behind of the others, by the frame of their newest reading, half the
- * line and the time since (0 if it is not ahead, or nothing is known yet). */
+ * line and the time since: negative if it is behind them all, 0 while nothing is known. One
+ * reading says little, since on an uneven line each comes early or late by a frame or two:
+ * take an average. */
 unsigned kr_net_rtt(const kr_net *n);
 double kr_net_ahead(const kr_net *n, uint64_t frame);
 

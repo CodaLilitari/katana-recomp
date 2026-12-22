@@ -243,6 +243,14 @@ def check_states(run, exe, boot, tmp, env):
     for line in first + second:
         if seen.setdefault(line[0], line) != line:
             return f"safe point {line[0]} came out two ways: {seen[line[0]]} and {line}"
+    # A run without sound saves two seconds in, and one with sound (to SDL's dummy device) goes on
+    # from there: what the first did not mix is mixed at once and not handed over.
+    status, log, _ = play("silent", "--save-state", "120:silent.state", "--frames", "121")
+    result = subprocess.run([*run, exe, boot, "--scale", "1", "--load-state", "silent.state", "--frames", "130"], cwd=tmp,
+                            env={**env, "SDL_AUDIO_DRIVER": "dummy", "KR_LOG_SOUND": "1"}, capture_output=True, text=True, timeout=120)
+    said = result.stdout + result.stderr
+    if status or result.returncode or "sound: dummy" not in said or "sound: frame 121 started" not in said or re.search("sound: frame .* dropped", said):
+        return f"a state from a run without sound: status {status} and {result.returncode}\n{log}\n{said}"
     # A state cut short is refused, and the run stops.
     data = (tmp / "ten.state").read_bytes()
     (tmp / "short.state").write_bytes(data[:-1])
@@ -277,19 +285,31 @@ def check_read_back(run, exe, boot, tmp, env):
 
 
 def check_pace(run, exe, boot, tmp, env):
-    """Without --unthrottled a run is held to 60 frames a second and says how many came late.
-    Returns what is wrong, or None."""
+    """Without --unthrottled a run is held to 60 frames a second and says how many came late, and
+    how old the controls' reading was when the game had it. Returns what is wrong, or None."""
     began = time.monotonic()
     result = subprocess.run([*run, exe, boot, "--scale", "1", "--mute", "--frames", "60"], cwd=tmp, env=env,
                             capture_output=True, text=True, timeout=120)
     log = result.stdout + result.stderr
-    said = re.search(r"held to 60 frames a second: (\d+) of (\d+) frames came more than 4 ms late, the "
-                     r"latest by ([\d.]+) ms, (\d+) ms lost", log)
+    said = re.search(r"held to 60 frames a second: (\d+) of (\d+) frames came more than 4 ms late, (\d+) of them by more "
+                     r"than half a frame, the latest by ([\d.]+) ms, \d+ ms lost in all; the controls read ([\d.]+) ms "
+                     r"before the game had them", log)
     if result.returncode or not said:
         return f"pace: status {result.returncode}\n{log}"
-    late, frames, latest, lost = int(said[1]), int(said[2]), float(said[3]), int(said[4])
-    if frames != 59 or late > frames or time.monotonic() - began < 59 / 60 or (late > 0) != (latest > 4) or lost + 1 < latest:
+    late, frames, very_late, latest = int(said[1]), int(said[2]), int(said[3]), float(said[4])
+    if (frames != 59 or not very_late <= late <= frames or time.monotonic() - began < 59 / 60 or
+            (late > 0) != (latest > 3.9) or (latest < 8.3 if very_late else latest > 8.4)):     # to a tenth
         return f"pace: {said[0]}, in {time.monotonic() - began:.2f} s"
+    if float(said[5]) > 1:                          # alone they are read after the wait, not before it
+        return f"pace: {said[0]}"
+    # With frames played again its pictures wait for an even beat, unless they are late as it is; alone, never.
+    result = subprocess.run([*run, exe, boot, "--scale", "1", "--mute", "--frames", "90", "--rollback-check", "2"], cwd=tmp,
+                            env=env, capture_output=True, text=True, timeout=120)
+    checked = result.stdout + result.stderr
+    said = re.search(r"held to 60 frames a second: (\d+) of (\d+) frames", checked)
+    waited = re.search(r"rollback check: a picture waited ([\d.]+) ms on average, to come evenly", checked)
+    if result.returncode or not said or "a picture waited" in log or not waited and int(said[1]) < int(said[2]) / 2:
+        return f"an even beat: status {result.returncode}\n{log}\n{checked}"
     return None
 
 
@@ -412,6 +432,26 @@ def check_online(run, exe, boot, tmp, env):
         took = re.search(r"a frame played again ([\d.]+) ms; the longest stall to catch up was ([\d.]+) ms", log)
         if not took or (float(took[1]) > 0) != (count > 0) or float(took[2]) + 0.1 < float(took[1]):
             return f"rollback, {side}: {count} rollbacks, but the time to catch up reads {took and took[0]}\n{log}"
+    # Both steer: a stick that moves at every frame, so that nearly every guess is wrong, on machines
+    # that take 4 ms more for a frame (KR_PLAY_SLOW). While frames are played again the next reading
+    # comes, and shows one of them wrong again; they are played again once for each picture all the
+    # same, no further back than the window and the frame itself. The game ends as in lockstep.
+    steering = [",".join(["2:p+", *(f"{f}:a0={(f * step) % 24000 + 8000}" for f in range(6, 56))]) for step in (7919, 6067)]
+    prints = {}
+    for name, extra, line in (("steer", (), {}), ("steer-rollback", ("--rollback", "8"), {"KR_NET_LAG": "200:40", "KR_PLAY_SLOW": "4"})):
+        kept = {side: tmp / f"{name}-{side}.txt" for side in ("host", "guest")}
+        result, wrong = session(name, *({"KR_STATE_HASHES": str(kept[side]), "KR_PLAY_INPUT": staged, **line}
+                                        for side, staged in zip(("host", "guest"), steering)), extra)
+        if wrong:
+            return wrong
+        host_status, host_log, guest_status, guest_log = result
+        for side, status, log in (("host", host_status, host_log), ("guest", guest_status, guest_log)):
+            prints[name, side] = kept[side].read_text(encoding="ascii").splitlines()[:58]
+            if status or len(prints[name, side]) < 58 or prints[name, side] != prints["steer", "host"]:
+                return f"{name}, {side}: status {status}, {len(prints[name, side])} lines, not lockstep's\n{log}"
+            said = re.search(r"online: (\d+) rollbacks, (\d+) frames played again \(at most (\d+) at once\)", log)
+            if extra and not (said and 5 <= int(said[1]) <= 60 and 1 <= int(said[3]) <= 9):
+                return f"{name}, {side}: {said and said[0]}: more than one for a picture, or hardly any\n{log}"
     # A menu open on one machine (kr_overlay.h) from frame 20 up to 30: that player's controller is
     # let go for as long, the game goes on for both, and what the player presses after it arrives.
     for name, extra, line in (("menu", (), {}), ("menu-rollback", ("--rollback", "8"), {"KR_NET_LAG": "120:20"})):

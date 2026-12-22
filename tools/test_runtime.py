@@ -43,6 +43,7 @@ SUITES = {
     "trace": (*CORE, *PREVIEW, "boundary", "calls", "headless"),
     "files": ("disc", "mixer", "state"),
     "input": (),
+    "pace": (),                         # a header of the play front end's own
     "sprite": (),
     "texpack": (),
     "host": CORE,

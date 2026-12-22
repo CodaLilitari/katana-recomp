@@ -72,6 +72,7 @@
 #include "kr_gl.h"
 #include "kr_input.h"
 #include "kr_net.h"
+#include "kr_pace.h"
 #include "kr_host.h"
 #include "kr_texpack.h"
 
@@ -106,8 +107,11 @@ static SDL_AudioStream *audio;
 static struct { unsigned starts, drops; int least, most; float slowest, fastest; } audio_stats =
     {0, 0, 1 << 30, 0, 1.0f, 1.0f};
 static uint64_t frame, frame_limit, requests, presented_requests;
-static uint64_t deadline, second_start, second_frames, second_requests;   /* host nanoseconds */
-static struct { uint64_t frames, late, lost_ns, latest_ns; } pace;    /* frames held to 60 a second, and those missed */
+static uint64_t second_start, second_frames, second_requests;   /* host nanoseconds */
+static kr_pace pace;                         /* holds the run to 60 frames a second */
+static int fast_forward;                     /* somebody holds it (Tab) */
+static int sound_settling;                   /* a state was loaded in this frame (loaded, below) */
+static uint64_t input_at, input_age_ns;      /* when the controls were read, and how long before the game had them, in all */
 static uint64_t last_fps, last_rendered;
 static int save_wanted, load_wanted;        /* F5 and F9: done at the next safe point */
 static kr_net *net;                          /* playing online (docs/online.md) */
@@ -144,13 +148,15 @@ static uint64_t compared[KR_NET_PORTS];          /* frames whose readings were c
 static uint64_t final_frames;                    /* frames final and handed on */
 typedef struct { uint64_t safe_point, cycles, game, host; } frame_print;    /* a frame's fingerprints, until final */
 static frame_print tentative[USED];
+static int corrected;                            /* it has gone back for this picture already */
 static struct {
-    uint64_t rollbacks, frames_again, longest, waits, checkpoints, checkpoint_ns, rewind_ns, held;
+    uint64_t rollbacks, frames_again, waits, checkpoints, checkpoint_ns, rewind_ns;
+    uint64_t at_once, longest;                   /* frames played again for this picture, and for any one at most */
     uint64_t again_since, again_ns, stall_ns;    /* catching up: when it began, in all, and the longest */
 } rollback_stats;
 static int log_time;                             /* KR_LOG_TIME: the line and how far ahead, every second */
+static uint64_t slow_ns;                         /* KR_PLAY_SLOW: what every frame takes longer, played again or not */
 static const kr_net_pad neutral_pad = {0, 0x80u, 0x80u, 0, 0};
-#define FRAME_NS (UINT64_C(1000000000) / 60u)
 static struct {
     uint64_t request;
     const char *path;
@@ -757,10 +763,11 @@ static void finish(int status) {
             (unsigned long long)s->triangles, (unsigned long long)s->batches,
             (unsigned long long)s->texture_decodes, (unsigned long long)s->dropped,
             (unsigned long long)s->unsupported);
-    if (pace.frames)
-        fprintf(stderr, "katana-recomp: held to 60 frames a second: %llu of %llu frames came more than 4 ms late, the "
-                "latest by %.1f ms, %.0f ms lost in all\n", (unsigned long long)pace.late,
-                (unsigned long long)pace.frames, pace.latest_ns / 1e6, pace.lost_ns / 1e6);
+    if (pace.pictures)
+        fprintf(stderr, "katana-recomp: held to 60 frames a second: %llu of %llu frames came more than 4 ms late, %llu "
+                "of them by more than half a frame, the latest by %.1f ms, %.0f ms lost in all; the controls read %.1f "
+                "ms before the game had them\n", (unsigned long long)pace.late, (unsigned long long)pace.pictures,
+                (unsigned long long)pace.very_late, pace.latest / 1e6, pace.lost / 1e6, input_age_ns / 1e6 / (double)frame);
     if (s->frames_read_back || s->frames_not_read_back)
         fprintf(stderr, "katana-recomp: %llu frames the game read back, drawn again on the CPU%s\n",
                 (unsigned long long)s->frames_read_back,
@@ -804,7 +811,7 @@ static void finish(int status) {
                 "%llu frames waited for the others, %llu frames held back 3 ms to keep time; the line %u ms there "
                 "and back\n", (unsigned long long)rollback_stats.rollbacks,
                 (unsigned long long)rollback_stats.frames_again, (unsigned long long)rollback_stats.longest,
-                (unsigned long long)rollback_stats.waits, (unsigned long long)rollback_stats.held, kr_net_rtt(net));
+                (unsigned long long)rollback_stats.waits, (unsigned long long)pace.held, kr_net_rtt(net));
     }
     if (rollback_check)
         fprintf(stderr, "katana-recomp: rollback check: %llu frames played again after %llu rewinds of %u; the "
@@ -819,6 +826,9 @@ static void finish(int status) {
                 rollback_stats.rollbacks ? rollback_stats.rewind_ns / 1e6 / (double)rollback_stats.rollbacks : 0.0,
                 rollback_stats.frames_again ? rollback_stats.again_ns / 1e6 / (double)rollback_stats.frames_again : 0.0,
                 rollback_stats.stall_ns / 1e6);
+    if (pace.evened && pace.pictures)
+        fprintf(stderr, "katana-recomp: %s: a picture waited %.1f ms on average, to come evenly\n",
+                rollback_check ? "rollback check" : "online", pace.evened / 1e6 / (double)pace.pictures);
     if (net) {
         if (kr_net_desync(net)) {
             fprintf(stderr, "katana-recomp: online: the games went out of step at frame %llu\n",
@@ -1138,15 +1148,13 @@ static void rollback_input(const kr_input_state *mine) {
     /* Keeping time: a machine ahead of another plays more guesses, and more of them wrong (one
      * that started first, as the host does, by half the line). More than a frame ahead, this
      * frame lasts 3 ms longer, until the others have caught up. */
-    double ahead = kr_net_ahead(net, frame);
-    if (!unthrottled && ahead > 1.0) {
-        deadline += UINT64_C(3000000);
-        rollback_stats.held++;
-    }
+    if (!unthrottled) kr_pace_with(&pace, kr_net_ahead(net, frame));
     if (log_time && frame % 60u == 0)
         fprintf(stderr, "katana-recomp: online: frame %llu, %.1f frames ahead, line %u ms there and back\n",
-                (unsigned long long)frame, ahead, kr_net_rtt(net));
+                (unsigned long long)frame, pace.lead, kr_net_rtt(net));
     head = frame;
+    corrected = 0;
+    rollback_stats.at_once = 0;
     rollback_readings();
     pace_audio(0);
 }
@@ -1292,6 +1300,7 @@ static void poll_pad(int i, int modal, int entering) {
 
 static void read_input(void) {
     SDL_Event e;
+    input_at = SDL_GetTicksNS();
     int modal = kr_overlay_is_modal();
     int entering = modal && !modal_text_active;
     if (modal && !modal_text_active && window) {
@@ -1438,7 +1447,7 @@ static void read_input(void) {
         /* While modal overlay is open, keep game pads neutral so the menu behind stays still. */
         for (int port = 0; port < players; port++)
             give(port, &neutral_pad);
-        pace_audio(0);
+        fast_forward = 0;
         return;
     }
     /* Online the game goes on behind the menu, on every machine: this player's controller reads
@@ -1464,8 +1473,8 @@ static void read_input(void) {
         last_input[port] = *s;
         fast |= s->fast;                              /* anyone may fast-forward */
     }
-    if (fast) deadline = 0;                           /* fast-forward held: skip the wait this frame */
-    pace_audio(fast);
+    if (fast) pace.deadline = 0;                      /* fast-forward held: the next frame does not wait */
+    fast_forward = fast;
 }
 
 /* ---- sound ------------------------------------------------------------------------------------------ */
@@ -1485,7 +1494,8 @@ static double audio_fill;                /* frames in the queue, smoothed over h
 static void on_audio(const int16_t *frames, unsigned count, void *user) {
     static const int16_t silence[2u * 1024u];
     (void)user;
-    if (audio_skip || again) return;            /* fast-forward, or frames played again after a rollback */
+    /* Fast-forward, frames played again after a rollback, or what a loaded state had to make up for. */
+    if (audio_skip || again || sound_settling) return;
     int queued = SDL_GetAudioStreamQueued(audio) / 4;
     if (queued > AUDIO_LIMIT_MS * (int)KR_MIXER_RATE / 1000) {
         SDL_ClearAudioStream(audio);
@@ -1617,11 +1627,15 @@ static int read_state(kr_ctx *c, const char *path) {
     return ok;
 }
 
-/* After a load: the sound queued is from the run left behind, and the pace starts again. */
+/* After a load: the sound queued is from the run left behind, and the pace starts again. A run
+ * without sound (--mute, --unthrottled) mixes none, and a state it saved says so: with sound,
+ * the mixer now makes up for all of it at once, which puts every voice where it should be and
+ * is not to be heard. */
 static void loaded(void) {
+    sound_settling = 1;                          /* until the next frame */
     check_from = 0;                              /* the rewind checkpoints start again too */
     if (audio) SDL_ClearAudioStream(audio);
-    deadline = 0;
+    pace.deadline = 0;
     second_frames = 0;
     second_requests = presented_requests = requests;
 }
@@ -1680,7 +1694,8 @@ static void go_back(kr_ctx *c, uint64_t to) {
     again = 1;
     rollback_stats.rollbacks++;
     rollback_stats.frames_again += head - to;
-    if (head - to > rollback_stats.longest) rollback_stats.longest = head - to;
+    rollback_stats.at_once += head - to;
+    if (rollback_stats.at_once > rollback_stats.longest) rollback_stats.longest = rollback_stats.at_once;
 }
 
 /* --rollback-check N: what the worst line would ask of this machine, with nobody else there. After
@@ -1706,6 +1721,7 @@ static void check_safe_point(kr_ctx *c) {
     if (!check_from) check_from = frame;
     if (frame < check_from + rollback_check) return;
     head = frame;
+    rollback_stats.at_once = 0;
     compare = frame % 30u == 0;
     if (compare) print = kr_state_hash(c, KR_STATE_GAME);
     go_back(c, frame - rollback_check);
@@ -1726,7 +1742,13 @@ static void rollback_safe_point(kr_ctx *c) {
     if (sure > frame) sure = frame;
     if (wrong && sure >= wrong) sure = wrong - 1;
     hand_on(sure);
-    if (wrong) {
+    /* Once for each picture. While frames are played again the next reading may come, and show
+     * the guess in one of them to be wrong too: when the others steer, nearly every time. Going
+     * back for it at once would play the frames since a third time before anything is shown,
+     * and while that goes on the reading after it comes. The next picture is soon enough. (The
+     * frames not reached yet are played with what has come as it is.) */
+    if (wrong && (!corrected || last)) {
+        corrected = 1;
         go_back(c, wrong - 1);
         for (unsigned port = 0; port < KR_NET_PORTS; port++)
             if (compared[port] > wrong - 1) compared[port] = wrong - 1;
@@ -1740,6 +1762,7 @@ static void on_safe_point(kr_ctx *c, void *user) {
     char quick[1024];
     snprintf(quick, sizeof quick, "%s/quick.state", state_folder);
     safe_points++;
+    if (slow_ns) SDL_DelayPrecise(slow_ns);
     if (start_state) {
         if (!read_state(c, start_state)) {
             fprintf(stderr, "katana-recomp: state: %s is not a save state this build can load\n", start_state);
@@ -1845,6 +1868,10 @@ static void agent_input(kr_ctx *c) {
     }
 }
 
+static void wait_for(uint64_t ns) {
+    if (ns) SDL_DelayPrecise(ns);
+}
+
 static void on_vblank(kr_ctx *c) {
     (void)c;
     frame++;
@@ -1854,8 +1881,12 @@ static void on_vblank(kr_ctx *c) {
             for (int port = 0; port < players; port++) give(port, &used[frame % USED][port]);
         return;
     }
+    sound_settling = 0;
+    /* Online a reading goes out at once, while this machine still waits for the frame's time: it
+     * has a line to travel. Alone it is taken after the wait, below. */
     if (agent_stdio) agent_input(c);
-    else read_input();
+    else if (net) read_input();
+    else pace_audio(fast_forward);
     if (online_relaunch_pending) {
         online_relaunch_pending = 0;
         execute_relaunch(&online_relaunch_req);
@@ -1871,35 +1902,24 @@ static void on_vblank(kr_ctx *c) {
         kr_overlay_run_draw();
     }
 
+    /* Hold the virtual 60 Hz against the host clock, and with rollback the pictures to an even
+     * beat (kr_pace.h). */
+    int plays_again = (net && rollback) || rollback_check;
+    if (unthrottled) pace.deadline = 0;
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     kr_gl_present(w, h);
+    if (plays_again) wait_for(kr_pace_even(&pace, SDL_GetTicksNS()));
+    kr_pace_shown(&pace, SDL_GetTicksNS());
     SDL_GL_SwapWindow(window);
     presented_requests = requests;
-
-    /* Hold the virtual 60 Hz against the host clock. A frame that ends more than 4 ms late
-     * (a long load, a dragged window, a display slower than 60 Hz) is not made up for: the
-     * next one is timed from now. Racing to catch up would only hand the sound device a
-     * burst it has to play late. */
+    wait_for(kr_pace_wait(&pace, SDL_GetTicksNS()));
     uint64_t now = SDL_GetTicksNS();
-    if (!unthrottled && deadline) {
-        if (now < deadline) {
-            SDL_DelayPrecise(deadline - now);
-            now = SDL_GetTicksNS();
-        }
-        uint64_t late = now - deadline;
-        pace.frames++;
-        if (late > UINT64_C(4000000)) {
-            pace.late++;
-            pace.lost_ns += late;
-            if (late > pace.latest_ns) pace.latest_ns = late;
-            deadline = now + FRAME_NS;
-        } else {
-            deadline += FRAME_NS;
-        }
-    } else {
-        deadline = now + FRAME_NS;
-    }
+    kr_pace_go(&pace, now, plays_again ? KR_PACE_FRAME : KR_PACE_LATE);
+    /* Right before the game goes on and asks for it. A quick machine waits most of a frame, and
+     * what the player does in that time still counts. */
+    if (!agent_stdio && !net) read_input();
+    if (input_at) input_age_ns += SDL_GetTicksNS() - input_at;
 
     second_frames++;
     if (now - second_start >= UINT64_C(1000000000)) {
@@ -2287,6 +2307,8 @@ int main(int argc, char **argv) {
     }
     log_input = getenv("KR_LOG_INPUT") != NULL;
     log_time = getenv("KR_LOG_TIME") != NULL;
+    double slow = getenv("KR_PLAY_SLOW") ? SDL_atof(getenv("KR_PLAY_SLOW")) : 0;
+    if (slow > 0 && slow <= 1000) slow_ns = (uint64_t)(slow * 1e6);
     staged = getenv("KR_PLAY_INPUT");
     /* While the window is not in front, SDL drops a gamepad's moves away from where it first saw
      * each stick, and a window started by a script may not be in front. A staged pad plugged in
