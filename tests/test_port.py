@@ -176,7 +176,7 @@ class MadeUpGame(unittest.TestCase):
             name="MadeUp", root=self.root, script="tools/made_up.py", boot_sha256=hashlib.sha256(image).hexdigest(),
             code=(BASE, BASE + len(image)), table="port.csv", revision=("port/revision.h", "MADE_UP_REVISION"),
             routines="routines.csv", names=("names.csv",), replaced=("others.csv",),
-            cases=lambda: {"short": (2_000_000, {})}, frame=self.at[3] if len(self.at) > 3 else 0, stack=STACK)
+            cases=lambda: {"short": (2_000_000, {})}, frame=self.at[3] if len(self.at) > 3 else 0)
         (self.root / "others.csv").write_text("address,function\n")
         (self.root / "names.csv").write_text(f"# ours\naddress,name\n{self.at[1]:08X},add_up\n{TABLE:08X},the_table\n")
 
@@ -446,7 +446,6 @@ class TestCheck(Building):
         self.assertEqual(check.different((one, two), ["8c100000-8c100004"]), ["fr13", "xf2", "8c200010-8c200011", "sound"])
         three = state("three", words=((0x8D000000 - 32, 1),))           # on the stack that is in use
         self.assertEqual(check.different((one, three), []), ["8cffffe0-8cffffe1"])
-        self.assertEqual(check.different((one, three), ["stack-8d000000"]), [])
 
     def test_adding_up_reports(self):
         log = ("port check total: 8c06b300 lists.c 10 8 1 0 0 24\n"
@@ -456,6 +455,24 @@ class TestCheck(Building):
         totals, notes, unmarked, entered = check.add_up({"a": log, "b": log})
         self.assertEqual(totals[0x8C06B300], check.Total("lists.c", 20, 16, 2, 0, 0, 24))
         self.assertEqual((totals[0x8C06B4E0].wrong, len(notes), unmarked, len(entered)), (2, 2, 4, 2))
+
+
+class TestWaiting(Building):
+    """a routine that waits for a frame: with C in the middle of it nothing could go back to that frame"""
+    routines = (lambda at: [literal(15, STACK), label("again"), literal(1, at[1]), jsr(1), NOP, literal(1, at[2]), jsr(1), NOP,
+                            branch("bra", "again"), NOP],
+                lambda at: [PUSH_PR, literal(1, at[3]), jsr(1), NOP, POP_PR, RTS, NOP],
+                lambda at: [imm(0, 1), RTS, NOP], nothing)
+
+    def test_it_is_named(self):
+        waits, does_not = (f"PORT({at:08x}) {{\n    ENTER(0x{at:08x}u);\n" for at in self.at[1:3])
+        head = '#include "kr/kr_port.h"\n#include "revision.h"\nPORT_REVISION(MADE_UP_REVISION)\n'
+        text = head + waits + f"    CALL(0x{self.at[3]:08x}u);\n}}\n" + does_not + "    c->r[0] = 1;\n}\n"
+        self.assertEqual(self.outcome("check", text)[0], 0)              # Every call is right,
+        status, said = self.outcome("runs", text)                       # but it may not stay.
+        self.assertEqual(status, 1, said)
+        self.assertRegex(said, rf"frames, but C waits while frames go by, and nothing can go back to these: {self.at[1]:08x} for \d")
+        self.assertNotIn(f"{self.at[2]:08x}", said)
 
 
 class TestBootRom(Building):

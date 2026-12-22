@@ -34,6 +34,7 @@ static unsigned part_count;
 
 int kr_safe_point_due;
 unsigned kr_port_depth;
+uint32_t kr_port_outermost;
 static int unwinding;
 static kr_safe_point_fn safe_fn;
 static void *safe_user;

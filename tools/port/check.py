@@ -224,7 +224,7 @@ def different(files, without):
             found += [register for register, before, after in words if before != after and register in keeps]
         elif name == "ram":
             top = (struct.unpack_from("<I", a["cpu"][1], 60)[0] & 0xFFFFFF) or 1 << 24
-            ends = [w.replace("stack", f"{top:x}").split("-") for w in without if w != "matrix"]
+            ends = [w.split("-") for w in without if w != "matrix"]
             hidden = [(top - DEAD_STACK, top)] + [(int(low, 16) & 0xFFFFFF, (int(high, 16) - 1 & 0xFFFFFF) + 1) for low, high in ends]
             for low, high in hidden:
                 x = x[:low] + y[low:high] + x[high:]
@@ -238,7 +238,7 @@ def check_runs(game, runner, args, cases, flow):
     prints = args.work / "fingerprints"
     prints.mkdir(exist_ok=True)
     fine = True
-    without = [f"{low:08x}-{high:08x}" for low, high in game.leftovers] + [f"stack-{game.stack:08x}"]
+    without = [f"{low:08x}-{high:08x}" for low, high in game.leftovers]
     if not flow.wanted(game.frame, flow.results(game.frame))[0][game.frame] & MATRIX:
         without.append("matrix")
 
@@ -262,13 +262,16 @@ def check_runs(game, runner, args, cases, flow):
         files, logs = both(case)
         lines = [[line.rpartition(" ") for line in file.read_text().splitlines()] for file in files]
         first = next((i for i, (x, y) in enumerate(zip(*lines)) if x[0] != y[0]), None)
-        stacks = sum(x[2] != y[2] for x, y in zip(*lines))
+        waits = collections.Counter(line[2] for line in lines[1] if int(line[2], 16))
         if first is None and len(lines[0]) != len(lines[1]):
             first = min(map(len, lines))
         same_picture = drawn(logs[0]) == drawn(logs[1])
-        fine = fine and first is None and same_picture
-        text = "all the same" + (f", but for the stack in {stacks:,} of them" if stacks else "")
-        if first is not None:
+        fine = fine and first is None and same_picture and not waits
+        text = "all the same"
+        if waits:
+            text = "but C waits while frames go by, and nothing can go back to these: " + ", ".join(
+                f"{routine} for {count:,}" for routine, count in waits.most_common())
+        elif first is not None:
             text = f"different from frame {first + 1}"
             if first < min(map(len, lines)):
                 files, _ = both(case, first + 1)

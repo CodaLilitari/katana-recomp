@@ -336,17 +336,16 @@ static int valid_vector(uint32_t address) {
 
 /* KR_WATCH_HASH=ADDRESS:FILE: at every entry of this watched function a line with its number, the
  * virtual cycle and a fingerprint of what the game may still read (kr_state_hash_live).
+ * Behind it is the routine of a port that waits in C, or 0: nothing can go back to such a frame.
  * KR_WATCH_HASH_WITHOUT=FROM-TO,...: leaving these parts of main memory out, and with "matrix" as
- * one of them the second bank of floats too. With "stack-TO" the stack that is in use is left out,
- * from its pointer to there, and has a fingerprint of its own behind the first.
+ * one of them the second bank of floats too.
  * KR_WATCH_HASH_SAVE=NUMBER:FILE: a save state at this one of the entries, where the run ends. */
 static uint32_t hash_at;
 static int hash_no_matrix;
-static uint32_t hash_stack_end;                       /* 0: the stack is not kept apart */
 static FILE *hash_file;
 static uint64_t hash_save_at;
 static const char *hash_save_file;
-static kr_state_range hash_without[KR_STATE_RANGES];          /* the last one is for the stack */
+static kr_state_range hash_without[KR_STATE_RANGES];
 static unsigned hash_ranges;
 
 static int parse_hash(const char *p, const char *without, const char *save) {
@@ -356,12 +355,8 @@ static int parse_hash(const char *p, const char *without, const char *save) {
             if (!strncmp(without, "matrix", 6)) {
                 without += 6;
                 hash_no_matrix = 1;
-            } else if (!strncmp(without, "stack-", 6)) {
-                without += 6;
-                if (!parse_word(&without, &hash_stack_end) || !kr_is_ram(hash_stack_end - 1u)) return 0;
-                hash_stack_end = ((hash_stack_end - 1u) & 0x00FFFFFFu) + 1u;
             } else {
-                if (hash_ranges == KR_STATE_RANGES - 1u || !parse_word(&without, &r.from) || *without++ != '-' ||
+                if (hash_ranges == KR_STATE_RANGES || !parse_word(&without, &r.from) || *without++ != '-' ||
                         !parse_word(&without, &r.to) || !kr_is_ram(r.from) || !kr_is_ram(r.to - 1u)) return 0;
                 r.from &= 0x00FFFFFFu;
                 r.to = ((r.to - 1u) & 0x00FFFFFFu) + 1u;
@@ -387,17 +382,8 @@ static int parse_hash(const char *p, const char *without, const char *save) {
 static void write_hash(const kr_ctx *c, uint64_t number) {
     kr_ctx seen = *c;
     if (hash_no_matrix) memset(seen.xf, 0, sizeof seen.xf);
-    uint32_t from = c->r[15] & 0x00FFFFFFu;
-    int apart = hash_stack_end && from && from < hash_stack_end;
-    if (apart) hash_without[hash_ranges] = (kr_state_range){from, hash_stack_end};
-    fprintf(hash_file, "%llu %llu %016llx", (unsigned long long)number, (unsigned long long)kr_cycles,
-            (unsigned long long)kr_state_hash_live(&seen, hash_without, hash_ranges + (unsigned)apart));
-    if (hash_stack_end) {
-        uint64_t h = 0xCBF29CE484222325ull;
-        for (uint32_t a = from; apart && a < hash_stack_end; a++) h = (h ^ kr_ram[a]) * 0x100000001B3ull;
-        fprintf(hash_file, " %016llx", (unsigned long long)h);
-    }
-    fputc('\n', hash_file);
+    fprintf(hash_file, "%llu %llu %016llx %08x\n", (unsigned long long)number, (unsigned long long)kr_cycles,
+            (unsigned long long)kr_state_hash_live(&seen, hash_without, hash_ranges), kr_port_depth ? kr_port_outermost : 0u);
     fflush(hash_file);
 }
 
@@ -689,9 +675,9 @@ int main(int argc, char **argv) {
     }
     if (!parse_hash(getenv("KR_WATCH_HASH"), getenv("KR_WATCH_HASH_WITHOUT"), getenv("KR_WATCH_HASH_SAVE"))) {
         fprintf(stderr, "katana-recomp: invalid KR_WATCH_HASH (expected ADDRESS:FILE, with the address in KR_WATCH) or "
-                        "KR_WATCH_HASH_WITHOUT (up to %u of FROM-TO in main RAM, \"matrix\" and stack-TO, with commas) or "
+                        "KR_WATCH_HASH_WITHOUT (up to %u of FROM-TO in main RAM, and \"matrix\", with commas) or "
                         "KR_WATCH_HASH_SAVE (NUMBER:FILE)\n",
-                KR_STATE_RANGES - 1u);
+                KR_STATE_RANGES);
         return 2;
     }
     if (!parse_vectors(getenv("KR_WATCH_VEC"))) {

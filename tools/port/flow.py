@@ -121,8 +121,8 @@ class Flow:
             changed = set()
             for routine in sorted(todo):
                 for to, what in self.wanted(routine, read[routine])[1]:
-                    if to is None:                      # what a library does with a matrix stays in that library
-                        by_pointer |= what if routine in own else what - MATRIX
+                    if to is None:                      # A library's pointers lead to its own routines, or to one the game
+                        by_pointer |= what if routine in own else what & {0}        # has given it, which answers in r0.
                     elif to in read and not what <= read[to]:
                         read[to] |= what
                         changed.add(to)

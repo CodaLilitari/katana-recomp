@@ -91,7 +91,7 @@ static inline void kr_port_leave(struct kr_port_frame *f) { f->c->r[15] += f->by
             return; \
         } \
         uint32_t macl = c->macl, mach = c->mach; \
-        kr_port_depth++; \
+        if (!kr_port_depth++) kr_port_outermost = 0x##address##u; \
         port_body_##address(c); \
         kr_port_depth--; \
         c->macl = macl; \

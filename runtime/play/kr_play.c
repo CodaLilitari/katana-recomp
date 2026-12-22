@@ -138,7 +138,7 @@ static int leave_online_pending;
  * itself can see, no sound handed over, the readings from what is known. A frame is final once
  * every reading for it is in and it was played with them: only then does its fingerprint go to
  * the host, its line to KR_STATE_HASHES and its picture to --shot. */
-#define USED 128u                                /* frames whose readings are kept: more than any window */
+#define USED 512u                                /* frames whose readings are kept: more than any window, and than a load takes */
 static unsigned rollback;                        /* N; 0 plays in lockstep */
 static unsigned rollback_check;                  /* --rollback-check N: the same work with nobody else there */
 static uint64_t check_from, checks;              /* the first frame it may go back to; fingerprints compared */
@@ -1651,6 +1651,7 @@ static int write_ppm(const char *path, const uint8_t *rgb, unsigned w, unsigned 
 static void hand_on(uint64_t sure) {
     for (uint64_t f = final_frames + 1; f <= sure; f++) {
         const frame_print *t = &tentative[f % USED];
+        if (!t->safe_point) continue;               /* It had no safe point. */
         if (f % 30u == 0) kr_net_fingerprint(net, f, t->game);
         if (state_hashes) {
             fprintf(state_hashes, "%llu %llu %016llx %016llx\n", (unsigned long long)t->safe_point,
@@ -1687,9 +1688,15 @@ static void take_checkpoint(kr_ctx *c) {
     rollback_stats.checkpoints++;
 }
 
-/* Back to the end of frame `to`: the frames since are played again, unseen, up to head. */
+/* Back to the end of frame `to`: the frames since are played again, unseen, up to head. A frame has no safe point if a
+ * port's C waited for something all through it (docs/port.md). Then it goes back to the last one before. */
 static void go_back(kr_ctx *c, uint64_t to) {
     uint64_t took = SDL_GetTicksNS();
+    for (unsigned i = kr_state_kept(); i--;) {
+        if (kr_state_kept_id(i) > to) continue;
+        to = kr_state_kept_id(i);
+        break;
+    }
     if (!kr_state_rewind(c, to)) {
         fprintf(stderr, "katana-recomp: frame %llu is no longer kept to go back to\n", (unsigned long long)to);
         finish(1);
@@ -1880,6 +1887,8 @@ static void wait_for(uint64_t ns) {
 static void on_vblank(kr_ctx *c) {
     (void)c;
     frame++;
+    tentative[frame % USED].safe_point = 0;     /* not yet */
+    if (again && frame > head) caught_up();     /* with no safe point at head to say so */
     if (again) {                                /* after a rollback: the readings known, nothing shown */
         if (net) rollback_readings();
         else

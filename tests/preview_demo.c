@@ -293,10 +293,15 @@ static void read_back(kr_ctx *c, const char *path) {
  * AFTERGLOW_MENU=FROM:TO says, as a game's own overlay menu would be. */
 static unsigned menu_from, menu_to;
 
-static int menu_open(void) {
+/* And frames without a safe point, as when a port's C waits for something: AFTERGLOW_WAITS=FROM:TO */
+static unsigned waits_from, waits_to;
+
+static int between(unsigned from, unsigned to) {
     uint64_t frame = kr_cycles / KR_FRAME_CYCLES;
-    return frame >= menu_from && frame < menu_to;
+    return frame >= from && frame < to;
 }
+
+static int menu_open(void) { return between(menu_from, menu_to); }
 
 static int menu_event(const kr_overlay_event *ev) { (void)ev; return 1; }
 #endif
@@ -311,6 +316,8 @@ static void start(kr_ctx *c) {
         kr_bad_jump(c, 0x8C010000u, resume);
         return;
     }
+    const char *waits = getenv("AFTERGLOW_WAITS");
+    if (waits && sscanf(waits, "%u:%u", &waits_from, &waits_to) != 2) abort();
     const char *menu = getenv("AFTERGLOW_MENU");
     if (menu && sscanf(menu, "%u:%u", &menu_from, &menu_to) == 2) kr_overlay_register(NULL, menu_event, menu_open);
 #endif
@@ -353,6 +360,7 @@ static void start(kr_ctx *c) {
     c->r[8] = 1;
     KR_POLL_AT(1024, AGAIN);
 again:
+    if (waits_to) kr_port_depth = (unsigned)between(waits_from, waits_to);
     if (c->r[8] % 3256u == 0) kr_write32(c, 0x005F8014u, 1);
     if (c->r[8] == 5000u && getenv("AFTERGLOW_READ_BACK")) read_back(c, getenv("AFTERGLOW_READ_BACK"));
     if (c->r[8] == 20000u && getenv("AFTERGLOW_DIFFER")) kr_write32(c, 0x8C200000u, 1);   /* a machine that differs */

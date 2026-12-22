@@ -464,6 +464,32 @@ def check_online(run, exe, boot, tmp, env):
         took = re.search(r"a frame played again ([\d.]+) ms; the longest stall to catch up was ([\d.]+) ms", log)
         if not took or (float(took[1]) > 0) != (count > 0) or float(took[2]) + 0.1 < float(took[1]):
             return f"rollback, {side}: {count} rollbacks, but the time to catch up reads {took and took[0]}\n{log}"
+    # Frames without a safe point, as when a port's C waits for something all through them: there is nothing to go
+    # back to in there. A guess that was wrong is found behind them, and they are all played again. The guest presses
+    # in the middle. Every frame that has a safe point is as in lockstep. The wait ends within a frame, so that one's
+    # safe point comes later than in lockstep.
+    waited = {side: tmp / f"waits-{side}.txt" for side in ("host", "guest")}
+    result, wrong = session("waits", *({"KR_STATE_HASHES": str(waited[side]), "KR_NET_LAG": "120:20", "KR_PLAY_INPUT": keys,
+                                        "AFTERGLOW_WAITS": "15:30"} for side, keys in (("host", "10:+J,12:-J"), ("guest", "20:+K,22:-K"))),
+                            ("--rollback", "8"))
+    if wrong:
+        return wrong
+    host_status, host_log, guest_status, guest_log = result
+    def without_number(line):                                   # of the safe point, nor the player's own part, which has it too
+        return line.split(" ")[1:3]
+    for side, status, log in (("host", host_status, host_log), ("guest", guest_status, guest_log)):
+        lines = [without_number(line) for line in waited[side].read_text(encoding="ascii").splitlines()]
+        known = [without_number(line) for line in lockstep]
+        missing = [i for i, line in enumerate(known) if line not in lines]
+        others = [line for line in lines[:-1] if line not in known]
+        if status or len(lines) < 30 or len(others) > 1 or len(missing) < 14:
+            return (f"frames without a safe point, {side}: status {status}, {len(lines)} lines, {len(others)} unlike lockstep's, "
+                    f"{len(missing)} of those not there\n{log}")
+    if waited["host"].read_bytes() != waited["guest"].read_bytes():
+        return f"frames without a safe point: the two machines' fingerprints differ\n{host_log}\n{guest_log}"
+    at_once = re.search(r"online: \d+ rollbacks, \d+ frames played again \(at most (\d+) at once\)", host_log)
+    if not at_once or int(at_once[1]) < 10:
+        return f"frames without a safe point: at most {at_once and at_once[1]} frames played again at once\n{host_log}"
     # Both steer: a stick that moves at every frame, so that nearly every guess is wrong, on machines
     # that take 4 ms more for a frame (KR_PLAY_SLOW). While frames are played again the next reading
     # comes, and shows one of them wrong again; they are played again once for each picture all the

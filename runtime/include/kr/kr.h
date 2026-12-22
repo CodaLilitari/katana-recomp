@@ -277,7 +277,8 @@ void kr_rte(kr_ctx *c);
 /* ---- a port: the game's own code in C (kr_port.h, docs/port.md) ---------------------- */
 
 extern int kr_port_off;                                   /* nonzero: every call goes to the recompiled routine */
-extern unsigned kr_port_depth;                            /* routines in C that are running, one inside the other */
+extern unsigned kr_port_depth;                            /* routines in C that are running, one inside the other, */
+extern uint32_t kr_port_outermost;                        /* and the address of the first of them */
 void kr_port_event(kr_ctx *c, uint32_t entry);
 void kr_port_event_at(kr_ctx *c, uint32_t pc);
 void kr_port_call(kr_ctx *c, uint32_t target);
