@@ -337,14 +337,17 @@ static int valid_vector(uint32_t address) {
 /* KR_WATCH_HASH=ADDRESS:FILE: at every entry of this watched function a line with its number, the
  * virtual cycle and a fingerprint of what the game may still read (kr_state_hash_live).
  * KR_WATCH_HASH_WITHOUT=FROM-TO,...: leaving these parts of main memory out, and with "matrix" as
- * one of them the second bank of floats too. */
+ * one of them the second bank of floats too.
+ * KR_WATCH_HASH_SAVE=NUMBER:FILE: a save state at this one of the entries, where the run ends. */
 static uint32_t hash_at;
 static int hash_no_matrix;
 static FILE *hash_file;
+static uint64_t hash_save_at;
+static const char *hash_save_file;
 static kr_state_range hash_without[KR_STATE_RANGES];
 static unsigned hash_ranges;
 
-static int parse_hash(const char *p, const char *without) {
+static int parse_hash(const char *p, const char *without, const char *save) {
     if (without) {
         for (;;) {
             kr_state_range r;
@@ -363,7 +366,12 @@ static int parse_hash(const char *p, const char *without) {
             if (*without++ != ',') return 0;
         }
     }
-    if (!p) return !without;
+    if (save) {
+        const char *colon = strchr(save, ':');
+        if (!state_count(save, &hash_save_at) || !hash_save_at || !colon || !colon[1]) return 0;
+        hash_save_file = colon + 1;
+    }
+    if (!p) return !without && !save;
     if (!parse_word(&p, &hash_at) || *p++ != ':' || !*p) return 0;
     unsigned i = kr_watch_heads[KR_WATCH_BUCKET(hash_at)];
     while (i && watches[i].address != hash_at) i = watches[i].next;
@@ -428,6 +436,11 @@ void kr_trace_hit(uint32_t address, const kr_ctx *c) {
             fprintf(hash_file, "%llu %llu %016llx\n", (unsigned long long)watches[i].count, (unsigned long long)kr_cycles,
                     (unsigned long long)kr_state_hash_live(&seen, hash_without, hash_ranges));
             fflush(hash_file);
+            if (hash_save_file && watches[i].count == hash_save_at) {
+                seen = *c;
+                if (!state_write(&seen, hash_save_file)) state_stop("could not write the watched function's state", 1);
+                state_stop("saved at the watched function", 0);
+            }
         }
         if (watches[i].count <= watch_args) {
             fprintf(stderr, "katana-recomp: args %08x hit=%llu cycle=%llu pr=%08x "
@@ -655,9 +668,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "katana-recomp: invalid KR_BOUNDARY (expected LOW:HIGH, even hexadecimal addresses)\n");
         return 2;
     }
-    if (!parse_hash(getenv("KR_WATCH_HASH"), getenv("KR_WATCH_HASH_WITHOUT"))) {
+    if (!parse_hash(getenv("KR_WATCH_HASH"), getenv("KR_WATCH_HASH_WITHOUT"), getenv("KR_WATCH_HASH_SAVE"))) {
         fprintf(stderr, "katana-recomp: invalid KR_WATCH_HASH (expected ADDRESS:FILE, with the address in KR_WATCH) or "
-                        "KR_WATCH_HASH_WITHOUT (up to %u of FROM-TO in main RAM and \"matrix\", with commas)\n",
+                        "KR_WATCH_HASH_WITHOUT (up to %u of FROM-TO in main RAM and \"matrix\", with commas) or "
+                        "KR_WATCH_HASH_SAVE (NUMBER:FILE)\n",
                 KR_STATE_RANGES);
         return 2;
     }

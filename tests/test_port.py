@@ -373,7 +373,30 @@ class TestCheck(MadeUpGame):
                 self.assertIn(seen, said)
         status, said = outcome("runs", right.replace("(n & 7u) + 1u", "(n & 7u) + (n == 300 ? 2u : 1u)"))
         self.assertEqual(status, 1, said)
-        self.assertRegex(said, r"different from frame 3")                # 300 is called before the third time 256 divides it
+        self.assertRegex(said, r"different from frame 3, in clock")     # 300 is called before the third time 256 divides it
+
+    def test_where_two_runs_differ(self):
+        def state(name, registers=(), words=(), sound=0):
+            cpu = [0] * 100
+            cpu[15] = 0x8D000000 - 64                                   # the stack pointer
+            for register, value in registers:
+                cpu[check.state_diff.CONTEXT.index(register)] = value
+            ram = bytearray(16 << 20)
+            for address, value in words:
+                struct.pack_into("<I", ram, address & 0xFFFFFF, value)
+            parts = (("cpu", struct.pack("<100I", *cpu)), ("ram", bytes(ram)), ("sound", bytes([sound])))
+            data = b"KRSTATE1" + struct.pack("<II", 1, len(parts))
+            for part, content in parts:
+                data += bytes([len(part)]) + part.encode() + b"\x01" + struct.pack("<Q", len(content)) + content
+            (self.folder / name).write_bytes(data)
+            return self.folder / name
+
+        one = state("one")
+        dead = 0x8D000000 - 128                                         # below the stack pointer
+        two = state("two", (("r3", 1), ("xf2", 1), ("fr13", 1)), ((dead, 1), (0x8C100000, 1), (0x8C200010, 1)), sound=1)
+        self.assertEqual(check.different((one, one), []), [])
+        self.assertEqual(check.different((one, two), ["matrix"]), ["fr13", "8c100000-8c100001", "8c200010-8c200011", "sound"])
+        self.assertEqual(check.different((one, two), ["8c100000-8c100004"]), ["fr13", "xf2", "8c200010-8c200011", "sound"])
 
     def test_adding_up_reports(self):
         log = ("port check total: 8c06b300 lists.c 10 8 1 0 0 24\n"

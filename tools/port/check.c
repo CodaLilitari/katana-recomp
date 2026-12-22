@@ -12,9 +12,13 @@
  * Not compared: what is thrown away. That is the stack below its pointer, and what is left in
  * the registers a routine need not keep, unless some caller reads it as a result (flow.py).
  *
- *     PORT_CHECK        check, or play: ours instead of the original, to find which one changes a run
+ *     PORT_CHECK        check, or play: ours instead of the original, or original
  *     PORT_CHECK_ONLY   addresses with commas: only these are checked
  *     PORT_CHECK_EVERY  N: after a routine's first 20,000 calls, compare one in N
+ *
+ * play and original are for two runs that are then compared frame by frame. Both clear the stack that a
+ * routine has used once it returns: what lies there differs, and shows up again where a later routine
+ * leaves a part of its own variables unset.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -101,10 +105,19 @@ void __real_kr_write32_slow(kr_ctx *c, uint32_t a, uint32_t v);
 void __real_kr_ta_write(kr_ctx *c, uint32_t address, const uint32_t data[8]);
 void __real_kr_event_at(kr_ctx *c, uint32_t pc);
 
+/* Where the store queues go is in two registers that only the CPU itself looks at, so ours has them too. */
+#define QUEUE_TARGETS      0xFF000038u
+#define QUEUE_TARGET_BYTES 8u
+static uint8_t *queue_targets(void) { return kr_p4 + (QUEUE_TARGETS & 0x00FFFFFFu); }
+
 /* The linker sends every access here that is not plainly main memory (check.py). */
 static uint32_t reach(kr_ctx *c, uint32_t a, unsigned size, int write, uint32_t v) {
     int hardware = !kr_is_ram(a) && !KR_IN_CACHE_RAM(a) && !KR_IN_STORE_QUEUES(a);
-    if (hardware && where == IN_OURS) return repeat(a, size, write, &v);
+    if (hardware && where == IN_OURS) {
+        if (write && size == 4 && a - QUEUE_TARGETS < QUEUE_TARGET_BYTES)
+            memcpy(queue_targets() + (a - QUEUE_TARGETS), &v, 4);
+        return repeat(a, size, write, &v);
+    }
     uint64_t start = kr_cycles;
     if (!write) v = size == 1 ? __real_kr_read8_slow(c, a) : size == 2 ? __real_kr_read16_slow(c, a) : __real_kr_read32_slow(c, a);
     else if (size == 1) __real_kr_write8_slow(c, a, (uint8_t)v);
@@ -266,6 +279,7 @@ static void compare_registers(const kr_ctx *c, const kr_ctx *mine) {
 
 static void compare(kr_ctx *c, check_routine *f) {
     static uint8_t cache_before[sizeof kr_ocram], cache_theirs[sizeof kr_ocram], cache_ours[sizeof kr_ocram];
+    uint8_t targets_before[QUEUE_TARGET_BYTES], targets_theirs[QUEUE_TARGET_BYTES];
     catch_up();
     kr_ctx mine = *c;
     uint64_t start = kr_cycles;
@@ -273,6 +287,7 @@ static void compare(kr_ctx *c, check_routine *f) {
     if (!stack) stack = RAM_BYTES;
     low = stack > STACK_BYTES ? stack - STACK_BYTES : 0;
     memcpy(cache_before, kr_ocram, sizeof kr_ocram);
+    memcpy(targets_before, queue_targets(), sizeof targets_before);
     memset(they_wrote, 0, PAGES);
     access_count = access_next = event_count = event_next = change_count = 0;
     now = f;
@@ -286,6 +301,8 @@ static void compare(kr_ctx *c, check_routine *f) {
     memset(kr_ram_pages, 0, PAGES);
     memcpy(cache_theirs, kr_ocram, sizeof kr_ocram);
     memcpy(kr_ocram, cache_before, sizeof kr_ocram);
+    memcpy(targets_theirs, queue_targets(), sizeof targets_theirs);
+    memcpy(queue_targets(), targets_before, sizeof targets_before);
 
     where = IN_OURS;
     kr_ram = twin;
@@ -299,6 +316,7 @@ static void compare(kr_ctx *c, check_routine *f) {
     kr_next_event = event;
     memcpy(cache_ours, kr_ocram, sizeof kr_ocram);
     memcpy(kr_ocram, cache_theirs, sizeof kr_ocram);
+    memcpy(queue_targets(), targets_theirs, sizeof targets_theirs);
 
     f->compared++;
     if (event_count) f->interrupted++;
@@ -325,6 +343,18 @@ static void compare(kr_ctx *c, check_routine *f) {
 
 /* ---- the game's calls -------------------------------------------------------------------------------- */
 
+#define USED_BYTES  4096u             /* a routine and those it calls hardly ever need more */
+static int tidy;
+
+/* Only on the stack that the game itself runs on: those of interrupts and tasks may be smaller. */
+static void clear_used_stack(uint32_t pointer) {
+    static uint32_t top;
+    if (!kr_is_ram(pointer - 1u)) return;
+    uint32_t end = ((pointer - 1u) & (RAM_BYTES - 1u)) + 1u;
+    if (!top) top = end;
+    if (end <= top && top - end < STACK_BYTES && end >= USED_BYTES) memset(kr_ram + end - USED_BYTES, 0, USED_BYTES);
+}
+
 void check_enter(kr_ctx *c, check_routine *f) {
     static int started;
     if (!started) {
@@ -336,12 +366,14 @@ void check_enter(kr_ctx *c, check_routine *f) {
     else if (where == IN_OURS || f->mode == PLAY) f->ours(c);
     else if (f->compared >= 20000 && f->calls % every) f->original(c);
     else compare(c, f);
+    if (tidy) clear_used_stack(c->r[15]);
 }
 
 static void report(void);
 __attribute__((constructor)) static void set_up(void) {
     const char *how = getenv("PORT_CHECK"), *only = getenv("PORT_CHECK_ONLY"), *one_in = getenv("PORT_CHECK_EVERY");
     if (!how) return;
+    tidy = strcmp(how, "check") != 0;
     if (one_in && strtoul(one_in, NULL, 0)) every = strtoul(one_in, NULL, 0);
     twin = calloc(1, RAM_BYTES);
     before_event = calloc(1, RAM_BYTES);
@@ -350,7 +382,7 @@ __attribute__((constructor)) static void set_up(void) {
         char address[16];
         snprintf(address, sizeof address, "%08x", check_table[i].address);
         if (!check_table[i].ours || (only && *only && !strstr(only, address))) continue;
-        check_table[i].mode = strcmp(how, "check") ? PLAY : CHECK;
+        check_table[i].mode = !tidy ? CHECK : !strcmp(how, "play") ? PLAY : OFF;
     }
 }
 

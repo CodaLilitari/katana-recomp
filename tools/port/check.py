@@ -17,10 +17,12 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import time
 
+import state_diff
 from . import table
 from .flow import MATRIX, Flow
 from .program import FP, KATANA, Program
@@ -30,6 +32,7 @@ CHD = KATANA / "third_party/libchdr"
 WRAPPED = ("_Exit", "kr_read8_slow", "kr_read16_slow", "kr_read32_slow", "kr_write8_slow", "kr_write16_slow",
            "kr_write32_slow", "kr_ta_write", "kr_event_at", "kr_event")
 READS = {0: 1, 1: 2, FP: 4, FP + 1: 8, **{q: 16 for q in MATRIX}}       # as check.h has them
+DEAD_STACK = 0x8000                                                     # as kr_state.h has it: below the stack pointer
 
 
 def write_if_changed(path, text):
@@ -201,8 +204,34 @@ def check_calls(game, runner, args, cases):
 
 
 def drawn(log):
-    """what a run's summary says of what was sent to the tile accelerator"""
-    return [line for line in log.splitlines() if re.match(r"katana-recomp: (ta |yuv_textures=|cycle target)", line)]
+    """what a run's summary says of what was sent to the tile accelerator, and when the run ended, but not in what"""
+    return [re.sub(r", pr \w+ sr \w+$", "", line) for line in log.splitlines()
+            if re.match(r"katana-recomp: (ta |yuv_textures=|cycle target)", line)]
+
+
+def different(files, without):
+    """what of that which the game can still read differs in two save states, in a few words"""
+    a, b = (state_diff.read(file) for file in files)
+    found = []
+    for name, (_, x) in a.items():
+        y = b[name][1]
+        if x == y:
+            continue
+        if name == "cpu":
+            words = zip(state_diff.CONTEXT, struct.iter_unpack("<I", x), struct.iter_unpack("<I", y))
+            keeps = [f"r{i}" for i in range(8, 16)] + [f"fr{i}" for i in range(12, 16)] + ["pr", "gbr", "fpscr"]
+            keeps += [] if "matrix" in without else [f"xf{i}" for i in range(16)]
+            found += [register for register, before, after in words if before != after and register in keeps]
+        elif name == "ram":
+            top = (struct.unpack_from("<I", a["cpu"][1], 60)[0] & 0xFFFFFF) or 1 << 24
+            hidden = [(top - DEAD_STACK, top)]
+            hidden += [tuple(int(end, 16) & 0xFFFFFF for end in w.split("-")) for w in without if w != "matrix"]
+            for low, high in hidden:
+                x = x[:low] + y[low:high] + x[high:]
+            found += [f"{0x8C000000 + low:08x}-{0x8C000000 + high:08x}" for low, high, _ in state_diff.runs(x, y)]
+        else:
+            found.append(name)
+    return found
 
 
 def check_runs(game, runner, args, cases, flow):
@@ -212,25 +241,42 @@ def check_runs(game, runner, args, cases, flow):
     without = [f"{low:08x}-{high:08x}" for low, high in game.leftovers]
     if not flow.wanted(game.frame, flow.results(game.frame))[0][game.frame] & MATRIX:
         without.append("matrix")
-    for case in cases:
-        logs, lines = [], []
-        for how in ("", "play"):
-            file = prints / f"{case}-{'C' if how else 'recompiled'}.txt"
-            settings = {"PORT_CHECK": how, "PORT_CHECK_ONLY": args.only} if how else {}
+
+    def both(case, stop=None):
+        """play a run in both ways: ([its fingerprints], [the log]) of each, or the two save states at a frame"""
+        jobs = []
+        for how in ("original", "play"):                    # as check.c calls them
+            file = prints / f"{case}-{how}.txt"
+            settings = {"PORT_CHECK": how, "PORT_CHECK_ONLY": args.only}
             settings.update(KR_WATCH=f"{game.frame:08x}", KR_WATCH_HASH=f"{game.frame:08x}:{file}")
             if without:
                 settings["KR_WATCH_HASH_WITHOUT"] = ",".join(without)
-            logs.append((case, file, settings))
+            if stop:
+                file = file.with_suffix(".state")
+                settings["KR_WATCH_HASH_SAVE"] = f"{stop}:{file}"
+            jobs.append((file, settings))
         with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(lambda job: run_cases(game, runner, args.boot, args.disc, [case], job[2])[case], logs))
-        lines = [file.read_text().splitlines() for _, file, _ in logs]
+            logs = list(pool.map(lambda job: run_cases(game, runner, args.boot, args.disc, [case], job[1])[case], jobs))
+        return [file for file, _ in jobs], logs
+
+    for case in cases:
+        files, logs = both(case)
+        lines = [file.read_text().splitlines() for file in files]
         first = next((i for i, (x, y) in enumerate(zip(*lines)) if x != y), None)
         if first is None and len(lines[0]) != len(lines[1]):
             first = min(map(len, lines))
-        same_picture = drawn(results[0]) == drawn(results[1])
+        same_picture = drawn(logs[0]) == drawn(logs[1])
         fine = fine and first is None and same_picture
-        print(f"{case}: {len(lines[0]):,} frames, " + ("all the same" if first is None else f"different from frame {first + 1}") +
-              ("" if same_picture else ", something else was drawn"), flush=True)
+        text = "all the same"
+        if first is not None:
+            text = f"different from frame {first + 1}"
+            if first < min(map(len, lines)):
+                files, _ = both(case, first + 1)
+                found = different(files, without)
+                text += f", in {', '.join(found[:8])}{' and more' * (len(found) > 8)}" if found else ", in time only"
+                for file in files:
+                    file.unlink()
+        print(f"{case}: {len(lines[0]):,} frames, {text}" + ("" if same_picture else "; something else was drawn"), flush=True)
     return fine
 
 

@@ -85,13 +85,15 @@ add_up(r4, r5) returns r0  // 8C01004C, 28 bytes
 
 The game goes on from the original's work, so a mistake cannot spread. A routine that is only ever called from inside others gets a pass of its own.
 
-`runs` is the other half: the C really takes the original's place for a whole run. At every frame it compares a fingerprint of all that the game can still read (`KR_WATCH_HASH` in [headless builds](headless.md#repeat-a-guest-time-checkpoint)), with the same virtual clock.
+`runs` is the other half: the C really takes the original's place for a whole run. At every frame it compares a fingerprint of all that the game can still read (`KR_WATCH_HASH` in [headless builds](headless.md#repeat-a-guest-time-checkpoint)), with the same virtual clock. Where two runs part, it plays both again up to that frame and says which addresses differ, and in which registers.
+
+Both of these runs clear the stack a routine has used when it returns. What the C leaves there is not what the recompiled routine leaves, and a later routine can bring it back to light: a name in a buffer of 32 bytes has something behind its end that nobody ever set or reads.
 
 Two things a check cannot see. If all calls of a routine come through a pointer, its result is what any such call reads, which may be too much. And a run only reaches part of the game: `check` says how much.
 
 Now and then a routine reads a register that nobody has set, because nothing comes of it: the last column of a matrix that is only used for x, y and z, for example. One such routine makes everything before it look as if it mattered. A game's script lists them under `idle`.
 
-When the disc library's task runs, the game keeps the float registers of whatever was interrupted in main memory. The C has something else in them. A game's script names such a place under `leftovers`, and `runs` leaves it out.
+When an interrupt comes, or the disc library's task runs, the game keeps the registers of whatever was interrupted in main memory. The C has something else in those it does not need. A game's script names such places under `leftovers`, and `runs` leaves them out: for Demolition the stack that interrupts have for themselves, the word that keeps the other stack's pointer, and a few floats of that task.
 
 ## Online play
 

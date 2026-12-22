@@ -483,6 +483,10 @@ class Reader:
                          if regs[q] not in (("v", REGISTER[q]), ("v", "?" + REGISTER[q]))]
                 gives = True
             given = [self.show(regs[q], q >= FP) for q in takes]
+            if targets and any(self.flow.given(to) & MATRIX for to in targets if to in p.known):
+                matrix = [regs[XF + i] for i in range(16)]
+                given.append("XMTRX" if all(e == ("v", REGISTER[XF + i]) for i, e in enumerate(matrix)) else
+                             "matrix(" + ", ".join(self.show(e, True) for e in matrix) + ")")
             settle(None)
             result = fresh("c")
             name = self.constant(targets[0]) if len(targets) == 1 else f"(*{self.show(where)})"
