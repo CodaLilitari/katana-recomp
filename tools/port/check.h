@@ -16,6 +16,7 @@ typedef struct check_routine {
     kr_fn original, ours;             /* ours is 0 while the routine is not in C */
     uint8_t reads;                    /* which results some caller reads */
     uint8_t unset;                    /* the game calls it without all of its arguments (Game.unset) */
+    uint8_t waits;                    /* it goes on for many frames, or for ever (Game.waits) */
     uint32_t unread;                  /* bit n: nobody reads its result if its second argument is n (Game.unread) */
     uint8_t spare_of, spare;          /* a register, or 0, and how far behind what it points to there is a word that the
                                        * original fills with whatever its stack holds (Game.spare) */

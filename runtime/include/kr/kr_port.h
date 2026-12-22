@@ -18,16 +18,19 @@
 
 /* What is at an address in main RAM or in the operand cache's. Rewinding and online play copy only
  * the 4 KB pages of main RAM that are marked as written, so nothing may be written through a
- * pointer that did not come from EDIT. VIEW's points at const to keep that honest. */
+ * pointer that did not come from EDIT. VIEW's points at const to keep that honest. EDIT's is good
+ * for as long as the routine runs, even if frames go by. */
 static inline const void *kr_port_view(uint32_t address, uint32_t bytes) {
     return KR_IN_CACHE_RAM(address) ? kr_cache_ram(address, bytes) : kr_ram + (address & 0x00FFFFFFu);
 }
 static inline void *kr_port_edit(uint32_t address, uint32_t bytes) {
     if (KR_IN_CACHE_RAM(address)) return kr_cache_ram(address, bytes);
     uint32_t first = address & 0x00FFFFFFu, page = first >> 12, last = (first + bytes - 1u) >> 12;
-    kr_ram_pages[page] = 1;
-    while (page < last) kr_ram_pages[++page & 4095u] = 1;
-    return kr_ram + first;
+    for (;; page++) {
+        kr_ram_pages[page & 4095u] = 1;
+        kr_port_held[page & 4095u] = kr_port_entry;
+        if (page >= last) return kr_ram + first;
+    }
 }
 #define VIEW(type, address) ((const type *)kr_port_view((address), sizeof(type)))
 #define EDIT(type, address) ((type *)kr_port_edit((address), sizeof(type)))
@@ -91,8 +94,7 @@ static inline void kr_port_clear(uint32_t at, uint32_t bytes) { memset(kr_port_e
 /* PORT(8c123456) { ... } stands at that address in the game. `c` holds the arguments in r4 to r7 and
  * fr4 to fr11, and takes the result in r0 or fr0: the braces hand them to the C function and back.
  * The registers for products come back as they were: a recompiled caller may count on that, and what
- * the C calls may not know it. While it runs, no frame can end for a rewind to go back to. That waits
- * until it has returned. */
+ * the C calls may not know it. */
 #define PORT(address) \
     void f_##address(kr_ctx *c); \
     void port_##address(kr_ctx *c); \
@@ -103,7 +105,7 @@ static inline void kr_port_clear(uint32_t at, uint32_t bytes) { memset(kr_port_e
             return; \
         } \
         uint32_t macl = c->macl, mach = c->mach; \
-        if (!kr_port_depth++) kr_port_outermost = 0x##address##u; \
+        if (!kr_port_depth++) kr_port_outermost = 0x##address##u, kr_port_stack = c->r[15], kr_port_entry++; \
         port_body_##address(c); \
         kr_port_depth--; \
         c->macl = macl; \

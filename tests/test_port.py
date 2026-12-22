@@ -1,5 +1,6 @@
 """The port tools (tools/port) on a made-up game: a few SH-4 routines assembled here. Run: python -m unittest discover tests"""
 
+import argparse
 from contextlib import redirect_stdout
 import dataclasses
 import hashlib
@@ -455,6 +456,7 @@ class TestCheck(Building):
         self.assertEqual(check.different((one, two), ["8c100000-8c100004"]), ["fr13", "xf2", "8c200010-8c200011", "sound"])
         three = state("three", words=((0x8D000000 - 32, 1),))           # on the stack that is in use
         self.assertEqual(check.different((one, three), []), ["8cffffe0-8cffffe1"])
+        self.assertEqual(check.different((one, two), ["matrix"], 0x8C200020), ["8c100000-8c100001", "8cffff80-8cffff81", "sound"])
 
     def test_adding_up_reports(self):
         log = ("port check total: 8c06b300 lists.c 10 8 1 0 0 24\n"
@@ -468,21 +470,61 @@ class TestCheck(Building):
 
 
 class TestWaiting(Building):
-    """a routine that waits for a frame: with C in the middle of it nothing could go back to that frame"""
-    routines = (lambda at: [literal(15, STACK), label("again"), literal(1, at[1]), jsr(1), NOP, literal(1, at[2]), jsr(1), NOP,
-                            branch("bra", "again"), NOP],
-                lambda at: [PUSH_PR, literal(1, at[3]), jsr(1), NOP, POP_PR, RTS, NOP],
-                lambda at: [imm(0, 1), RTS, NOP], nothing)
+    """a routine that goes on while frames go by: what it works with is on the game's stack and in its registers, and the C
+    has it elsewhere. A run is the same all the same, and can go back into the middle of it."""
+    routines = (lambda at: [literal(15, STACK), imm(8, 0), label("again"), move(4, 8), literal(1, at[1]), jsr(1), NOP,
+                            branch("bra", "again"), add(8, 1)],
+                lambda at: [push(8), PUSH_PR, move(8, 4), literal(1, at[2]), jsr(1), NOP, literal(2, RESULT), store(2, 8, 4),
+                            literal(1, at[2]), jsr(1), NOP, imm(1, 100), label("turn"), dt(1), branch("bf", "turn"),
+                            literal(2, RESULT), store(2, 8), POP_PR, RTS, pop(8)], nothing)
+    text = """PORT({0:08x}) {{
+    ENTER(0x{0:08x}u);
+    uint32_t n = c->r[4], *result = EDIT(uint32_t, 0x8C200100u);
+    CALL(0x{1:08x}u);
+    result[1] = n;
+    CALL(0x{1:08x}u);
+    for (unsigned left = 100; --left;) SPEND(2);
+    result[0] = n;
+}}
+"""
 
-    def test_it_is_named(self):
-        waits, does_not = (f"PORT({at:08x}) {{\n    ENTER(0x{at:08x}u);\n" for at in self.at[1:3])
-        head = '#include "kr/kr_port.h"\n#include "revision.h"\nPORT_REVISION(MADE_UP_REVISION)\n'
-        text = head + waits + f"    CALL(0x{self.at[3]:08x}u);\n}}\n" + does_not + "    c->r[0] = 1;\n}\n"
-        self.assertEqual(self.outcome("check", text)[0], 0)              # Every call is right,
-        status, said = self.outcome("runs", text)                       # but it may not stay.
+    def setUp(self):
+        super().setUp()
+        self.game = dataclasses.replace(self.game, frame=self.at[2],
+                                        cases=lambda: {"short": (100_000, {}), "long": (100_000_000, {})})
+        self.right = HEAD + self.text.format(*self.at[1:3])
+
+    def test_every_frame_is_compared(self):
+        status, said = self.outcome("runs", self.right, "--cases", "short")
+        self.assertEqual(status, 0, said)
+        self.assertRegex(said, rf"\nshort: (\d+) frames, all the same; C waits at \1 of them \({self.at[1]:08x}\)\n")
+        # What is only wrong while it waits, no check of a call can see.
+        wrong = self.right.replace("result[1] = n;", "result[1] = n + (n == 20);").replace("result[0] = n;", "result[0] = result[1] = n;")
+        self.assertEqual(self.outcome("check", wrong, "--cases", "short")[0], 0)
+        status, said = self.outcome("runs", wrong, "--cases", "short")
         self.assertEqual(status, 1, said)
-        self.assertRegex(said, rf"frames, but C waits while frames go by, and nothing can go back to these: {self.at[1]:08x} for \d")
-        self.assertNotIn(f"{self.at[2]:08x}", said)
+        self.assertRegex(said, r"different from frame 42, in 8c200104-8c200105; C waits at")
+
+    def test_going_back(self):
+        status, said = self.outcome("rewind", self.right, "--cases", "long")
+        self.assertEqual(status, 0, said)
+        self.assertRegex(said, r"long: the same, \d+ safe points; \d+ rewinds of 8 safe points; \d+ safe points gone through again, "
+                               r"each the same; a routine in C waited at \d+; 0 pages written and not marked\n")
+        forgets = self.right.replace("PORT(", "static uint32_t calls;\nPORT(", 1).replace("result[0] = n;", "result[0] = n;\n    result[2] = ++calls;")
+        behind = self.right.replace("result[0] = n;", "result[0] = n;\n    ((uint32_t *)(uintptr_t)VIEW(uint32_t, 0x8C400000u))[0] = n;")
+        for wrong, seen in ((forgets, r"differs when gone through again \(what the game observes\)"),
+                            (behind, r"[1-9]\d* pages written and not marked")):
+            status, said = self.outcome("rewind", wrong, "--cases", "long")
+            self.assertEqual(status, 1, said)
+            self.assertRegex(said, "long: NOT THE SAME, .*" + seen)
+
+    def test_one_that_never_returns(self):
+        """is left to `runs`: `check` plays the original, and compares what that calls"""
+        self.game = dataclasses.replace(self.game, waits=(self.at[1],))
+        inner = f"PORT({self.at[2]:08x}) {{\n    ENTER(0x{self.at[2]:08x}u);\n}}\n"
+        status, said = self.outcome("check", self.right + inner, "--cases", "short")
+        self.assertEqual(status, 0, said)
+        self.assertRegex(said, rf"2 routines in C: 1 compared in .* Never compared: {self.at[1]:08x}\.")
 
 
 class TestBootRom(Building):
@@ -553,10 +595,10 @@ class TestLeftToChance(Building):
         words, tell, _, frame = self.at[1:5]
         self.game = dataclasses.replace(self.game, frame=frame, spare={words: (4, 12)}, unread={tell: (0,)})
         self.outcome("check", self.port())
-        log = check.run_cases(self.game, self.folder / "work/port_check", self.boot, self.disc, ["short"], {
+        _, log = check.play(self.game, self.folder / "work/port_check", argparse.Namespace(boot=self.boot, disc=self.disc), "short", {
             "PORT_CHECK": "check", "PORT_CHECK_SHOW": f"{tell:08x}", "PORT_CHECK_CALL":
             f"5 {words:x}(8c200200); 6 8c200300 = {tell:x}(1234,1) + 3; 7 8c200304 = [8c200300]; 7 [8c200200] + [8c200304]; "
-            f"8 8c200308 = {tell:x}; 8 [8c200308](0,1); 8 0(0,1); 8 0 ? 8c200308 = 9; 8 1 ? [8c200308]"})["short"]
+            f"8 8c200308 = {tell:x}; 8 [8c200308](0,1); 8 0(0,1); 8 0 ? 8c200308 = 9; 8 1 ? [8c200308]"})
         said = re.findall(r"port check: frame (\d+): .*: ([0-9a-f]{8})\n", log)
         self.assertEqual([(frame, value) for frame, value in said][1:], [
             ("6", "0000000a"), ("7", "0000000a"), ("7", "0000000f"), ("8", f"{tell:08x}"), ("8", "00000007"),

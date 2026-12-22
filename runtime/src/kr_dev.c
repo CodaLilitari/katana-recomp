@@ -35,6 +35,11 @@ uint64_t kr_next_event;
 static const kr_host *host;
 void kr_host_attach(const kr_host *h) { host = h; }
 
+/* Those that draw, or wait for the system: not on the game's stack */
+static void host_vblank(void *c) { host->vblank(c); }
+static void host_render(void *in_progress) { host->render(*(const int *)in_progress); }
+static void host_frame_read(void *range) { host->frame_read(((const uint32_t *)range)[0], ((const uint32_t *)range)[1]); }
+
 /* Video memory the front end wants to hear about before the game reads it (kr_host.h). */
 static struct { uint32_t lo, hi; } watched[4];
 static unsigned watch_count;
@@ -59,7 +64,7 @@ void kr_host_vram_read(uint32_t offset, uint32_t size) {
         uint32_t lo = watched[i].lo, hi = watched[i].hi;
         memmove(watched + i, watched + i + 1, (watch_count - i - 1) * sizeof *watched);
         watch_count--;
-        if (host && host->frame_read) host->frame_read(lo, hi);
+        if (host && host->frame_read) kr_on_host_stack(host_frame_read, (uint32_t[2]){lo, hi});
     }
 }
 
@@ -219,7 +224,9 @@ static void take_interrupt(kr_ctx *c, uint32_t intevt, uint32_t pc) {
     if (kr_boundary_on) kr_boundary_interrupt(pc, c->r[15]);
 #endif
     in_irq++;
+    kr_safe_point_held++;
     kr_call(c, c->vbr + 0x600u);
+    kr_safe_point_held--;
     in_irq--;
 }
 
@@ -264,7 +271,7 @@ void kr_event_at(kr_ctx *c, uint32_t pc) {
     sync_sound_irq();
     if (kr_cycles >= next_vblank_in) {
         next_vblank_in += CYCLES_PER_FRAME;
-        if (host && host->vblank) host->vblank(c);   /* host input for this frame, then pacing */
+        if (host && host->vblank) kr_on_host_stack(host_vblank, c);     /* host input for this frame, then pacing */
         kr_safe_point_due = 1;                       /* the first chance after this, if wanted */
         kr_holly_raise(IST_VBLANK_IN);
         if ((reg(SB_MDEN) & 1u) && (reg(SB_MDTSEL) & 1u)) maple_dma(c);   /* vblank-triggered Maple */
@@ -876,7 +883,7 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
 #ifdef KR_TRACE
         if (kr_capture) kr_capture_render(render_requests, ta.skip || ta.open);
 #endif
-        if (host && host->render) host->render(ta.skip || ta.open);
+        if (host && host->render) kr_on_host_stack(host_render, &(int){ta.skip || ta.open});
         render_done_at = kr_cycles + CYCLES_PER_FRAME / 4;
         if (render_done_at < kr_next_event) kr_next_event = render_done_at;
         return 1;

@@ -9,6 +9,7 @@ A game's repository has a small script that describes the game to these tools an
     map BOOT                    write the list of the game's routines: addresses, sizes and names
     check BOOT DISC --work D    run the game with every C routine checked against the original, call by call
     runs BOOT DISC --work D     play each run with the C and without, and compare every frame
+    rewind BOOT DISC --work D   play each run with the C, going back and on again all the time, as online play does
 
 BOOT is the game's boot executable and DISC its disc. The tools only read them. What they make from the game's code goes
 to a work folder outside the checkout.
@@ -25,7 +26,7 @@ import sys
 
 KATANA = Path(__file__).resolve().parents[2]
 COMMANDS = {"table": "table", "coverage": "table", "map": "table", "read": "read", "list": "read", "check": "check",
-            "runs": "check"}
+            "runs": "check", "rewind": "check"}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -49,6 +50,8 @@ class Game:
     frame: int = 0                                  # a routine the game enters about once a frame, for `runs`
     leftovers: tuple[tuple[int, int], ...] = ()     # main memory that `runs` leaves out: where what the C had in its
                                                     # registers may end up (docs/port.md)
+    waits: tuple[int, ...] = ()                     # routines in C that go on for many frames or for ever, like a menu and the
+                                                    # main loop: `check` cannot compare such a call, so that is up to `runs`
     idle: tuple[tuple[int, str], ...] = ()          # registers a routine reads though nothing comes of it, like the last
                                                     # column of a matrix that is only used for x, y and z: (routine, names)
 

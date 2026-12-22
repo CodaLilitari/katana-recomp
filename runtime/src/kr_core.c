@@ -415,8 +415,6 @@ static kr_fn find_copy(uint32_t target) {
 extern const kr_fn_entry kr_continuation_table[];
 extern const uint32_t kr_continuation_count;
 
-static unsigned kr_call_depth;
-
 static kr_fn lookup_continuation(uint32_t target) {
     uint32_t lo = 0, hi = kr_continuation_count;
     while (lo < hi) {
@@ -471,7 +469,7 @@ static int copies_load(void *user, const uint8_t *in, size_t size, int apply) {
 }
 
 void kr_core_register_state(void) {
-    kr_safe_point_core(resumable, &kr_call_depth);
+    kr_safe_point_core(resumable);
     kr_state_part("code-copies", &(kr_state_code){copies_size, copies_save, copies_load, NULL}, KR_STATE_GAME);
 }
 
@@ -522,6 +520,15 @@ static void go_on(kr_ctx *c) {
     if (c->resume == 0) c->resume = c->pr;
 }
 
+void kr_go_on(kr_ctx *c) {
+    kr_call_depth = kr_call_here = 1;
+    while (c->resume != 0) {
+        kr_safe_point_reached(c);
+        go_on(c);
+    }
+    kr_call_depth = 0;
+}
+
 void kr_call(kr_ctx *c, uint32_t target) {
     unsigned depth = kr_call_depth++;
     kr_call_once(c, target);
@@ -541,19 +548,27 @@ void kr_call(kr_ctx *c, uint32_t target) {
 /* ---- a port (kr_port.h) --------------------------------------------------------------------- */
 
 int kr_port_off;
+uint32_t kr_port_entry, kr_port_held[4096];
 static uint32_t port_revision;
 void kr_port_register(uint32_t revision) { port_revision = revision; }
 uint32_t kr_port_revision(void) { return port_revision; }
 
 /* Something is due. After an interrupt the game goes on where it was, at pc: generated code would
  * unwind and be entered there again. Whoever calls this is still there and just goes on. A handler
- * may also wake another of the game's tasks. That one runs from here until it gives the CPU back. */
+ * may also wake another of the game's tasks. That one runs from here until it gives the CPU back.
+ * If the game has a stack of its own, this is as good a safe point as any (kr_state.h), after an
+ * interrupt or without one. Returns whether there was one. */
 static int interrupted(kr_ctx *c, uint32_t pc) {
     kr_event_at(c, pc);
-    if (c->resume == 0) return 0;
-    while (c->resume != pc) go_on(c);
+    int was = c->resume != 0;
+    if (!was) {
+        if (!kr_safe_point_due) return 0;
+        c->resume = pc;
+        kr_safe_point_offer(c, pc);
+    }
+    for (kr_safe_point_reached(c); c->resume != pc; kr_safe_point_reached(c)) go_on(c);
     c->resume = 0;
-    return 1;
+    return was;
 }
 
 /* Generated code that was interrupted as it entered a routine enters it once more, which takes
@@ -573,13 +588,15 @@ void kr_port_event_at(kr_ctx *c, uint32_t pc) {
 /* The same for a routine in C, which is at no address: it gets one of its own while it waits.
  * entry is the routine it stands for if it is only being entered, or 0. */
 void kr_port_event(kr_ctx *c, uint32_t entry) {
-    static uint32_t waiting;
-    uint32_t pc = 0x8C000003u + 4u * waiting++;
+    uint32_t pc = 0x8C000003u + 4u * kr_port_waits++;
+    unsigned here = kr_call_here;
+    kr_call_here = kr_call_depth;
     while (interrupted(c, pc) && entry) {
         KR_TRACE_ENTRY(entry);
         if (!entered_again()) break;
     }
-    waiting--;
+    kr_call_here = here;
+    kr_port_waits--;
 }
 
 /* Calls generated code from a routine in C. If an interrupt unwinds that code, it goes on from
@@ -587,11 +604,18 @@ void kr_port_event(kr_ctx *c, uint32_t entry) {
 #define BACK_IN_C 0x8C000001u
 void kr_port_call(kr_ctx *c, uint32_t target) {
     uint32_t pr = c->pr;
+    unsigned here = kr_call_here;
+    kr_call_here = kr_call_depth;
     c->pr = BACK_IN_C;
     kr_call_once(c, target);
-    while (c->resume != 0 && c->resume != BACK_IN_C) go_on(c);
+    while (c->resume != 0) {
+        kr_safe_point_reached(c);
+        if (c->resume == BACK_IN_C) break;
+        go_on(c);
+    }
     c->resume = 0;
     c->pr = pr;
+    kr_call_here = here;
 }
 
 void kr_bad_jump(kr_ctx *c, uint32_t from, uint32_t target) {

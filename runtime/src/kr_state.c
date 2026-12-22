@@ -33,13 +33,16 @@ static part parts[MAX_PARTS];
 static unsigned part_count;
 
 int kr_safe_point_due;
-unsigned kr_port_depth;
-uint32_t kr_port_outermost;
+unsigned kr_safe_point_held;
+unsigned kr_call_depth, kr_call_here = 1;
+unsigned kr_port_depth, kr_port_waits;
+uint32_t kr_port_outermost, kr_port_stack;
 static int unwinding;
 static kr_safe_point_fn safe_fn;
 static void *safe_user;
 static int (*resumable)(uint32_t pc);
-static const unsigned *open_calls;
+static int (*leave_stack)(void);        /* these two while the game has one of its own */
+static void (*run_errand)(void (*fn)(void *arg), void *arg);
 
 static uint8_t *scratch;        /* a code part's bytes, for hashing */
 static size_t scratch_size;
@@ -118,30 +121,41 @@ void kr_safe_points(kr_safe_point_fn fn, void *user) {
     if (!fn) unwinding = 0;
 }
 
-void kr_safe_point_core(int (*fn)(uint32_t pc), const unsigned *calls) {
-    resumable = fn;
-    open_calls = calls;
-}
+void kr_safe_point_core(int (*fn)(uint32_t pc)) { resumable = fn; }
 
 void kr_safe_point_offer(kr_ctx *c, uint32_t pc) {
-    if (!kr_safe_point_due || !safe_fn || !open_calls || *open_calls != 1u) return;
-    if (kr_port_depth) return;              /* nothing can go back into the middle of a C function: wait until it is done */
+    if (!kr_safe_point_due || !safe_fn || !resumable || kr_safe_point_held || kr_call_depth != kr_call_here) return;
+    if (kr_port_depth && !leave_stack) return;          /* nothing could go back into the middle of a C function */
     /* Already unwinding (an interrupt returned): the outermost call goes on from c->resume,
      * which is a safe point. Otherwise make one where a continuation resumes exactly at
      * this poll. A function's entry has none: resuming there would run its entry again,
      * so wait for the next poll. */
     if (!c->resume) {
-        if (!pc || !resumable || !resumable(pc)) return;
+        if (!pc || !resumable(pc)) return;
         c->resume = pc;
     }
     kr_safe_point_due = 0;
     unwinding = 1;
 }
 
+void kr_safe_point_stack(int (*leave)(void), void (*errand)(void (*fn)(void *arg), void *arg)) {
+    leave_stack = leave;
+    run_errand = errand;
+}
+
+void kr_on_host_stack(void (*fn)(void *arg), void *arg) {
+    if (run_errand) run_errand(fn, arg);
+    else fn(arg);
+}
+
+void kr_safe_point_now(kr_ctx *c) {
+    if (safe_fn) safe_fn(c, safe_user);
+}
+
 void kr_safe_point_reached(kr_ctx *c) {
     if (!unwinding) return;
     unwinding = 0;
-    if (safe_fn) safe_fn(c, safe_user);
+    if (!leave_stack || !leave_stack()) kr_safe_point_now(c);
 }
 
 /* ---- snapshots -------------------------------------------------------------------------------- */
@@ -152,9 +166,19 @@ static size_t part_size(const part *p) {
 
 static size_t header_size(const char *name) { return 1u + strlen(name) + 1u + 8u; }
 
+/* Whether it is in a snapshot, or only in checkpoints */
+static int is_saved(const part *p) { return !(p->flags & KR_STATE_REWIND_ONLY); }
+
+static unsigned saved_count(void) {
+    unsigned n = 1;                         /* the context */
+    for (unsigned i = 0; i < part_count; i++) n += is_saved(&parts[i]);
+    return n;
+}
+
 size_t kr_state_size(void) {
     size_t n = 8u + 8u + header_size("cpu") + sizeof(kr_ctx);
-    for (unsigned i = 0; i < part_count; i++) n += header_size(parts[i].name) + part_size(&parts[i]);
+    for (unsigned i = 0; i < part_count; i++)
+        if (is_saved(&parts[i])) n += header_size(parts[i].name) + part_size(&parts[i]);
     return n;
 }
 
@@ -183,17 +207,18 @@ static uint8_t *put_header(uint8_t *at, const char *name, unsigned flags, uint64
 
 size_t kr_state_save(const kr_ctx *c, uint8_t *out, size_t size) {
     size_t need = kr_state_size();
-    if (size < need) return 0;
+    if (size < need || kr_port_depth) return 0;
     uint8_t *at = out;
     memcpy(at, "KRSTATE1", 8);
     put32(at + 8, VERSION);
-    put32(at + 12, part_count + 1u);
+    put32(at + 12, saved_count());
     at += 16;
     at = put_header(at, "cpu", KR_STATE_GAME, sizeof *c);
     memcpy(at, c, sizeof *c);
     at += sizeof *c;
     for (unsigned i = 0; i < part_count; i++) {
         const part *p = &parts[i];
+        if (!is_saved(p)) continue;
         size_t n = part_size(p);
         at = put_header(at, p->name, p->flags, n);
         if (p->has_code) p->code.save(p->code.user, at);
@@ -220,7 +245,7 @@ static const uint8_t *take(const uint8_t **at, const uint8_t *end, const char *w
 static int ring_restart(void);
 
 int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size) {
-    if (size < 16u || memcmp(in, "KRSTATE1", 8) || get32(in + 8) != VERSION || get32(in + 12) != part_count + 1u)
+    if (size < 16u || memcmp(in, "KRSTATE1", 8) || get32(in + 8) != VERSION || get32(in + 12) != saved_count())
         return 0;
     const uint8_t *end = in + size, *at = in + 16;
     const uint8_t *data[MAX_PARTS + 1];
@@ -232,6 +257,11 @@ int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size) {
     if (!saved.resume) return 0;                /* generated code goes on from there */
     for (unsigned i = 0; i < part_count; i++) {
         const part *p = &parts[i];
+        if (!is_saved(p)) {
+            data[i + 1] = NULL;
+            sizes[i + 1] = 0;
+            continue;
+        }
         if (!(data[i + 1] = take(&at, end, p->name, &sizes[i + 1]))) return 0;
         if (!p->has_code && sizes[i + 1] != p->size) return 0;
         if (p->has_code && !p->code.load(p->code.user, data[i + 1], (size_t)sizes[i + 1], 0)) return 0;
@@ -242,7 +272,7 @@ int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size) {
     for (unsigned i = 0; i < part_count; i++) {
         const part *p = &parts[i];
         if (p->has_code) p->code.load(p->code.user, data[i + 1], (size_t)sizes[i + 1], 1);
-        else memcpy(p->data, data[i + 1], p->size);
+        else if (is_saved(p)) memcpy(p->data, data[i + 1], p->size);
     }
     ring_restart();                 /* the checkpoints were of another history */
     return 1;

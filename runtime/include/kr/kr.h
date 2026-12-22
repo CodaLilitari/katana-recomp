@@ -263,6 +263,7 @@ KR_NEAR void kr_write32_near(kr_ctx *c, uint32_t a, uint32_t v) {
 /* ---- control flow ------------------------------------------------------------------- */
 
 void kr_call(kr_ctx *c, uint32_t target);                 /* indirect call through the dispatch table */
+extern unsigned kr_safe_point_held;                       /* not 0: no safe point (kr_state.h), whatever is running */
 void kr_bad_jump(kr_ctx *c, uint32_t from, uint32_t target);
 void kr_fell_off(kr_ctx *c, uint32_t at);                 /* execution ran past a function's known code */
 void kr_trapa(kr_ctx *c, uint32_t imm, uint32_t pc);
@@ -278,7 +279,11 @@ void kr_rte(kr_ctx *c);
 
 extern int kr_port_off;                                   /* nonzero: every call goes to the recompiled routine */
 extern unsigned kr_port_depth;                            /* routines in C that are running, one inside the other, */
-extern uint32_t kr_port_outermost;                        /* and the address of the first of them */
+extern uint32_t kr_port_outermost, kr_port_stack;         /* the address of the first of them and where the stack was then, */
+extern unsigned kr_port_waits;                            /* and how many of them something has interrupted */
+extern uint32_t kr_port_entry;                            /* one more each time a first one is entered */
+extern uint32_t kr_port_held[4096];                       /* the last such entry in which a page of main RAM was given to C to
+                                                           * write to: until it returns, it may do so at any time */
 void kr_port_event(kr_ctx *c, uint32_t entry);
 void kr_port_event_at(kr_ctx *c, uint32_t pc);
 void kr_port_call(kr_ctx *c, uint32_t target);

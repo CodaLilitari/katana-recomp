@@ -1,10 +1,12 @@
 """Compare the port with the recompiled game.
 
-check  runs the game and compares every routine that is in C with the recompiled one, call by call (check.c).
-runs   plays each run twice, once recompiled and once with the C in its place, and compares all that the game can read
-       at every frame, and what was drawn.
+check   runs the game and compares every routine that is in C with the recompiled one, call by call (check.c).
+runs    plays each run twice, once recompiled and once with the C in its place, and compares all that the game can read
+        at every frame, and what was drawn.
+rewind  plays each run with the C, and once more going back eight frames at every ninth and on again, as online play does:
+        also into the middle of C that waits.
 
-Both need Linux and a C compiler. The first build takes several minutes; after that only what changed is compiled. The
+All need Linux and a C compiler. The first build takes several minutes; after that only what changed is compiled. The
 work folder must be outside the checkout: it holds code made from the game.
 
 SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
@@ -73,7 +75,7 @@ def wrappers(game, program, flow, work):
             lines.append(f"void port_{a:08x}(kr_ctx *c);")
             ours = f"port_{a:08x}"
             reads = sum({READS[q] for q in flow.results(a)})
-        rows.append(f'    {{0x{a:08x}u, "{ported.get(a, "")}", f_{a:08x}, {ours}, {reads}, {int(a in game.unset)}, '
+        rows.append(f'    {{0x{a:08x}u, "{ported.get(a, "")}", f_{a:08x}, {ours}, {reads}, {int(a in game.unset)}, {int(a in game.waits)}, '
                     f"{sum(1 << n for n in game.unread.get(a, ())):#x}, {', '.join(map(str, game.spare.get(a, (0, 0))))}, 0, 0, 0, 0, 0, 0, 0}},")
     path = work / "wrappers.c"
     write_if_changed(path, "\n".join(lines) + "\ncheck_routine check_table[] = {\n" + "\n".join(rows) +
@@ -139,22 +141,24 @@ Total = collections.namedtuple("Total", "name calls compared interrupted wrong o
 NOTHING = (0,) * 6
 
 
-def run_cases(game, runner, boot, disc, cases, settings):
-    """run cases side by side; {case: log}"""
-    def one(case):
-        cycles, variables = game.cases()[case]
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("KR_", "PORT_CHECK"))}
-        env.update(KR_CYCLES=str(cycles), KR_TIMEOUT="3600", KR_DISC=str(disc), **variables, **settings)
-        if "KR_LIBFLAC" in os.environ:
-            env["KR_LIBFLAC"] = os.environ["KR_LIBFLAC"]
-        result = subprocess.run([str(runner), str(boot), hex(game.base)], capture_output=True, env=env)
-        log = result.stderr.decode("utf-8", "replace")
-        if result.returncode:
-            raise RuntimeError(f"{case}: the runner exited {result.returncode}\n{log[-2000:]}")
-        return case, log
+def play(game, runner, args, case, settings, may_fail=False):
+    """play one run: (what the runner exited with, its log)"""
+    cycles, variables = game.cases()[case]
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("KR_", "PORT_CHECK"))}
+    env.update(KR_CYCLES=str(cycles), KR_TIMEOUT="3600", KR_DISC=str(args.disc), **variables, **settings)
+    if "KR_LIBFLAC" in os.environ:
+        env["KR_LIBFLAC"] = os.environ["KR_LIBFLAC"]
+    result = subprocess.run([str(runner), str(args.boot), hex(game.base)], capture_output=True, env=env)
+    log = result.stderr.decode("utf-8", "replace")
+    if result.returncode and not may_fail:
+        raise RuntimeError(f"{case}: the runner exited {result.returncode}\n{log[-2000:]}")
+    return result.returncode, log
 
+
+def side_by_side(one, cases):
+    """one(case) of each, as many at once as there are processors, in order"""
     with ThreadPoolExecutor(os.cpu_count() or 1) as pool:
-        return dict(pool.map(one, cases))
+        yield from zip(cases, pool.map(one, cases))
 
 
 def add_up(logs):
@@ -212,8 +216,9 @@ def check_calls(game, runner, args, cases):
     totals, notes, unmarked, entered, chosen, started = {}, [], 0, set(), args.only, time.time()
     told = set()
     for turn in range(8):
-        found, more, lost, seen, where = add_up(run_cases(game, runner, args.boot, args.disc, cases, {
-            "PORT_CHECK": "check", "PORT_CHECK_ONLY": chosen, "PORT_CHECK_EVERY": str(args.every)}))
+        settings = {"PORT_CHECK": "check", "PORT_CHECK_ONLY": chosen, "PORT_CHECK_EVERY": str(args.every)}
+        found, more, lost, seen, where = add_up(dict(side_by_side(
+            lambda case: play(game, runner, args, case, settings)[1], cases)))
         notes += more
         unmarked += lost
         entered |= seen
@@ -268,8 +273,9 @@ def drawn(log):
             if re.match(r"katana-recomp: (ta |yuv_textures=|cycle target)", line)]
 
 
-def different(files, without):
-    """what of that which the game can still read differs in two save states, in a few words"""
+def different(files, without, stack=0):
+    """what of that which the game can still read differs in two save states, in a few words. While C waits that is no
+    register to speak of, and nothing below the stack pointer that it was entered with."""
     a, b = (state_diff.read(file) for file in files)
     found = []
     for name, (_, x) in a.items():
@@ -279,10 +285,11 @@ def different(files, without):
         if name == "cpu":
             words = zip(state_diff.CONTEXT, struct.iter_unpack("<I", x), struct.iter_unpack("<I", y))
             keeps = [f"r{i}" for i in range(8, 16)] + [f"fr{i}" for i in range(12, 16)] + ["pr", "gbr", "fpscr"]
+            keeps = keeps[-2:] if stack else keeps
             keeps += [] if "matrix" in without else [f"xf{i}" for i in range(16)]
             found += [register for register, before, after in words if before != after and register in keeps]
         elif name == "ram":
-            top = (struct.unpack_from("<I", a["cpu"][1], 60)[0] & 0xFFFFFF) or 1 << 24
+            top = ((stack or struct.unpack_from("<I", a["cpu"][1], 60)[0]) & 0xFFFFFF) or 1 << 24
             ends = [w.split("-") for w in without if "-" in w]
             hidden = [(top - DEAD_STACK, top)] + [(int(low, 16) & 0xFFFFFF, (int(high, 16) - 1 & 0xFFFFFF) + 1) for low, high in ends]
             for low, high in hidden:
@@ -296,49 +303,78 @@ def different(files, without):
 def check_runs(game, runner, args, cases, flow):
     prints = args.work / "fingerprints"
     prints.mkdir(exist_ok=True)
-    fine = True
     without = [f"{low:08x}-{high:08x}" for low, high in game.leftovers]
     still_read = flow.wanted(game.frame, flow.results(game.frame))[0][game.frame]
     without += [name for name, registers in (("matrix", MATRIX), ("mac", PRODUCT)) if not still_read & registers]
 
     def both(case, stop=None):
-        """play a run in both ways: ([its fingerprints], [the log]) of each, or the two save states at a frame"""
-        jobs = []
-        for how in ("original", "play"):                    # as check.c calls them
-            file = prints / f"{case}-{how}.txt"
+        """play a run with the C and as it was: ([the lines of fingerprints], [the log]) of each, and at a frame where it has
+        to stop the two save states. As it was, it leaves out the same where C waited."""
+        lines, logs, states = [], [], []
+        for how in ("play", "original"):                    # as check.c calls them
+            file, state = (prints / f"{case}-{how}.{kind}" for kind in ("txt", "state"))
             settings = {"PORT_CHECK": how, "PORT_CHECK_ONLY": args.only}
             settings.update(KR_WATCH=f"{game.frame:08x}", KR_WATCH_HASH=f"{game.frame:08x}:{file}")
             settings["KR_WATCH_HASH_WITHOUT"] = ",".join(without)
+            if how == "original":
+                settings["KR_WATCH_HASH_LIKE"] = str(prints / f"{case}-play.txt")
             if stop:
-                file = file.with_suffix(".state")
-                settings["KR_WATCH_HASH_SAVE"] = f"{stop}:{file}"
-            jobs.append((file, settings))
-        with ThreadPoolExecutor(2) as pool:
-            logs = list(pool.map(lambda job: run_cases(game, runner, args.boot, args.disc, [case], job[1])[case], jobs))
-        return [file for file, _ in jobs], logs
+                settings["KR_WATCH_HASH_SAVE"] = f"{stop}:{state}"
+            logs.append(play(game, runner, args, case, settings)[1])
+            lines.append([line.split() for line in file.read_text().splitlines()])
+            states.append(state)
+        return lines[::-1], logs[::-1], states[::-1]
 
-    for case in cases:
-        files, logs = both(case)
-        lines = [[line.rpartition(" ") for line in file.read_text().splitlines()] for file in files]
-        first = next((i for i, (x, y) in enumerate(zip(*lines)) if x[0] != y[0]), None)
-        waits = collections.Counter(line[2] for line in lines[1] if int(line[2], 16))
+    def one(case):
+        """(whether they are the same, what there is to say)"""
+        lines, logs, _ = both(case)
+        first = next((i for i, (x, y) in enumerate(zip(*lines)) if x[:3] != y[:3]), None)
         if first is None and len(lines[0]) != len(lines[1]):
             first = min(map(len, lines))
         same_picture = drawn(logs[0]) == drawn(logs[1])
-        fine = fine and first is None and same_picture and not waits
-        text = "all the same"
-        if waits:
-            text = "but C waits while frames go by, and nothing can go back to these: " + ", ".join(
-                f"{routine} for {count:,}" for routine, count in waits.most_common())
-        elif first is not None:
-            text = f"different from frame {first + 1}"
+        waits = collections.Counter(line[3] for line in lines[1] if int(line[3], 16))
+        text = f"{len(lines[0]):,} frames, all the same"
+        if first is not None:
+            text = f"{len(lines[0]):,} frames, different from frame {first + 1}"
             if first < min(map(len, lines)):
-                files, _ = both(case, first + 1)
-                found = different(files, without)
+                _, _, states = both(case, first + 1)
+                found = different(states, without, int(lines[1][first][4], 16))
                 text += f", in {', '.join(found[:8])}{' and more' * (len(found) > 8)}" if found else ", in time only"
-                for file in files:
-                    file.unlink()
-        print(f"{case}: {len(lines[0]):,} frames, {text}" + ("" if same_picture else "; something else was drawn"), flush=True)
+                for state in states:
+                    state.unlink()
+        if waits:
+            text += f"; C waits at {sum(waits.values()):,} of them ({', '.join(routine for routine, _ in waits.most_common(4))})"
+        return first is None and same_picture, text + ("" if same_picture else "; something else was drawn")
+
+    fine = True
+    for case, (same, text) in side_by_side(one, cases):
+        fine = fine and same
+        print(f"{case}: {text}", flush=True)
+    return fine
+
+
+def check_rewinds(game, runner, args, cases):
+    prints = args.work / "fingerprints"
+    prints.mkdir(exist_ok=True)
+
+    def one(case):
+        """(whether it is the same run, what there is to say)"""
+        lines = []
+        for name, more in (("plain", {}), ("back", {"KR_STATE_REWIND": "9:8", "KR_STATE_VERIFY_PAGES": "1"})):
+            file = prints / f"{case}-{name}.txt"
+            status, log = play(game, runner, args, case, {"PORT_CHECK": "play", "PORT_CHECK_ONLY": args.only,
+                                                          "KR_STATE_HASHES": str(file), **more}, may_fail=bool(more))
+            lines.append(file.read_text().splitlines())
+        said = re.findall(r"katana-recomp: state: (.*)", log)
+        first = next((i + 1 for i, (x, y) in enumerate(zip(*lines)) if x != y), None)
+        text = f"{len(lines[0]):,} safe points" + (f", different from the {first}th" if first else "") + "".join(
+            f"; {line}" for line in said[-4:])
+        return not status and first is None and len(lines[0]) == len(lines[1]), text
+
+    fine = True
+    for case, (same, text) in side_by_side(one, cases):
+        fine = fine and same
+        print(f"{case}: {'the same, ' if same else 'NOT THE SAME, '}{text}", flush=True)
     return fine
 
 
@@ -374,5 +410,6 @@ def main(game, command, argv):
     counted = args.work / "lines" if command == "check" and args.lines else None
     runner = compile_all(game, args.cc, generated, wrapper, args.work, counted)
     print(f"Built {runner} in {time.time() - started:.0f} s", flush=True)
-    fine = check_calls(game, runner, args, cases) if command == "check" else check_runs(game, runner, args, cases, flow)
+    fine = (check_calls(game, runner, args, cases) if command == "check" else check_rewinds(game, runner, args, cases)
+            if command == "rewind" else check_runs(game, runner, args, cases, flow))
     return 0 if fine else 1

@@ -94,7 +94,6 @@ void kr_overlay_run_draw(void);
 
 void kr_runtime_init(void);
 void kr_bios_install(kr_ctx *c);
-void kr_call(kr_ctx *c, uint32_t target);
 
 #define MAX_SHOTS 32
 
@@ -1786,7 +1785,8 @@ static void on_safe_point(kr_ctx *c, void *user) {
     }
     if (save_path && safe_points == save_at) {
         if (!write_state(c, save_path)) {
-            fprintf(stderr, "katana-recomp: state: could not write %s\n", save_path);
+            fprintf(stderr, kr_port_depth ? "katana-recomp: state: no state for %s: a routine of the port's waits there\n" :
+                                            "katana-recomp: state: could not write %s\n", save_path);
             finish(1);
         }
         say("saved", save_path);
@@ -1794,7 +1794,7 @@ static void on_safe_point(kr_ctx *c, void *user) {
     if (save_wanted) {
         save_wanted = 0;
         SDL_CreateDirectory(state_folder);
-        say(write_state(c, quick) ? "saved" : "could not save", quick);
+        say(kr_port_depth ? "cannot save here" : write_state(c, quick) ? "saved" : "could not save", quick);
     }
     if (load_wanted) {
         load_wanted = 0;
@@ -2076,6 +2076,8 @@ void kr_overlay_leave_online(void) {
     leave_online_pending = 1;
 }
 
+static int own_stack;                       /* the game has one (kr_stack.c) */
+
 /* Wait for the session to form: every player in, for the host; the host's welcome, for a guest. */
 static int go_online(int hosting, unsigned port, unsigned online_players, unsigned delay, const char *address,
                      const char *relay, uint32_t room, int relay_host) {
@@ -2091,7 +2093,8 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
     }
     uint8_t features = !classic_mode && net_probe ? net_probe() : 0;
     kr_net_offer(net, features);
-    kr_net_offer_port(net, kr_port_off ? 0 : kr_port_revision());
+    /* Without a stack of the game's own a frame that ends in C has its safe point later than the others have it. */
+    kr_net_offer_port(net, kr_port_off || !own_stack || !kr_port_revision() ? 0 : kr_port_revision() + KR_SAFE_POINT_RULES);
     if (hosting)
         fprintf(stderr, "katana-recomp: online: hosting %u players on UDP port %u\n", online_players,
                 (unsigned)kr_net_listening(net));
@@ -2434,6 +2437,7 @@ int main(int argc, char **argv) {
     kr_runtime_init();
     kr_files_register_state();
     kr_backup_register_state();
+    own_stack = kr_stack_register_state();
     kr_state_block("play-frames", &frame, sizeof frame, KR_STATE_HOST);
     kr_state_block("play-requests", &requests, sizeof requests, KR_STATE_HOST);
     kr_state_block("play-safe-points", &safe_points, sizeof safe_points, KR_STATE_HOST);
@@ -2520,7 +2524,7 @@ int main(int argc, char **argv) {
     kr_host_attach(&host);
     open_audio();
     second_start = SDL_GetTicksNS();
-    kr_call(c, base);
+    kr_run(c, base);
     fprintf(stderr, "katana-recomp: entry point returned\n");
     finish(0);
     return 0;

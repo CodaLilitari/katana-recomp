@@ -8,11 +8,24 @@ Recompiled code runs on the host's stack: a guest function is a C function, and 
 
 A **safe point** is that moment in the outermost `kr_call`: nothing generated is on the host's stack, and the guest is wholly its context, its memories and its devices. With safe points on (`kr_safe_points`), the runtime makes one after each vertical blank:
 
-- The vertical blank asks for one. The first event after it at a poll that a continuation resumes exactly (a loop's back edge, `KR_POLL_AT`, or where an interrupt returns) gives it, if only the outermost `kr_call` is open: not inside an interrupt handler, and not inside a native library's call into the game (`kr_lib_call`).
+- The vertical blank asks for one. The first event after it at a poll that a continuation resumes exactly (a loop's back edge, `KR_POLL_AT`, or where an interrupt returns) gives it, if only the outermost `kr_call` is open: not inside an interrupt handler, and not inside a native library's call into the game (`kr_lib_call`). While either of these runs, `kr_safe_point_held` is not 0.
 - A function's entry is not such a poll unless the function also loops back to it: resuming there would run `KR_ENTER` again and charge its 24 cycles twice. The runtime waits for the next event. Events come at least once a scan line (`kr_dev.c` keeps the timers fresh), so the safe point is rarely more than a line after the blank.
 - Going on from a forced safe point is exactly what the poll would have done next (`goto` the back edge's label), so **turning safe points on does not change a run.** `test_state.c` checks this on synthetic code, and on a game the whole trace log stays the same, byte for byte (OpenDemolition's [state.md](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/state.md)).
 
 The function given to `kr_safe_points` runs at each safe point and may save, load or take a fingerprint. Loading there replaces the context, so the outermost `kr_call` goes on from the loaded `c->resume`.
+
+### C that waits
+
+A game's own routine rewritten in C ([port.md](port.md)) does keep something on the host's stack: its variables, and where it is. If frames go by while it runs, as in a menu or while it waits for the disc, they have no safe point by the rules above. So a front end calls `kr_stack_register_state()` and starts the game with `kr_run` instead of `kr_call`. **Then the game has a stack for itself** ([`kr_stack.c`](../runtime/src/kr_stack.c), 8 MB of which only what is touched takes memory), and a safe point can also be:
+
+- where a routine in C is, at any poll of its own, whether an interrupt came there or not;
+- where generated code is that C has called, by the same rules as above up to that call.
+
+At a safe point the game's stack is left as it is, and the function given to `kr_safe_points` runs on the host's own one. A [rewind checkpoint](#rewinding) keeps a copy of what is on the game's stack, a few kilobytes, and a rewind puts it back at the same addresses. So the game goes on in the middle of the same calls. On a front end's side nothing changes: its hooks for a frame, a render and a frame read back run on the host's stack too (`kr_on_host_stack`), since a graphics driver may not like another one.
+
+- **A snapshot is refused there.** It can be loaded by another build or another run, where the same functions are at other addresses. `kr_state_save` writes nothing while C waits, and the front ends say so. A snapshot from elsewhere can be loaded at any time: the calls that were going on are left behind.
+- **Pages that C holds.** Checkpoints copy only pages marked as written, and `EDIT` in `kr_port.h` marks a page when C asks for its address, which may be long before it writes there. So the runtime notes which pages the routines now running were given (`kr_port_held`), and those count as written again after each checkpoint and each rewind.
+- **Which processors.** x86-64 and AArch64, on Linux, macOS and Windows (there only x86-64). Elsewhere, and under the address sanitizer, which keeps notes of its own about every stack, the game runs on the host's stack as before, and frames that go by in C have no safe point. Rollback gets over some of those by going back further.
 
 ## What a snapshot holds
 
@@ -46,7 +59,7 @@ A snapshot is `KRSTATE1`, a version, the number of parts, then the context (`cpu
 | `KR_STATE_LOAD=FILE` | load one at the first safe point, and go on from there |
 | `KR_STATE_TEST=N:M` | save at N, run to M, load, run to M again, and compare every safe point's two fingerprints between the passes; then stop, with status 1 at the first difference |
 | `KR_STATE_STOP=M` | stop at safe point M |
-| `KR_STATE_REWIND=E:B` | a [rewind checkpoint](#rewinding) at every safe point, and at every Eth one reached for the first time, back B and on again: each safe point gone through again must give the fingerprints it gave the first time (status 1 at the first that does not) |
+| `KR_STATE_REWIND=E:B` | a [rewind checkpoint](#rewinding) at every safe point, and at every Eth one reached for the first time, back B and on again: each safe point gone through again must give the fingerprints it gave the first time (status 1 at the first that does not). At the end it says at how many of them [C waited](#c-that-waits). |
 | `KR_STATE_VERIFY_PAGES=1` | with `KR_STATE_REWIND`, compare every page not marked as written at each checkpoint: a page found changed is a writer that does not mark, and fails the run |
 
 The number of a safe point is itself part of the state (the runner's HOST block), so the lines of a run that loaded a snapshot carry on from the run that saved it, and two files can be compared line by line.

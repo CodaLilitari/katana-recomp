@@ -13,7 +13,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE = ("core", "dev", "bios", "disc", "aica", "mixer", "maple", "state")
+CORE = ("core", "dev", "bios", "disc", "aica", "mixer", "maple", "state", "stack")
 PREVIEW = ("texture", "sample", "geometry", "material", "scene", "raster", "capture")
 SUITES = {
     "aica": ("aica", "mixer", "state"),
@@ -36,6 +36,7 @@ SUITES = {
     "disc_audio": CORE,
     "resume": CORE,
     "port": CORE,
+    "stack": CORE,
     "sample": (*CORE, "texture", "sample"),
     "scene": ("scene",),
     "geometry": ("geometry",),

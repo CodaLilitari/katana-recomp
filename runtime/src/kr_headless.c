@@ -65,7 +65,7 @@ static struct {
     uint64_t rewind_every, rewind_back;
     uint64_t (*seen)[2];             /* KR_STATE_REWIND: each safe point's fingerprints, the first time */
     uint64_t seen_count, seen_cap;   /* not part of the state: they outlast a rewind */
-    uint64_t rewinds, again;         /* rewinds made, safe points gone through again */
+    uint64_t rewinds, again, in_c;   /* rewinds made, safe points gone through again, and those where C waited */
 } state;
 
 static int state_count(const char *p, uint64_t *value) {
@@ -93,6 +93,14 @@ static int state_write(kr_ctx *c, const char *path) {
     if (f && fclose(f)) ok = 0;
     free(buffer);
     return ok;
+}
+
+/* Where a snapshot was wanted and there can be none */
+static void state_c_waits(void) {
+    if (!kr_port_depth) return;
+    fprintf(stderr, "katana-recomp: state: no snapshot at safe point %llu: the port's routine at %08X waits there\n",
+            (unsigned long long)state.at, kr_port_outermost);
+    exit(1);
 }
 
 static int state_read(kr_ctx *c, const char *path) {
@@ -138,6 +146,7 @@ static void state_safe_point(kr_ctx *c, void *user) {
                 state_stop(why, 1);
             }
             state.again++;
+            state.in_c += kr_port_depth != 0;
             if (!kr_state_checkpoint(c, state.at)) state_stop("rewind: could not take a checkpoint", 1);
             return;                         /* its line, its save and its test were done the first time */
         }
@@ -158,6 +167,7 @@ static void state_safe_point(kr_ctx *c, void *user) {
         fflush(state.hashes);
     }
     if (state.save_file && state.at == state.save_at) {
+        state_c_waits();
         if (!state_write(c, state.save_file)) {
             fprintf(stderr, "katana-recomp: state: could not write %s\n", state.save_file);
             exit(1);
@@ -167,6 +177,7 @@ static void state_safe_point(kr_ctx *c, void *user) {
     }
     if (state.test_to) {
         if (state.pass == 0 && state.at == state.test_from) {
+            state_c_waits();
             state.snapshot_size = kr_state_size();
             state.snapshot = malloc(state.snapshot_size);
             if (!state.snapshot || kr_state_save(c, state.snapshot, state.snapshot_size) != state.snapshot_size)
@@ -222,6 +233,7 @@ static int state_report(void) {
     fprintf(stderr, "katana-recomp: state: %llu rewinds of %llu safe points; %llu safe points gone through again, "
             "each the same", (unsigned long long)state.rewinds, (unsigned long long)state.rewind_back,
             (unsigned long long)state.again);
+    if (state.in_c) fprintf(stderr, "; a routine in C waited at %llu", (unsigned long long)state.in_c);
     if (getenv("KR_STATE_VERIFY_PAGES"))
         fprintf(stderr, "; %lu pages written and not marked", kr_state_unmarked());
     fprintf(stderr, "\n");
@@ -336,19 +348,23 @@ static int valid_vector(uint32_t address) {
 
 /* KR_WATCH_HASH=ADDRESS:FILE: at every entry of this watched function a line with its number, the
  * virtual cycle and a fingerprint of what the game may still read (kr_state_hash_live).
- * Behind it is the routine of a port that waits in C, or 0: nothing can go back to such a frame.
+ * Where a port's routine waits in C, the recompiled game has what that routine and those it has
+ * called work with in registers and on the stack, and the C has it elsewhere. So this is left out
+ * there. Behind the fingerprint is then the routine, and the stack pointer it was entered with.
+ * KR_WATCH_HASH_LIKE=FILE: leaving out the same where the run did that wrote this file. It is the
+ * recompiled game's, with the same entries.
  * KR_WATCH_HASH_WITHOUT=FROM-TO,...: leaving these parts of main memory out, with "matrix" as one
  * of them the second bank of floats too, and with "mac" MACH and MACL.
  * KR_WATCH_HASH_SAVE=NUMBER:FILE: a save state at this one of the entries, where the run ends. */
 static uint32_t hash_at;
 static int hash_no_matrix, hash_no_mac;
-static FILE *hash_file;
+static FILE *hash_file, *hash_like;
 static uint64_t hash_save_at;
 static const char *hash_save_file;
 static kr_state_range hash_without[KR_STATE_RANGES];
 static unsigned hash_ranges;
 
-static int parse_hash(const char *p, const char *without, const char *save) {
+static int parse_hash(const char *p, const char *without, const char *save, const char *like) {
     if (without) {
         for (;;) {
             kr_state_range r;
@@ -375,7 +391,8 @@ static int parse_hash(const char *p, const char *without, const char *save) {
         if (!state_count(save, &hash_save_at) || !hash_save_at || !colon || !colon[1]) return 0;
         hash_save_file = colon + 1;
     }
-    if (!p) return !without && !save;
+    if (!p) return !without && !save && !like;
+    if (like && !(hash_like = fopen(like, "r"))) return 0;
     if (!parse_word(&p, &hash_at) || *p++ != ':' || !*p) return 0;
     unsigned i = kr_watch_heads[KR_WATCH_BUCKET(hash_at)];
     while (i && watches[i].address != hash_at) i = watches[i].next;
@@ -384,10 +401,22 @@ static int parse_hash(const char *p, const char *without, const char *save) {
 
 static void write_hash(const kr_ctx *c, uint64_t number) {
     kr_ctx seen = *c;
+    uint32_t routine = kr_port_depth ? kr_port_outermost : 0u, stack = kr_port_depth ? kr_port_stack : 0u, their_stack;
+    if (hash_like) {
+        char line[128];
+        if (!fgets(line, sizeof line, hash_like)) fclose(hash_like), hash_like = NULL;
+        else if (sscanf(line, "%*u %*u %*x %*x %x", &their_stack) == 1 && their_stack) stack = their_stack;
+    }
+    if (stack) {
+        memset(seen.r, 0, sizeof seen.r);
+        seen.r[15] = stack;
+        memset(seen.fr, 0, sizeof seen.fr);
+        seen.pr = seen.q = seen.m = 0;
+    }
     if (hash_no_matrix) memset(seen.xf, 0, sizeof seen.xf);
     if (hash_no_mac) seen.mach = seen.macl = 0;
-    fprintf(hash_file, "%llu %llu %016llx %08x\n", (unsigned long long)number, (unsigned long long)kr_cycles,
-            (unsigned long long)kr_state_hash_live(&seen, hash_without, hash_ranges), kr_port_depth ? kr_port_outermost : 0u);
+    fprintf(hash_file, "%llu %llu %016llx %08x %08x\n", (unsigned long long)number, (unsigned long long)kr_cycles,
+            (unsigned long long)kr_state_hash_live(&seen, hash_without, hash_ranges), routine, routine ? stack : 0u);
     fflush(hash_file);
 }
 
@@ -447,6 +476,7 @@ void kr_trace_hit(uint32_t address, const kr_ctx *c) {
             write_hash(c, watches[i].count);
             if (hash_save_file && watches[i].count == hash_save_at) {
                 kr_ctx seen = *c;
+                kr_port_depth = 0;              /* to look at, not to go on from: the run ends here */
                 if (!state_write(&seen, hash_save_file)) state_stop("could not write the watched function's state", 1);
                 state_stop("saved at the watched function", 0);
             }
@@ -622,7 +652,6 @@ void kr_trace_check_timeout(void) {
     if (deadline_ms && monotonic_ms() >= deadline_ms) snapshot("timeout", 3);
 }
 #endif
-void kr_call(kr_ctx *c, uint32_t target);
 
 int main(int argc, char **argv) {
     if (argc < 2) {
@@ -633,6 +662,7 @@ int main(int argc, char **argv) {
     kr_runtime_init();
     kr_files_register_state();
     kr_backup_register_state();
+    kr_stack_register_state();
     if (!state_configure()) {
         fprintf(stderr, "katana-recomp: invalid KR_STATE_HASHES (a file to write), KR_STATE_SAVE (N:FILE), "
                         "KR_STATE_LOAD (FILE), KR_STATE_TEST (N:M, M after N), KR_STATE_STOP (N) or "
@@ -677,10 +707,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "katana-recomp: invalid KR_BOUNDARY (expected LOW:HIGH, even hexadecimal addresses)\n");
         return 2;
     }
-    if (!parse_hash(getenv("KR_WATCH_HASH"), getenv("KR_WATCH_HASH_WITHOUT"), getenv("KR_WATCH_HASH_SAVE"))) {
+    if (!parse_hash(getenv("KR_WATCH_HASH"), getenv("KR_WATCH_HASH_WITHOUT"), getenv("KR_WATCH_HASH_SAVE"), getenv("KR_WATCH_HASH_LIKE"))) {
         fprintf(stderr, "katana-recomp: invalid KR_WATCH_HASH (expected ADDRESS:FILE, with the address in KR_WATCH) or "
                         "KR_WATCH_HASH_WITHOUT (up to %u of FROM-TO in main RAM, \"matrix\" and \"mac\", with commas) or "
-                        "KR_WATCH_HASH_SAVE (NUMBER:FILE)\n",
+                        "KR_WATCH_HASH_SAVE (NUMBER:FILE) or KR_WATCH_HASH_LIKE (a FILE that KR_WATCH_HASH wrote)\n",
                 KR_STATE_RANGES);
         return 2;
     }
@@ -728,7 +758,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "katana-recomp: could not open the disc or read IP.BIN\n");
         return 1;
     }
-    kr_call(c, base);
+    kr_run(c, base);
 #ifdef KR_TRACE
     dump_trace(-1);                 /* a boot entry point returning is a diagnostic stop */
 #endif

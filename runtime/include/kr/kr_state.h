@@ -14,10 +14,15 @@
  * in an interrupt handler or in a native library's call into the game. Resuming there is
  * exactly what the poll would have done, so turning safe points on does not change a run.
  *
+ * A routine written in C (kr_port.h) does keep something on the host's stack. A game that has a
+ * stack of its own (kr_run) can have safe points while such a routine waits, too: a rewind
+ * checkpoint keeps that stack. In others they wait until the routine has returned.
+ *
  * The state is made of parts, each registered by the module that owns it: a block is
  * copied as it is, and a part with code saves and loads itself. Parts marked GAME are
  * what the game can observe, and are what kr_state_hash covers; HOST parts (the mixer's
- * voices, a front end's counters) are restored too but not hashed.
+ * voices, a front end's counters) are restored too but not hashed. A part that is only good for
+ * going back in this very run is marked REWIND_ONLY: it is in no snapshot.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -29,7 +34,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { KR_STATE_GAME = 1u, KR_STATE_HOST = 2u };
+enum { KR_STATE_GAME = 1u, KR_STATE_HOST = 2u, KR_STATE_REWIND_ONLY = 4u };
 
 /* A block: size bytes at data, fixed for the run. Registering a name again replaces it. */
 void kr_state_block(const char *name, void *data, size_t size, unsigned flags);
@@ -45,7 +50,8 @@ void kr_state_block_pages(const char *name, void *data, size_t size, unsigned fl
 /* A part with code: its size may change, and it may hold what cannot be copied as it is
  * (a pointer: save writes none, and load keeps its own). load gets exactly what save wrote,
  * first with apply 0, to say whether it can take it (1) or not (0), then, if every part
- * can, with apply 1 to take it. */
+ * can, with apply 1 to take it. A REWIND_ONLY part is told that a snapshot has been loaded by a
+ * call with no bytes and apply 1. */
 typedef struct {
     size_t (*size)(void *user);
     void (*save)(void *user, uint8_t *out);
@@ -58,7 +64,8 @@ void kr_state_part(const char *name, const kr_state_code *code, unsigned flags);
  * unchanged since the last: what goes into a checkpoint instead of what save writes. keep
  * writes size bytes that stand for the part as it is now, and back puts it back to that; drop
  * says that a checkpoint with such bytes is gone. From keep to drop the part has to leave alone
- * whatever the bytes refer to. Snapshots and fingerprints use save and load as before. */
+ * whatever the bytes refer to. Both keep and back come after the blocks with pages, whose marks are
+ * cleared then: they may mark some again. Snapshots and fingerprints use save and load as before. */
 typedef struct {
     size_t size;
     void (*keep)(void *user, uint8_t *out);
@@ -72,10 +79,21 @@ void kr_state_part_keep(const char *name, const kr_state_keep *keep);      /* of
 typedef void (*kr_safe_point_fn)(kr_ctx *c, void *user);
 void kr_safe_points(kr_safe_point_fn fn, void *user);
 
+/* kr_call(c, entry), for a whole game: on a stack of its own if kr_stack_register_state has made one,
+ * which returns whether it could (kr_stack.c has code for the usual processors), or else on this one. */
+int kr_stack_register_state(void);
+void kr_run(kr_ctx *c, uint32_t entry);
+/* fn(arg) on the other stack, which is the one a graphics driver knows: a front end's hooks (kr_host.h) run there. */
+void kr_on_host_stack(void (*fn)(void *arg), void *arg);
+/* Two players compare fingerprints at safe points, so these have to be at the same places in the C of a port as
+ * well (kr_net.h). One more with every change to where they are, or to what C leaves behind. */
+#define KR_SAFE_POINT_RULES 2u
+
 /* At a safe point only. A snapshot is the context and every part, with their names; the
- * order parts were registered in does not matter. */
+ * order parts were registered in does not matter. There is none while a routine in C waits
+ * (kr_port_depth): another process could not go on inside it. */
 size_t kr_state_size(void);
-size_t kr_state_save(const kr_ctx *c, uint8_t *out, size_t size);   /* bytes written; 0 if size is short */
+size_t kr_state_save(const kr_ctx *c, uint8_t *out, size_t size);   /* bytes written; 0 if size is short or C waits */
 /* 1 if loaded. 0 if it is not a snapshot of the parts registered now (another build or
  * other options) or not of a safe point: then nothing has changed. */
 int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size);
@@ -113,12 +131,19 @@ int kr_state_verifying(void);
 void kr_state_unmarked_found(const char *where, size_t offset);
 
 /* For the runtime. The core says how to tell a place to stop: whether a continuation
- * resumes exactly at a guest address, and how many kr_calls are open. A vertical blank
- * asks for a safe point; an event at a poll at pc may give one; the outermost kr_call
+ * resumes exactly at a guest address. A vertical blank asks for a safe point; an event at a
+ * poll at pc may give one; the outermost kr_call, or whatever has called generated code from C,
  * reports reaching it before it goes on. */
-void kr_safe_point_core(int (*resumable)(uint32_t pc), const unsigned *open_calls);
+extern unsigned kr_call_depth;      /* how many kr_calls are open */
+extern unsigned kr_call_here;       /* and how many there are at the innermost of those places: nothing between may be left */
+void kr_safe_point_core(int (*resumable)(uint32_t pc));
 extern int kr_safe_point_due;
 void kr_safe_point_offer(kr_ctx *c, uint32_t pc);
 void kr_safe_point_reached(kr_ctx *c);
+/* While the game is on a stack of its own: leave goes to the other one, where kr_run calls the function
+ * of kr_safe_points, and returns 1 when the game goes on. errand calls a function there. */
+void kr_safe_point_stack(int (*leave)(void), void (*errand)(void (*fn)(void *arg), void *arg));
+void kr_safe_point_now(kr_ctx *c);
+void kr_go_on(kr_ctx *c);           /* as the outermost kr_call goes on after an interrupt: at c->resume */
 
 #endif

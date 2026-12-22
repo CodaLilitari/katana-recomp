@@ -6,6 +6,7 @@
 #include "kr/kr.h"
 #ifdef AFTERGLOW_AGAIN
 #include "kr/kr_overlay.h"
+#include "kr/kr_port.h"
 #endif
 
 #include <math.h>
@@ -293,7 +294,21 @@ static void read_back(kr_ctx *c, const char *path) {
  * AFTERGLOW_MENU=FROM:TO says, as a game's own overlay menu would be. */
 static unsigned menu_from, menu_to;
 
-/* And frames without a safe point, as when a port's C waits for something: AFTERGLOW_WAITS=FROM:TO */
+/* The loop as a routine of a port, in C: frames end in the middle of it, and how far it is stands nowhere but on its
+ * stack. It writes that down now and then, for a fingerprint. AFTERGLOW_IN_C=1 */
+static void draw_again_in_c(kr_ctx *c) {
+    kr_port_depth++;
+    kr_port_outermost = 0x8C010200u;
+    kr_port_stack = c->r[15];
+    for (unsigned turn = 1;; turn++) {
+        SPEND(1024);
+        if (turn % 3256u) continue;
+        kr_write32(c, 0x005F8014u, 1);
+        kr_write32(c, 0x8C200008u, turn);
+    }
+}
+
+/* And frames without a safe point, as when native code waits for the game: AFTERGLOW_WAITS=FROM:TO */
 static unsigned waits_from, waits_to;
 
 static int between(unsigned from, unsigned to) {
@@ -357,10 +372,11 @@ static void start(kr_ctx *c) {
      * pack's image read in the background shows in a later one. Written as generated code
      * is, its count in a register and its poll at the back edge, so that a safe point can
      * be made there and a save state go on from it. */
+    if (getenv("AFTERGLOW_IN_C")) draw_again_in_c(c);
     c->r[8] = 1;
     KR_POLL_AT(1024, AGAIN);
 again:
-    if (waits_to) kr_port_depth = (unsigned)between(waits_from, waits_to);
+    if (waits_to) kr_safe_point_held = (unsigned)between(waits_from, waits_to);
     if (c->r[8] % 3256u == 0) kr_write32(c, 0x005F8014u, 1);
     if (c->r[8] == 5000u && getenv("AFTERGLOW_READ_BACK")) read_back(c, getenv("AFTERGLOW_READ_BACK"));
     if (c->r[8] == 20000u && getenv("AFTERGLOW_DIFFER")) kr_write32(c, 0x8C200000u, 1);   /* a machine that differs */

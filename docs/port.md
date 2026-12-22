@@ -27,7 +27,7 @@ The recompiled routine stays in the build. It is what a check compares with, and
 | | |
 | --- | --- |
 | `VIEW(type, address)` | A pointer to read through: main memory, or the operand cache used as memory from `0x7C000000` |
-| `EDIT(type, address)` | A pointer to write through. It marks the pages of main memory, and rewinding and online play copy only marked pages. |
+| `EDIT(type, address)` | A pointer to write through, good until the routine returns. It marks the pages of main memory, and rewinding and online play copy only marked pages. |
 | `CACHE(type, address)` | The same for what is always in the operand cache, without looking which it is |
 | `QUEUE(type, address)`, `SEND(address)` | A store queue, and sending it off |
 | `kr_read32(c, address)` and its like | Hardware registers |
@@ -44,7 +44,12 @@ The recompiled routine stays in the build. It is what a check compares with, and
 
 **Interrupts.** One that comes at an `ENTER` or a `SPEND` is taken there. The game's handler runs, and the C goes on. The handler may also wake another of the game's tasks, as Demolition's disc library does: that task then runs on top of the waiting C until it gives the CPU back (`kr_port_event` in `kr_core.c`).
 
-**The end of a frame.** Rewinding goes back to a [safe point](state.md#safe-points), where nothing of the game is on the host's stack. Inside a C function there can be none, so a safe point waits until the function has returned. That is soon enough for a function that only works. But one that waits for something while frames go by, like the disc, leaves those frames without a safe point, and so does everything that calls it. **Such routines stay recompiled for now.** `runs` names any that do not. Online the player gets over frames like that by going back further, but then it plays all of them again for one wrong guess. A port that has come up to a game's menus and its main loop needs another way: the game on a stack of its own, which a checkpoint can keep.
+**The end of a frame** may come in the middle of a routine in C, whether that waits for something or just works. Rewinding goes back there all the same, since the game has [a stack for itself](state.md#c-that-waits) that a checkpoint keeps. So a routine can wait for the disc, and a menu or the main loop can be in C too. Two things follow from it:
+
+- **Nothing may be kept anywhere but in the game's memory and in local variables.** A `static` variable or allocated memory is not part of a checkpoint, and after a rewind it would hold what has not happened yet.
+- **Only one of the game's tasks can be in C at a time.** If a task in C is interrupted and another one runs, that one is on top of it on the same stack until it gives the CPU back.
+
+A save state is refused while C waits.
 
 **Floats.** Keep the order of the operations. The SH-4 rounds as the game told it to, Demolition's towards zero, and `a * b * c` in another order gives another number. A float becomes a whole number through `kr_ftrc_f`, which has an answer for every float.
 
@@ -63,6 +68,7 @@ They are in [`tools/port`](../tools/port). A game has a small script that descri
 | `coverage` | How much of the game is C |
 | `check BOOT DISC --work D` | Compares every routine in C with the original, call by call |
 | `runs BOOT DISC --work D` | Plays each run with the C and without, and compares every frame |
+| `rewind BOOT DISC --work D` | Plays each run with the C, and once more going back eight frames at every ninth and on again |
 
 **What `read` prints is made from the game's code. Read it, never commit it.** It works out what a routine is given and what its callers read of what it returns ([`flow.py`](../tools/port/flow.py)), follows constants through branches, and names what the game's symbol tables name:
 
@@ -97,9 +103,11 @@ Not every call is compared, or a check would take days. In each run it is the fi
 
 `runs` is the other half: the C really takes the original's place for a whole run. At every frame it compares a fingerprint of all that the game can still read (`KR_WATCH_HASH` in [headless builds](headless.md#repeat-a-guest-time-checkpoint)), with the same virtual clock. Where two runs part, it plays both again up to that frame and says which addresses differ, and in which registers.
 
-A frame may not come while a routine in C is still waiting for something ([above](#what-the-c-has-to-respect)). If one does, `runs` fails and says which routine it was, and for how many frames.
+If a frame ends while a routine in C waits, the original has in registers and on its stack what the C has in local variables. So both leave out the registers then, and the stack from where that routine was entered. `runs` says at how many frames that was so, and in which routines. This is also how the ones are compared that go on for many frames or never return, like a menu or the main loop. `check` cannot: a call has to end before it can be compared. The game's script names them under `waits`, `check` plays the original, and compares what that calls.
 
 Both of these runs clear the stack a routine has used when it returns. What the C leaves there is not what the recompiled routine leaves, and a later routine can bring it back to light: a name in a buffer of 32 bytes has something behind its end that nobody ever set or reads.
+
+`rewind` is for online play. It plays each run as rollback would, going back all the time, into the middle of C too. Every frame gone through again has to be what it was the first time, the run has to end as one without that, and every page that the C wrote has to be marked. A variable that is not part of a checkpoint shows here.
 
 Two things a check cannot see. If all calls of a routine come through a pointer, its result is what any such call reads, which may be too much. (Of those that a library makes only `r0` counts.) And a run only reaches part of the game: `check` says how much.
 
@@ -141,6 +149,7 @@ Two players compare their whole memory, the dead stack included, so both have to
 ## Tests
 
 - [`tests/test_port.c`](../tests/test_port.c), in `tools/test_runtime.py`: time, interrupts at an entry and in a loop, another task in between, calls from C into code that unwinds, room on the stack, the registers it gives back, and the pages that get marked
-- [`tests/test_port.py`](../tests/test_port.py): the tools on a made-up game of five routines assembled in the test. On Linux it also builds that game with a port, which has to pass, and then with seven mistakes that have to be found. Others ask the boot ROM about the drive, wait for a frame, and leave [something to chance](#what-the-original-leaves-to-chance), and one is made to do what it never does by itself.
+- [`tests/test_port.py`](../tests/test_port.py): the tools on a made-up game of five routines assembled in the test. On Linux it also builds that game with a port, which has to pass, and then with seven mistakes that have to be found. Others ask the boot ROM about the drive, wait while frames go by, and leave [something to chance](#what-the-original-leaves-to-chance), and one is made to do what it never does by itself.
+- [`tests/test_stack.c`](../tests/test_stack.c): C that waits while frames go by, one routine in another, with generated code and another task in between, and a run that goes back into all of that again and again
 - `tools/test_net.c`: agreeing on the port, with a build from before ports on either side
-- `tools/test_play.py`: a rollback session with frames that have no safe point
+- `tools/test_play.py`: rollback sessions in which every frame ends in the middle of a routine in C, and with frames that have no safe point

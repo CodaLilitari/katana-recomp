@@ -12,7 +12,8 @@
  * Not compared: what is thrown away. That is the stack below its pointer, and what is left in
  * the registers a routine need not keep, unless some caller reads it as a result (flow.py).
  *
- *     PORT_CHECK        check, or play: ours instead of the original, or original
+ *     PORT_CHECK        check, or play: ours instead of the original, or original. Of routines that go on for many
+ *                       frames (Game.waits) check only plays the original: it has to come back to be compared.
  *     PORT_CHECK_ONLY   addresses with commas: only these are checked
  *     PORT_CHECK_EVERY  N: after a routine's first 20,000 calls, compare one in N
  *     PORT_CHECK_SHOW   addresses with commas: prints what these are called with, and from where
@@ -27,6 +28,7 @@
  */
 #include "check.h"
 #include "kr/kr_port.h"
+#include "kr/kr_state.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -680,11 +682,12 @@ __attribute__((constructor)) static void set_up(void) {
     twin = calloc(1, RAM_BYTES);
     before_event = calloc(1, RAM_BYTES);
     if (!twin || !before_event || atexit(report)) exit(1);
+    kr_state_block("port-check-frames", &frames, sizeof frames, KR_STATE_REWIND_ONLY);     /* for calls by frame */
     for (uint32_t i = 0; i < check_count; i++) {
         char address[16];
         snprintf(address, sizeof address, "%08x", check_table[i].address);
         if (!check_table[i].ours || (only && *only && !strstr(only, address))) continue;
-        check_table[i].mode = !tidy ? CHECK : !strcmp(how, "play") ? PLAY : OFF;
+        check_table[i].mode = !tidy ? check_table[i].waits ? OFF : CHECK : !strcmp(how, "play") ? PLAY : OFF;
     }
 }
 

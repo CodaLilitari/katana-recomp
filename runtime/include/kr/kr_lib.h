@@ -22,7 +22,9 @@ static inline uint32_t kr_lib_call(kr_ctx *c, uint32_t target, uint32_t a, uint3
     c->r[5] = b;
     c->r[6] = d;
     c->r[7] = e;
+    kr_safe_point_held++;               /* no save or rewind while the replacement waits for this */
     kr_call(c, target);
+    kr_safe_point_held--;
     if (c->resume) {
         fprintf(stderr, "katana-recomp: the function at %08x called from a native replacement "
                         "did not return (it continues at %08x)\n", target, c->resume);

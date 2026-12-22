@@ -57,7 +57,7 @@ unsigned short kr_net_listening(const kr_net *n);
 void kr_net_offer(kr_net *n, uint8_t features);
 uint8_t kr_net_features(const kr_net *n);
 
-/* Which port this machine has (kr_port_revision), before the first poll; 0 for none. Two players
+/* Which port this machine has (kr_port_revision and KR_SAFE_POINT_RULES), before the first poll; 0 for none. Two players
  * may run it if both have the same, which kr_net_same_port says once the session is ready. A
  * build from before ports, or a larger group, never has the same. */
 void kr_net_offer_port(kr_net *n, uint32_t revision);

@@ -247,9 +247,9 @@ STATE_LINE = re.compile(r"^(\d+) (\d+) ([0-9a-f]{16}) ([0-9a-f]{16})$", re.M)
 
 def check_states(run, exe, boot, tmp, env):
     """Save states: returns what is wrong, or None."""
-    def play(name, *options, staged=None):
+    def play(name, *options, staged=None, **more):
         hashes = tmp / f"{name}-hashes.txt"
-        extra = {"KR_STATE_HASHES": str(hashes), **({"KR_PLAY_INPUT": staged} if staged else {})}
+        extra = {"KR_STATE_HASHES": str(hashes), **({"KR_PLAY_INPUT": staged} if staged else {}), **more}
         result = subprocess.run([*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "40",
                                  "--states", "states", *options], cwd=tmp, env={**env, **extra},
                                 capture_output=True, text=True, timeout=120)
@@ -275,6 +275,17 @@ def check_states(run, exe, boot, tmp, env):
     for line in first + second:
         if seen.setdefault(line[0], line) != line:
             return f"safe point {line[0]} came out two ways: {seen[line[0]]} and {line}"
+    # Where a routine in C waits as frames go by (the scene's loop written as one) nothing can be saved, and what was
+    # saved elsewhere is loaded over it: the run is then the one it was saved in.
+    data = (tmp / "states/quick.state").read_bytes()
+    status, log, over = play("in-c", staged="8:+F5,9:-F5,14:+F9,15:-F9", AFTERGLOW_IN_C="1")
+    if status or [n for n, *_ in over] != [*range(1, 15), *range(21, 40)] or over[14:] != second[11:] or \
+            data != (tmp / "states/quick.state").read_bytes() or \
+            "state: cannot save here states/quick.state at safe point 9" not in log:
+        return f"F5 and F9 while C waits: status {status}, safe points {[n for n, *_ in over]}\n{log}"
+    status, log, _ = play("in-c-save", "--save-state", "10:in-c.state", AFTERGLOW_IN_C="1")
+    if status != 1 or (tmp / "in-c.state").exists() or "no state for in-c.state: a routine of the port's waits there" not in log:
+        return f"--save-state while C waits: status {status}\n{log}"
     # A run without sound saves two seconds in, and one with sound (to SDL's dummy device) goes on
     # from there: what the first did not mix is mixed at once and not handed over.
     status, log, _ = play("silent", "--save-state", "120:silent.state", "--frames", "121")
@@ -359,10 +370,12 @@ def check_rollback_check(run, exe, boot, tmp, env):
                 re.findall(r"input: frame .*", log), picture.read_bytes() if picture.is_file() else None)
 
     # Presses, one of them held at frame 30, which is compared; and a state saved at frame 20 and loaded
-    # at frame 40: the checkpoints start again there.
-    for name, staged in (("plain", "10:+J,12:-J,28:+K,35:-K"), ("loads", "10:+J,12:-J,20:+F5,21:-F5,40:+F9,41:-F9,50:+K,52:-K")):
-        want = play(f"{name}-without", KR_PLAY_INPUT=staged)
-        got = play(f"{name}-check", "--rollback-check", "5", KR_PLAY_INPUT=staged)
+    # at frame 40: the checkpoints start again there; and frames that end in the middle of a routine in C.
+    presses = "10:+J,12:-J,28:+K,35:-K"
+    for name, staged, extra in (("plain", presses, {}), ("in-c", presses, {"AFTERGLOW_IN_C": "1"}),
+                                ("loads", "10:+J,12:-J,20:+F5,21:-F5,40:+F9,41:-F9,50:+K,52:-K", {})):
+        want = play(f"{name}-without", KR_PLAY_INPUT=staged, **extra)
+        got = play(f"{name}-check", "--rollback-check", "5", KR_PLAY_INPUT=staged, **extra)
         if want[0] or not want[4] or got[0] or got[2:] != want[2:]:
             return (f"--rollback-check, {name}: status {want[0]} and {got[0]}; the same fingerprints: {got[2] == want[2]}, "
                     f"readings: {got[3] == want[3]}, picture: {got[4] == want[4]}\n{got[1]}")
@@ -371,7 +384,7 @@ def check_rollback_check(run, exe, boot, tmp, env):
                          r"[\d.]+ ms, a frame played again [\d.]+ ms", got[1])
         # Each stretch of frames, from the first that has a safe point: the first five of it have
         # nothing yet to go back five frames to. Frame 70 ends the run before its own.
-        frames = sum(last - first - 4 for first, last in ([(1, 69)] if name == "plain" else [(1, 40), (21, 69)]))
+        frames = sum(last - first - 4 for first, last in ([(1, 40), (21, 69)] if name == "loads" else [(1, 69)]))
         if not said or int(said[2]) != frames or int(said[1]) != 5 * frames or int(said[3]) < 2:
             return f"--rollback-check, {name}: {said and said[0]}, expected {frames} rewinds\n{got[1]}"
     status, log, *_ = play("forgets", "--rollback-check", "5", AFTERGLOW_FORGETS="1")
@@ -464,7 +477,23 @@ def check_online(run, exe, boot, tmp, env):
         took = re.search(r"a frame played again ([\d.]+) ms; the longest stall to catch up was ([\d.]+) ms", log)
         if not took or (float(took[1]) > 0) != (count > 0) or float(took[2]) + 0.1 < float(took[1]):
             return f"rollback, {side}: {count} rollbacks, but the time to catch up reads {took and took[0]}\n{log}"
-    # Frames without a safe point, as when a port's C waits for something all through them: there is nothing to go
+    # The same with the scene's loop as a routine in C: every frame ends in the middle of it, and is gone back to there.
+    ended = {}
+    for name, extra, line in (("in-c", (), {}), ("in-c-rollback", ("--rollback", "8"), {"KR_NET_LAG": "120:20"})):
+        kept = {side: tmp / f"{name}-{side}.txt" for side in ("host", "guest")}
+        result, wrong = session(name, *({"KR_STATE_HASHES": str(kept[side]), "KR_PLAY_INPUT": keys, "AFTERGLOW_IN_C": "1", **line}
+                                        for side, keys in (("host", "10:+J,12:-J"), ("guest", "20:+K,22:-K"))), extra)
+        if wrong:
+            return wrong
+        host_status, host_log, guest_status, guest_log = result
+        for side, status, log in (("host", host_status, host_log), ("guest", guest_status, guest_log)):
+            ended[name, side] = kept[side].read_text(encoding="ascii").splitlines()[:58]
+            if status or len(ended[name, side]) < 58 or ended[name, side] != ended["in-c", "host"]:
+                return f"{name}, {side}: status {status}, {len(ended[name, side])} lines, not lockstep's\n{log}"
+    said = [int(n) for log in (host_log, guest_log) for n in re.findall(r"online: \d+ rollbacks, \d+ frames played again \(at most (\d+) at once", log)]
+    if len(said) != 2 or not 1 <= max(said) <= 9 or ended["in-c", "host"] == lockstep[:58]:
+        return f"in-c-rollback: at most {said} frames played again at once\n{host_log}\n{guest_log}"
+    # Frames without a safe point, as when native code waits for the game all through them: there is nothing to go
     # back to in there. A guess that was wrong is found behind them, and they are all played again. The guest presses
     # in the middle. Every frame that has a safe point is as in lockstep. The wait ends within a frame, so that one's
     # safe point comes later than in lockstep.
