@@ -91,6 +91,10 @@ With no host attached every hook is skipped, so headless runs behave exactly as 
 
 **Pacing.** The virtual clock is exactly 60 frames per second of 3,333,333 cycles. The front end sleeps at each vertical blank until the next 1/60 s of host time ([`kr_pace.h`](../runtime/play/kr_pace.h)). More than 4 ms late, it starts again from "now" instead of racing to catch up; online with rollback [the rules differ](online.md#rollback). Demolition's logic runs about ten times faster than real time on one modest core, so there is plenty of room.
 
+**The display.** Pictures wait for the display's own beat, so that none is shown in two halves (`--no-vsync` leaves that out). A display with fewer than 60 pictures a second would hold the game up with it, as many a 4K television does over HDMI, where Windows may have set it to 30 Hz. So the game waits only for one that says it shows 59 or more, and goes on at its own pace on any other. Should a display not say so, or say something else than it does, that shows: when 28 of the last 32 frames took more than a millisecond too long, the game stops waiting too. It looks again when the window comes to another display or the display changes its rate.
+
+This came from Andrei's PC on 22 December 2026. At 30 Hz nearly every frame of every build was late, v0.4.0's too, and the sound started again 278 times in ten seconds. With the television at 60 Hz, 1 of 599 frames was late. The rule for slow frames is tested on a made-up clock ([`tests/test_pace.c`](../tests/test_pace.c)), and nobody has played on a 30 Hz display with it yet.
+
 ## The GPU renderer
 
 [kr_gl.c](../runtime/play/kr_gl.c) draws one render request from the same inputs as the [CPU preview](preview.md), which remains the reference: the recorded parameters, the region array, texture memory and the PowerVR2 registers at the request. `kr_scene.c` and `kr_geometry.c` produce triangles with their ISP/TSP words; the renderer maps those onto GPU state and one shader pair.
@@ -170,7 +174,7 @@ A run that is held to 60 frames a second (no `--unthrottled`) says at its end ho
 katana-recomp: held to 60 frames a second: 3 of 4899 frames came more than 4 ms late, 1 of them by more than half a frame, the latest by 9.8 ms, 12 ms lost in all; the controls read 0.0 ms before the game had them
 ```
 
-A frame is late when its picture comes that much more than 1/60 s after the one before. A long load, a dragged window or a display slower than 60 Hz shows here too. Time lost is how much longer the run took than its frames should have. The last number is [the age of a reading of the controls](input.md#a-bindings-file) when the game gets it. After a match with rollback there is also [how long catching up took](online.md#rollback), and [`--rollback-check`](online.md#is-this-pc-quick-enough) asks that of a PC without a match. Player mode writes all of it to `last-run.log`.
+A frame is late when its picture comes that much more than 1/60 s after the one before. A long load or a dragged window shows here too. Time lost is how much longer the run took than its frames should have. The last number is [the age of a reading of the controls](input.md#a-bindings-file) when the game gets it. After a match with rollback there is also [how long catching up took](online.md#rollback), and [`--rollback-check`](online.md#is-this-pc-quick-enough) asks that of a PC without a match. Player mode writes all of it to `last-run.log`.
 
 ## Checking it
 

@@ -1,6 +1,6 @@
 /* The pace of a run (runtime/play/kr_pace.h) on a made-up clock: on time, late and made up for,
- * late and given up, a machine too slow, pictures on an even beat, and keeping time with others
- * over an uneven line.
+ * late and given up, a machine too slow, a display too slow, pictures on an even beat, and keeping
+ * time with others over an uneven line.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -141,6 +141,40 @@ static void an_even_beat(void) {
     CHECK(kr_pace_even(&p, t + 500 * MS) == 0);
 }
 
+/* A display that every frame waits for. With 30 or 50 pictures a second it is found out within half a second, with and
+ * without rollback. One with 59.94 is not too slow, nor is a load, a frame in three that has others to play again, or a run
+ * that others hold back. */
+static uint64_t on_display(kr_pace *p, uint64_t t, uint64_t work, uint64_t beat, uint64_t make_up) {
+    t += work;
+    kr_pace_shown(p, t);
+    t += beat - t % beat;
+    t += kr_pace_wait(p, t);
+    kr_pace_go(p, t, make_up);
+    return t;
+}
+static void too_slow_a_display(void) {
+    static const struct { double rate; int slow; } displays[] = {{24, 1}, {30, 1}, {50, 1}, {59.94, 0}, {60, 0}, {144, 0}};
+    for (unsigned d = 0; d < sizeof displays / sizeof displays[0]; d++)
+        for (unsigned back = 0; back < 2; back++) {
+            kr_pace p = {0};
+            uint64_t t = MS, beat = (uint64_t)(1e9 / displays[d].rate);
+            unsigned found = 0;
+            for (unsigned i = 1; i <= 3000 && !found; i++) {
+                t = on_display(&p, t, 4 * MS + i % 3u * MS, beat, back ? FRAME : KR_PACE_LATE);
+                if (kr_pace_too_slow(&p)) found = i;
+            }
+            CHECK(displays[d].slow ? found >= 28 && found <= 33 : !found);
+        }
+    kr_pace p = {0};
+    uint64_t t = frame(&p, MS, 0, FRAME);
+    for (unsigned i = 0; i < 3000; i++) {
+        kr_pace_with(&p, i % 200u < 40 ? 6.0 : 0.0);
+        t = frame(&p, t, i % 500u == 0 ? 900 * MS : i % 3u == 2 ? 30 * MS : 4 * MS, FRAME);
+        CHECK(!kr_pace_too_slow(&p));
+    }
+    CHECK(p.held > 100);
+}
+
 /* Level with the others, on a line that puts a single reading up to two frames out: nobody
  * slows down. Four frames ahead: 3 ms a frame, until less than one ahead, and then no more.
  * Behind: never. */
@@ -175,6 +209,7 @@ int main(void) {
     late();
     not_very_late();
     too_slow();
+    too_slow_a_display();
     again();
     an_even_beat();
     with_others();

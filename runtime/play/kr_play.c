@@ -108,6 +108,7 @@ static struct { unsigned starts, drops; int least, most; float slowest, fastest;
 static uint64_t frame, frame_limit, requests, presented_requests;
 static uint64_t second_start, second_frames, second_requests;   /* host nanoseconds */
 static kr_pace pace;                         /* holds the run to 60 frames a second */
+static int with_display = -1;                /* pictures wait for the display's own beat, too: nothing tears */
 static int fast_forward;                     /* somebody holds it (Tab) */
 static int sound_settling;                   /* a state was loaded in this frame (loaded, below) */
 static uint64_t input_at, input_age_ns;      /* when the controls were read, and how long before the game had them, in all */
@@ -1300,6 +1301,22 @@ static void poll_pad(int i, int modal, int entering) {
         kr_input_pad_axis(i, (unsigned)a, SDL_GetGamepadAxis(pads[i], (SDL_GamepadAxis)a));
 }
 
+/* Whether pictures wait for the display. One with fewer than 60 a second would slow the game down
+ * with it, as a 4K screen does over a cable that only carries 30. Most say how many they show.
+ * Where that does not help, frames last too long, one after the other (`slow`). */
+static void follow_display(int slow) {
+    const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+    double rate = mode ? (double)mode->refresh_rate : 0.0;      /* 0 if it does not say */
+    int wanted = vsync && !unthrottled, follow = wanted && !slow && !(rate > 0.0 && rate < 59.0);
+    if (wanted && !follow && with_display) {
+        if (slow) fputs("katana-recomp: the game no longer waits for the display: frames took too long\n", stderr);
+        else fprintf(stderr, "katana-recomp: the game does not wait for the display, which shows %.0f pictures a second\n", rate);
+    }
+    with_display = follow;
+    SDL_GL_SetSwapInterval(follow);
+    pace.slow = 0;
+}
+
 static void read_input(void) {
     SDL_Event e;
     input_at = SDL_GetTicksNS();
@@ -1315,6 +1332,10 @@ static void read_input(void) {
     }
     play_staged();
     while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED) {
+            follow_display(0);
+            continue;
+        }
         if (modal) {
             if (e.type == SDL_EVENT_QUIT) { finish(0); break; }
             if (e.type == SDL_EVENT_KEY_DOWN) {
@@ -1930,6 +1951,7 @@ static void on_vblank(kr_ctx *c) {
     wait_for(kr_pace_wait(&pace, SDL_GetTicksNS()));
     uint64_t now = SDL_GetTicksNS();
     kr_pace_go(&pace, now, plays_again ? KR_PACE_FRAME : KR_PACE_LATE);
+    if (with_display && kr_pace_too_slow(&pace)) follow_display(1);
     /* Right before the game goes on and asks for it. A quick machine waits most of a frame, and
      * what the player does in that time still counts. */
     if (!agent_stdio && !net) read_input();
@@ -2406,7 +2428,7 @@ int main(int argc, char **argv) {
     }
     /* Pacing follows the virtual clock. Waiting for the display as well only removes
      * tearing; the deadline below already accounts for the time a swap takes. */
-    SDL_GL_SetSwapInterval(vsync && !unthrottled ? 1 : 0);
+    follow_display(0);
     kr_gl_configure(msaa, wide);
     if (!kr_gl_init(load_gl, scale) || (texture_pack && !open_pack())) {
         close_window();
