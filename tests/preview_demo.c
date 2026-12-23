@@ -294,6 +294,14 @@ static void read_back(kr_ctx *c, const char *path) {
  * AFTERGLOW_MENU=FROM:TO says, as a game's own overlay menu would be. */
 static unsigned menu_from, menu_to;
 
+/* For tools/test_play.py: a picture that comes in parts, as Demolition's do with four views, into two frame buffers by turns.
+ * AFTERGLOW_PARTS=1. */
+static void draw_part(kr_ctx *c, unsigned picture, int lower) {
+    kr_write32(c, 0x005F8060u, 0x200000u + 0x100000u * (picture % 2u));
+    kr_write32(c, 0x005F806Cu, lower ? (HEIGHT-1) << 16 | HEIGHT/2 : (HEIGHT/2-1) << 16);
+    kr_write32(c, 0x005F8014u, 1);
+}
+
 /* The loop as a routine of a port, in C: frames end in the middle of it, and how far it is stands nowhere but on its
  * stack. It writes that down now and then, for a fingerprint. AFTERGLOW_IN_C=1. With 2 it can be saved: the generated loop
  * has its count in r8. */
@@ -369,6 +377,12 @@ static void start(kr_ctx *c) {
     light();
     rings();
     block((uint32_t[8]){0});
+#ifdef AFTERGLOW_AGAIN
+    if (getenv("AFTERGLOW_PARTS")) {
+        draw_part(c, 0, 0);
+        draw_part(c, 0, 1);
+    } else
+#endif
     kr_write32(c, 0x005F8014u, 1);
 #ifdef AFTERGLOW_AGAIN
     /* For tools/test_play.py: the same scene drawn again about every frame, so that a texture
@@ -380,7 +394,11 @@ static void start(kr_ctx *c) {
     KR_POLL_AT(1024, AGAIN);
 again:
     if (waits_to) kr_safe_point_held = (unsigned)between(waits_from, waits_to);
-    if (c->r[8] % 3256u == 0) kr_write32(c, 0x005F8014u, 1);
+    if (getenv("AFTERGLOW_PARTS")) {
+        if (c->r[8] >= 3256u && c->r[8] % 1628u == 0) draw_part(c, c->r[8] / 3256u, c->r[8] / 1628u % 2u);
+    } else if (c->r[8] % 3256u == 0) {
+        kr_write32(c, 0x005F8014u, 1);
+    }
     if (c->r[8] == 5000u && getenv("AFTERGLOW_READ_BACK")) read_back(c, getenv("AFTERGLOW_READ_BACK"));
     if (c->r[8] == 20000u && getenv("AFTERGLOW_DIFFER")) kr_write32(c, 0x8C200000u, 1);   /* a machine that differs */
     if (getenv("AFTERGLOW_FORGETS")) {              /* a game with something outside what a state holds */

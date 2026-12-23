@@ -267,6 +267,16 @@ typedef struct {
 } kept_frame;
 
 typedef struct { kr_scene lists; void *held; } undigested_lists;
+#define FRAMES 4
+
+/* What is in one of the console's frame buffers. Most games have two, and show one while the next picture goes into the other. */
+#define IMAGES 3
+typedef struct {
+    uint32_t at;                             /* where it is in video memory */
+    uint64_t age;                            /* zero: unused */
+    uint64_t render;                         /* the last one that drew into it, counted from 1 */
+    GLuint fbo, color;
+} image;
 
 typedef struct {
     uint64_t key, hash, checked;             /* checked: frame number + 1 of the last hash */
@@ -293,7 +303,7 @@ static struct {
     kr_recorder *recorder;
     uint32_t alpha_ref, half_offset;
 
-    GLuint program, vao, vbo, fbo, color, depth, fog_table, white;
+    GLuint program, vao, vbo, fbo, depth, fog_table, white;     /* fbo: of images[drawn] */
     GLuint msaa_fbo, msaa_color, msaa_depth;
     GLuint samplers[2][2][3][3];             /* [mipmaps][linear][wrap s][wrap t] */
     float anisotropy;                        /* for the mipmapped ones: 1 is none */
@@ -320,9 +330,17 @@ static struct {
 
     kr_gl_stats stats;
 
-    kept_frame kept[4];                      /* frames the game may read back from video memory */
+    image images[IMAGES];
+    uint64_t image_age;
+    unsigned drawn, shown;                   /* the one drawn into last, and the one to be seen */
+    unsigned part, parts, waited;            /* render(): how many parts have come, how many are expected, and pictures since */
+
+    /* Frames the game may read back from video memory: for four places the render that went there last, and, if that was only
+     * a part of a picture, in kept[FRAMES + i] the one before it. */
+    kept_frame kept[2 * FRAMES];
     uint64_t kept_age;
-    undigested_lists undigested[4];          /* what kept[i].scene is still to be made from, if held */
+    undigested_lists undigested[2 * FRAMES]; /* what kept[i].scene is still to be made from, if held */
+    int no_parts;                            /* kr_gl_keep_parts */
     struct { uint32_t *argb; unsigned width, height; } read_back[2];   /* the last two it did, top down */
     unsigned read_backs;
     int probing;
@@ -399,6 +417,22 @@ static GLuint target(GLuint id, GLenum internal, GLenum format, GLenum type, uns
     return id;
 }
 
+/* An image of the internal frame's size, all black */
+static int make_image(image *m) {
+    if (!m->fbo) gl.GenFramebuffers(1, &m->fbo);
+    m->color = target(m->color, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, g.width, g.height);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, m->fbo);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m->color, 0);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g.depth, 0);
+    m->age = 0;
+    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return 0;
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl.ClearColor(0, 0, 0, 1);
+    gl.Clear(GL_COLOR_BUFFER_BIT);
+    return 1;
+}
+
 /* Size the internal frame for a tile grid of grid_width x grid_height pixels. */
 static int resize(unsigned grid_width, unsigned grid_height) {
     g.grid_width = grid_width;
@@ -413,15 +447,14 @@ static int resize(unsigned grid_width, unsigned grid_height) {
     }
     g.width = g.view_width * g.scale;
     g.height = grid_height * g.scale;
-    g.color = target(g.color, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, g.width, g.height);
     g.depth = target(g.depth, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, g.width, g.height);
-    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
-    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.color, 0);
-    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g.depth, 0);
-    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-        fprintf(stderr, "katana-recomp: cannot create the %u x %u frame\n", g.width, g.height);
-        return 0;
-    }
+    g.drawn = g.shown = g.part = g.parts = 0;
+    for (unsigned i = 0; i < IMAGES; i++)                   /* the others as they are needed (image_for) */
+        if ((!i || g.images[i].fbo) && !make_image(&g.images[i])) {
+            fprintf(stderr, "katana-recomp: cannot create the %u x %u frame\n", g.width, g.height);
+            return 0;
+        }
+    g.fbo = g.images[0].fbo;
     if (g.samples > 1) {
         if (!g.msaa_fbo) gl.GenFramebuffers(1, &g.msaa_fbo);
         if (!g.msaa_color) gl.GenRenderbuffers(1, &g.msaa_color);
@@ -438,12 +471,10 @@ static int resize(unsigned grid_width, unsigned grid_height) {
         if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
             fprintf(stderr, "katana-recomp: MSAA %ux framebuffer incomplete; falling back to no MSAA\n", g.samples);
             g.samples = 0;
-            gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
         }
     }
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
     gl.Viewport(0, 0, (GLsizei)g.width, (GLsizei)g.height);
-    gl.ClearColor(0, 0, 0, 1);
-    gl.Clear(GL_COLOR_BUFFER_BIT);
     return 1;
 }
 
@@ -515,7 +546,6 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
         if (max_samples >= 2)
             g.samples = g.requested_msaa <= (unsigned)max_samples ? g.requested_msaa : (unsigned)max_samples;
     }
-    gl.GenFramebuffers(1, &g.fbo);
     if (!resize(640, 480)) return 0;
 
     g.fog_table = target(0, GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 128, 1);
@@ -1067,6 +1097,17 @@ static void note_use(texture *t, const batch *b) {
     g.hooks.use(g.hooks.context, &use);
 }
 
+/* Only inside these pixels of the tile grid, both ends included. Returns 0 if that is nothing. */
+static int only_inside(unsigned x0, unsigned y0, unsigned x1, unsigned y1) {
+    if (x0 > x1 || y0 > y1) return 0;
+    GLint sx0 = (g.wide && x0 == 0) ? 0 : (GLint)((x0 + (unsigned)g.pad_x) * g.scale);
+    GLint sx1 = (g.wide && x1 >= g.grid_width - 1) ? (GLint)g.width : (GLint)((x1 + 1 + (unsigned)g.pad_x) * g.scale);
+    if (sx1 <= sx0) return 0;
+    gl.Scissor(sx0, (GLint)(g.height - (y1 + 1) * g.scale),
+               (GLsizei)(sx1 - sx0), (GLsizei)((y1 - y0 + 1) * g.scale));
+    return 1;
+}
+
 static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1, unsigned fb_y1) {
     static const GLenum depth_func[8] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL,
                                          GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
@@ -1086,12 +1127,7 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
         if (b->xmax * TILE + TILE - 1 < x1) x1 = b->xmax * TILE + TILE - 1;
         if (b->ymax * TILE + TILE - 1 < y1) y1 = b->ymax * TILE + TILE - 1;
     }
-    if (x0 > x1 || y0 > y1) return;
-    GLint sx0 = (g.wide && x0 == 0) ? 0 : (GLint)((x0 + (unsigned)g.pad_x) * g.scale);
-    GLint sx1 = (g.wide && x1 >= g.grid_width - 1) ? (GLint)g.width : (GLint)((x1 + 1 + (unsigned)g.pad_x) * g.scale);
-    if (sx1 <= sx0) return;
-    gl.Scissor(sx0, (GLint)(g.height - (y1 + 1) * g.scale),
-               (GLsizei)(sx1 - sx0), (GLsizei)((y1 - y0 + 1) * g.scale));
+    if (!only_inside(x0, y0, x1, y1)) return;
 
     int flags = 0;
     float u_scale = 1.0f;
@@ -1147,6 +1183,33 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
 static void fail(const char *why) {
     g.stats.failed++;
     g.stats.last_error = why;
+}
+
+/* The frame buffer's clip (FB_X_CLIP and FB_Y_CLIP): nothing is written outside it, both ends included. */
+typedef struct { unsigned x0, y0, x1, y1; } rectangle;
+static rectangle clip_of(uint32_t x, uint32_t y, unsigned width, unsigned height) {
+    rectangle r = {x & 2047u, y & 1023u, (x >> 16) & 2047u, (y >> 16) & 1023u};
+    if (r.x1 > width - 1) r.x1 = width - 1;
+    if (r.y1 > height - 1) r.y1 = height - 1;
+    return r;
+}
+static int covers(rectangle r, unsigned width, unsigned height) {
+    return !r.x0 && !r.y0 && r.x1 == width - 1 && r.y1 == height - 1;
+}
+
+/* The image for a frame buffer: the one that is there already, or the oldest that nobody sees */
+static image *image_for(uint32_t at, int *is_new) {
+    unsigned slot = IMAGES;
+    *is_new = 0;
+    for (unsigned i = 0; i < IMAGES; i++)
+        if (g.images[i].age && g.images[i].at == at) return &g.images[i];
+    for (unsigned i = 0; i < IMAGES; i++)
+        if ((i != g.shown || !g.images[i].age) && (slot == IMAGES || g.images[i].age < g.images[slot].age)) slot = i;
+    image *m = &g.images[slot];
+    *is_new = 1;
+    if (!m->fbo && !make_image(m)) return NULL;
+    m->at = at;
+    return m;
 }
 
 static void render(int incomplete, int seen);
@@ -1232,6 +1295,25 @@ static void render(int incomplete, int seen) {
         }
     }
 
+    /* A picture can come in parts. Of four views Demolition draws the upper two with one render and the lower two with
+     * another, which only writes inside its clip. What is outside stays as it was in that frame buffer, and the console
+     * shows neither before both are there. That another part follows cannot be seen from the first one. So a picture is
+     * expected to have as many as the last one had, and until then that one stays in the window. */
+    rectangle clip = clip_of(reg(0x68), reg(0x6C), g.grid_width, g.grid_height);
+    int all = covers(clip, g.grid_width, g.grid_height), is_new;
+    uint32_t at = reg(0x60) & 0x007FFFFFu;
+    if (all || !g.part || at != g.images[g.drawn].at) {
+        g.parts = g.part;
+        g.part = 0;
+    }
+    image *to = image_for(at, &is_new);
+    if (!to) { fail("frame_size"); return; }
+    to->age = ++g.image_age;
+    g.drawn = (unsigned)(to - g.images);
+    g.fbo = to->fbo;
+    if (++g.part >= g.parts) g.shown = g.drawn;
+    g.waited = 0;
+
     /* Draw. */
     gl.BindFramebuffer(GL_FRAMEBUFFER, g.samples > 1 ? g.msaa_fbo : g.fbo);
     if (g.samples > 1) gl.Enable(0x809D /* GL_MULTISAMPLE */);
@@ -1242,7 +1324,14 @@ static void render(int incomplete, int seen) {
     gl.DepthMask(GL_TRUE);
     gl.ClearColor(0, 0, 0, 1);
     gl.ClearDepth(background_q / (1.0 + background_q));
-    gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    if (all || is_new || g.samples > 1) {
+        gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    } else {
+        gl.Clear(GL_DEPTH_BUFFER_BIT);
+        gl.Enable(GL_SCISSOR_TEST);
+        if (only_inside(clip.x0, clip.y0, clip.x1, clip.y1)) gl.Clear(GL_COLOR_BUFFER_BIT);
+        gl.Disable(GL_SCISSOR_TEST);
+    }
 
     gl.UseProgram(g.program);
     gl.BindVertexArray(g.vao);
@@ -1277,12 +1366,8 @@ static void render(int incomplete, int seen) {
     gl.Enable(GL_BLEND);
     gl.Enable(GL_DEPTH_TEST);
     gl.Enable(GL_SCISSOR_TEST);
-    uint32_t clip_x = reg(0x68), clip_y = reg(0x6C);
-    unsigned x0 = clip_x & 2047u, x1 = (clip_x >> 16) & 2047u, y0 = clip_y & 1023u, y1 = (clip_y >> 16) & 1023u;
-    if (x1 > g.grid_width - 1) x1 = g.grid_width - 1;
-    if (y1 > g.grid_height - 1) y1 = g.grid_height - 1;
     (void)have_plane;
-    for (unsigned i = 0; i < g.batch_count; i++) draw(&g.batches[i], x0, y0, x1, y1);
+    for (unsigned i = 0; i < g.batch_count; i++) draw(&g.batches[i], clip.x0, clip.y0, clip.x1, clip.y1);
 
     gl.Disable(GL_SCISSOR_TEST);
     gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -1291,12 +1376,15 @@ static void render(int incomplete, int seen) {
     if (g.samples > 1) {
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.msaa_fbo);
         gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g.fbo);
-        gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, 0, 0, (GLint)g.width, (GLint)g.height,
-                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (!all && !is_new) gl.Enable(GL_SCISSOR_TEST);        /* which holds for copies too */
+        if (all || is_new || only_inside(clip.x0, clip.y0, clip.x1, clip.y1))
+            gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, 0, 0, (GLint)g.width, (GLint)g.height,
+                               GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        gl.Disable(GL_SCISSOR_TEST);
         gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
     }
     g.stats.triangles += g.count;
-    g.stats.frames++;
+    to->render = ++g.stats.frames;
 }
 
 /* ---- frames the game reads back ------------------------------------------------------------------- */
@@ -1334,31 +1422,39 @@ static void digest_kept(unsigned i) {
     g.undigested[i].held = NULL;
 }
 
-/* The kept frames in a state: whole, with their digests. In a rewind checkpoint: as they are, with
- * the lists still to be digested held once more for it. */
+/* The kept frames in a state: whole, with their digests, and only the last render of each if none was a part of a picture. So
+ * it was before December 2026, for all, and builds from then can load it and come to the same fingerprint. In a rewind
+ * checkpoint: as they are, with the lists still to be digested held once more for it. */
 #define KEPT_BYTES (sizeof g.kept + sizeof g.undigested)
 
-static size_t kept_size(void *user) { (void)user; return sizeof g.kept; }
+static size_t kept_size(void *user) {
+    (void)user;
+    for (unsigned i = FRAMES; i < 2 * FRAMES; i++)
+        if (g.kept[i].age) return sizeof g.kept;
+    return sizeof g.kept / 2;
+}
 
 static void kept_save(void *user, uint8_t *out) {
-    (void)user;
-    for (unsigned i = 0; i < 4; i++) digest_kept(i);
-    memcpy(out, g.kept, sizeof g.kept);
+    for (unsigned i = 0; i < 2 * FRAMES; i++) digest_kept(i);
+    memcpy(out, g.kept, kept_size(user));
+}
+
+static void let_go_of(unsigned i) {
+    if (g.undigested[i].held) kr_scene_let_go(g.undigested[i].held);
+    g.undigested[i].held = NULL;
 }
 
 static void let_go_of_kept(void) {
-    for (unsigned i = 0; i < 4; i++) {
-        if (g.undigested[i].held) kr_scene_let_go(g.undigested[i].held);
-        g.undigested[i].held = NULL;
-    }
+    for (unsigned i = 0; i < 2 * FRAMES; i++) let_go_of(i);
 }
 
 static int kept_load(void *user, const uint8_t *in, size_t size, int apply) {
     (void)user;
-    if (size != sizeof g.kept) return 0;
+    if (size != sizeof g.kept && size != sizeof g.kept / 2) return 0;
     if (!apply) return 1;
     let_go_of_kept();
-    memcpy(g.kept, in, sizeof g.kept);
+    memset(g.kept, 0, sizeof g.kept);
+    memcpy(g.kept, in, size);
     return 1;
 }
 
@@ -1366,7 +1462,7 @@ static void kept_keep(void *user, uint8_t *out) {
     (void)user;
     memcpy(out, g.kept, sizeof g.kept);
     memcpy(out + sizeof g.kept, g.undigested, sizeof g.undigested);
-    for (unsigned i = 0; i < 4; i++)
+    for (unsigned i = 0; i < 2 * FRAMES; i++)
         if (g.undigested[i].held) kr_scene_hold_again(g.undigested[i].held);
 }
 
@@ -1375,13 +1471,13 @@ static void kept_back(void *user, const uint8_t *in) {
     let_go_of_kept();
     memcpy(g.kept, in, sizeof g.kept);
     memcpy(g.undigested, in + sizeof g.kept, sizeof g.undigested);
-    for (unsigned i = 0; i < 4; i++)
+    for (unsigned i = 0; i < 2 * FRAMES; i++)
         if (g.undigested[i].held) kr_scene_hold_again(g.undigested[i].held);
 }
 
 static void kept_drop(void *user, const uint8_t *in) {
     (void)user;
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < 2 * FRAMES; i++) {
         void *held;
         memcpy(&held, in + sizeof g.kept + i * sizeof g.undigested[0] + offsetof(undigested_lists, held), sizeof held);
         if (held) kr_scene_let_go(held);
@@ -1419,16 +1515,30 @@ static void keep_frame(const kr_scene *scene) {
     if (stride < row) stride = row;
     uint32_t hi = lo + stride * (scene->height - 1) + row;
     if (hi > (8u << 20)) return;
-    unsigned slot = 4;
-    for (unsigned i = 0; i < 4 && slot == 4; i++)
+    unsigned slot = FRAMES;
+    for (unsigned i = 0; i < FRAMES && slot == FRAMES; i++)
         if (g.kept[i].age && g.kept[i].lo == lo) slot = i;
-    if (slot == 4) {
+    /* The second part of a picture (render() has why) leaves the rest of the first one as it is. */
+    int first_stays = slot < FRAMES && !g.no_parts && g.kept[slot].age == g.kept_age && g.kept[slot].width == scene->width &&
+                      g.kept[slot].height == scene->height &&
+                      !covers(clip_of(reg(0x68), reg(0x6C), scene->width, scene->height), scene->width, scene->height);
+    if (slot == FRAMES) {
         slot = 0;
-        for (unsigned i = 1; i < 4; i++)
+        for (unsigned i = 1; i < FRAMES; i++)
             if (g.kept[i].age < g.kept[slot].age) slot = i;
     }
-    kept_frame *k = &g.kept[slot];
-    if (g.undigested[slot].held) kr_scene_let_go(g.undigested[slot].held);
+    kept_frame *k = &g.kept[slot], *first = &g.kept[FRAMES + slot];
+    if (!first_stays || !first->age) {
+        let_go_of(FRAMES + slot);
+        if (first_stays) {
+            *first = *k;
+            g.undigested[FRAMES + slot] = g.undigested[slot];
+            g.undigested[slot].held = NULL;
+        } else if (first->age) {
+            memset(first, 0, sizeof *first);
+        }
+    }
+    let_go_of(slot);
     g.undigested[slot].lists = *scene;
     g.undigested[slot].held = kr_scene_hold(g.recorder, scene);
     *k = (kept_frame){
@@ -1480,15 +1590,28 @@ static uint32_t *draw_again(const kept_frame *k) {
     return NULL;
 }
 
+void kr_gl_keep_parts(int on) { g.no_parts = !on; }
+
 void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
     (void)hi;
-    unsigned slot = 4;
-    for (unsigned i = 0; i < 4 && slot == 4; i++)
+    unsigned slot = FRAMES;
+    for (unsigned i = 0; i < FRAMES && slot == FRAMES; i++)
         if (g.kept[i].age && g.kept[i].lo == lo) slot = i;
-    if (!g.ready || slot == 4) return;
+    if (!g.ready || slot == FRAMES) return;
     digest_kept(slot);
     const kept_frame *k = &g.kept[slot];
-    uint32_t *argb = draw_again(k);
+    uint32_t *argb = draw_again(k), *first = NULL;
+    if (argb && g.kept[FRAMES + slot].age) {        /* the first part of the picture, but for what the second has covered */
+        digest_kept(FRAMES + slot);
+        first = draw_again(&g.kept[FRAMES + slot]);
+    }
+    if (first) {
+        rectangle r = clip_of(k->clip_x, k->clip_y, k->width, k->height);
+        for (unsigned y = r.y0; y <= r.y1 && r.x0 <= r.x1; y++)
+            memcpy(first + (size_t)y * k->width + r.x0, argb + (size_t)y * k->width + r.x0, (r.x1 - r.x0 + 1u) * sizeof *argb);
+        free(argb);
+        argb = first;
+    }
     if (!argb) {                                    /* video memory stays as it was, the same everywhere */
         g.stats.frames_not_read_back++;
         return;
@@ -1534,17 +1657,20 @@ void kr_gl_present(int window_width, int window_height) {
     gl.Viewport(0, 0, window_width, window_height);
     gl.ClearColor(0, 0, 0, 1);
     gl.Clear(GL_COLOR_BUFFER_BIT);
-    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.fbo);
+    if (g.waited++ > 5) g.shown = g.drawn;          /* No other part has come for a tenth of a second: that was all of it. */
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.images[g.shown].fbo);
     gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, x, y, x + w, y + h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
 }
 
-int kr_gl_read_rgb(uint8_t *out) {
+uint64_t kr_gl_shown(void) { return g.images[g.shown].render; }
+
+int kr_gl_read_rgb(uint8_t *out, int shown) {
     if (!g.ready || !out) return 0;
     size_t row = (size_t)g.width * 4u;
     uint8_t *rgba = malloc(row * g.height);
     if (!rgba) return 0;
-    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.fbo);
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.images[shown ? g.shown : g.drawn].fbo);
     gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
     gl.ReadPixels(0, 0, (GLsizei)g.width, (GLsizei)g.height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     for (unsigned y = 0; y < g.height; y++) {

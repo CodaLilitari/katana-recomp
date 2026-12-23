@@ -156,6 +156,7 @@ static struct {
     uint64_t again_since, again_ns, stall_ns;    /* catching up: when it began, in all, and the longest */
 } rollback_stats;
 static int log_time;                             /* KR_LOG_TIME: the line and how far ahead, every second */
+static int log_shown;                            /* KR_LOG_SHOWN: which render's picture is in the window, every frame */
 static uint64_t slow_ns;                         /* KR_PLAY_SLOW: what every frame takes longer, played again or not */
 static const kr_net_pad neutral_pad = {0, 0x80u, 0x80u, 0, 0};
 static struct {
@@ -850,11 +851,11 @@ static int write_ppm(const char *path, const uint8_t *rgb, unsigned w, unsigned 
     return ok;
 }
 
-static int save_ppm(const char *path) {
+static int save_ppm(const char *path, int shown) {
     unsigned w, h;
     kr_gl_size(&w, &h);
     uint8_t *rgb = malloc((size_t)w * h * 3u);
-    if (!rgb || !kr_gl_read_rgb(rgb)) { free(rgb); return 0; }
+    if (!rgb || !kr_gl_read_rgb(rgb, shown)) { free(rgb); return 0; }
     int ok = write_ppm(path, rgb, w, h);
     free(rgb);
     return ok;
@@ -1308,9 +1309,12 @@ static void follow_display(int slow) {
     const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
     double rate = mode ? (double)mode->refresh_rate : 0.0;      /* 0 if it does not say */
     int wanted = vsync && !unthrottled, follow = wanted && !slow && !(rate > 0.0 && rate < 59.0);
-    if (wanted && !follow && with_display) {
-        if (slow) fputs("katana-recomp: the game no longer waits for the display: frames took too long\n", stderr);
-        else fprintf(stderr, "katana-recomp: the game does not wait for the display, which shows %.0f pictures a second\n", rate);
+    static double told;
+    if (slow && wanted && with_display) fputs("katana-recomp: the game no longer waits for the display: frames took too long\n", stderr);
+    if (!slow && rate != told) {                                /* as the window opens, and when that changes */
+        fprintf(stderr, "katana-recomp: the display shows %.0f pictures a second%s\n", rate,
+                wanted && !follow ? ", so the game does not wait for it" : "");
+        told = rate;
     }
     with_display = follow;
     SDL_GL_SetSwapInterval(follow);
@@ -1347,7 +1351,7 @@ static void read_input(void) {
                 if (e.key.scancode == SDL_SCANCODE_F12) {
                     char name[64];
                     snprintf(name, sizeof name, "katana-frame-%03u.ppm", ++manual_shots);
-                    if (save_ppm(name)) fprintf(stderr, "katana-recomp: saved %s\n", name);
+                    if (save_ppm(name, 1)) fprintf(stderr, "katana-recomp: saved %s\n", name);
                     continue;
                 }
                 unsigned k = map_overlay_key(e.key.scancode);
@@ -1416,7 +1420,7 @@ static void read_input(void) {
             } else if (e.key.scancode == SDL_SCANCODE_F12) {
                 char name[64];
                 snprintf(name, sizeof name, "katana-frame-%03u.ppm", ++manual_shots);
-                if (save_ppm(name)) fprintf(stderr, "katana-recomp: saved %s\n", name);
+                if (save_ppm(name, 1)) fprintf(stderr, "katana-recomp: saved %s\n", name);
             } else {
                 kr_input_key((unsigned)e.key.scancode, 1);
             }
@@ -1885,7 +1889,7 @@ static void agent_input(kr_ctx *c) {
             continue;
         }
         if (!strcmp(line, "shot")) {
-            if (save_ppm("frame.ppm")) agent_report(c);
+            if (save_ppm("frame.ppm", 1)) agent_report(c);
             else puts("{\"error\":\"frame unavailable\"}");
         } else {
             unsigned count;
@@ -1949,6 +1953,8 @@ static void on_vblank(kr_ctx *c) {
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     kr_gl_present(w, h);
+    if (log_shown)
+        fprintf(stderr, "katana-recomp: shown: frame %llu render %llu\n", (unsigned long long)frame, (unsigned long long)kr_gl_shown());
     if (plays_again) wait_for(kr_pace_even(&pace, SDL_GetTicksNS()));
     kr_pace_shown(&pace, SDL_GetTicksNS());
     SDL_GL_SwapWindow(window);
@@ -1996,11 +2002,11 @@ static void on_render(int incomplete) {
             kr_gl_size(&shots[i].width, &shots[i].height);
             free(shots[i].rgb);
             shots[i].rgb = malloc((size_t)shots[i].width * shots[i].height * 3u);
-            if (!shots[i].rgb || !kr_gl_read_rgb(shots[i].rgb)) finish(1);
+            if (!shots[i].rgb || !kr_gl_read_rgb(shots[i].rgb, 0)) finish(1);
             shots[i].at = frame;
             continue;
         }
-        if (!save_ppm(shots[i].path)) finish(1);
+        if (!save_ppm(shots[i].path, 0)) finish(1);
         shots[i].done = 1;
         shots_done++;
     }
@@ -2377,6 +2383,7 @@ int main(int argc, char **argv) {
     }
     log_input = getenv("KR_LOG_INPUT") != NULL;
     log_time = getenv("KR_LOG_TIME") != NULL;
+    log_shown = getenv("KR_LOG_SHOWN") != NULL;
     double slow = getenv("KR_PLAY_SLOW") ? SDL_atof(getenv("KR_PLAY_SLOW")) : 0;
     if (slow > 0 && slow <= 1000) slow_ns = (uint64_t)(slow * 1e6);
     staged = getenv("KR_PLAY_INPUT");

@@ -46,21 +46,27 @@ void kr_gl_render(int incomplete);
  * nothing drawn: for frames played again unseen after a rollback. */
 void kr_gl_render_quietly(int incomplete);
 
-/* Copy the internal frame to the window (the default framebuffer), keeping its shape. */
+/* Copy the internal frame to the window (the default framebuffer), keeping its shape. Of a picture that
+ * a game draws in parts it is the last whole one, and kr_gl_shown says which render request was that one's last. */
 void kr_gl_present(int window_width, int window_height);
+uint64_t kr_gl_shown(void);
 
 /* Wait until everything asked of the driver so far is drawn. Before the context goes. */
 void kr_gl_finish(void);
 
-/* Internal frame size, and its pixels as top-down 8-bit RGB (3 * width * height bytes). */
+/* Internal frame size, and its pixels as top-down 8-bit RGB (3 * width * height bytes): as the last
+ * render request left them, or what is shown. */
 void kr_gl_size(unsigned *width, unsigned *height);
-int kr_gl_read_rgb(uint8_t *rgb);
+int kr_gl_read_rgb(uint8_t *rgb, int shown);
 
 /* The kr_host frame_read hook: the game is about to read video memory from lo to hi, where a
  * render was drawn. Writes the frame drawn there, at the tile grid's size and in the frame
  * buffer's write format, as the console's renderer would have: drawn again by the CPU's
  * reference renderer, so that it is the same on every machine and at every scale. */
 void kr_gl_frame_read(uint32_t lo, uint32_t hi);
+/* Whether a frame that was drawn in parts is read back whole (it is, unless this says otherwise). Builds before
+ * 23 December 2026 gave a game only the last part, and online both players have to do the same. */
+void kr_gl_keep_parts(int on);
 
 /* Diagnostic: while set, every render request lists on standard error the polygons that
  * cover internal-frame pixel (x, y) at scale 1, in drawing order, with their state

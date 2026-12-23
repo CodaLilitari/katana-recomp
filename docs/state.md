@@ -75,7 +75,7 @@ The number of a safe point is itself part of the state (the runner's HOST block)
 What the front end adds to the state:
 
 - **The lists sent for the next render** (`kr_scene_state_save`, from the renderer's recorder): at a safe point the game is often part-way through the next frame's lists, and without them the first frame after a load would be drawn from the lists of the run left behind. Each of the four recordings is kept with its parameters, segments and layouts; the region array is read from video memory again at every render.
-- **What drew each frame the game may read back** ([play.md](play.md#the-gpu-renderer)): the digest of its lists and the registers, so that a frame read back after a load is drawn again as it would have been. With them, `kr_dev.c`'s record of the video memory a front end watches and the parameter it is being sent.
+- **What drew each frame the game may read back** ([play.md](play.md#the-gpu-renderer)): the digest of its lists and the registers, so that a frame read back after a load is drawn again as it would have been. If it came in parts, that is there for the part before the last one too; if none did, the state is as it was before December 2026, and older builds can load it. With them, `kr_dev.c`'s record of the video memory a front end watches and the parameter it is being sent.
 - The two PowerVR registers the renderer keeps (punch-through alpha reference, half-pixel offset).
 
 All of these are GAME parts: what the game reads back is drawn from them. The front end's counters of frames, render requests and safe points are HOST parts, so that `--shot` and `--frames` count the same after a load.

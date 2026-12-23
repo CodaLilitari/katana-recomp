@@ -9,12 +9,13 @@ run, and a state written at one safe point and loaded by another process, with e
 point's fingerprints the same wherever it comes again.
 
 Needs SDL3 development files, an OpenGL 3.3 driver and a display. On Linux without a
-display it uses xvfb-run when that is installed (Mesa's software renderer is enough).
+display it uses Xvfb when that is installed (Mesa's software renderer is enough).
 Exit status: 0 the images agree, 1 they differ or the run failed, 77 skipped because
 SDL3 or a display is missing.
 """
 
 import argparse
+import contextlib
 import math
 import os
 import re
@@ -115,7 +116,7 @@ sys.exit(player.returncode)
 
 
 def check_focus(run, exe, boot, tmp, env):
-    """A staged key stays down while the window loses the keyboard; only f- lets go of it. On a display of the test's own (xvfb-run)."""
+    """A staged key stays down while the window loses the keyboard; only f- lets go of it. On a display of the test's own (own_display)."""
     if not run:
         return None
     result = subprocess.run([*run, sys.executable, "-c", TAKE_THE_KEYBOARD, exe, boot, "--scale", "1", "--mute", "--frames", "180"],
@@ -135,7 +136,7 @@ def check_input(run, exe, boot, tmp, env):
             command += ["--bindings", tmp / "bindings.txt"]
         result = subprocess.run(command, cwd=tmp, env={**env, "KR_LOG_INPUT": "1", "KR_PLAY_INPUT": staged},
                                 capture_output=True, text=True, timeout=120)
-        log = result.stdout + result.stderr                  # xvfb-run sends both the same way
+        log = result.stdout + result.stderr
         got = tuple((int(m[1]), int(m[2], 16), int(m[3], 16), int(m[4], 16), int(m[5], 16), int(m[6], 16), int(bool(m[7])))
                     for m in INPUT_LINE.finditer(log))
         got_ports = tuple((m[2], int(m[1]), int(m[3], 16), int(m[4], 16), int(m[5], 16), int(m[6], 16), int(m[7], 16),
@@ -308,15 +309,22 @@ def check_states(run, exe, boot, tmp, env):
     return None
 
 
-def check_read_back(run, exe, boot, tmp, env):
-    """A frame the game reads back is drawn again by the CPU's reference renderer: exactly the
-    committed CPU preview, in the frame buffer's 0555 format, whatever the scale. Returns what
-    is wrong, or None."""
-    width, height, rgb = read_png(REFERENCE)
+def read_back_as_it_should_be():
+    """the committed CPU preview in the frame buffer's 0555 format"""
+    _, _, rgb = read_png(REFERENCE)
     expected = bytearray()
     for i in range(0, len(rgb), 3):
         v = (rgb[i] >> 3) << 10 | (rgb[i + 1] >> 3) << 5 | rgb[i + 2] >> 3
         expected += bytes((v & 255, v >> 8))
+    return bytes(expected)
+
+
+def check_read_back(run, exe, boot, tmp, env):
+    """A frame the game reads back is drawn again by the CPU's reference renderer: exactly the
+    committed CPU preview, in the frame buffer's 0555 format, whatever the scale. Returns what
+    is wrong, or None."""
+    width, height, _ = read_png(REFERENCE)
+    expected = read_back_as_it_should_be()
     for scale in ("1", "3"):
         out = tmp / f"read-back-{scale}.bin"
         result = subprocess.run([*run, exe, boot, "--scale", scale, "--unthrottled", "--mute", "--frames", "4"],
@@ -326,9 +334,60 @@ def check_read_back(run, exe, boot, tmp, env):
         if result.returncode or not out.is_file() or "1 frames the game read back, drawn again on the CPU" not in log:
             return f"read back at scale {scale}: status {result.returncode}\n{log}"
         got = out.read_bytes()
-        if got != bytes(expected):
+        if got != expected:
             wrong = sum(1 for i in range(0, len(got), 2) if got[i:i + 2] != expected[i:i + 2])
             return f"read back at scale {scale}: {wrong} of {width * height} pixels differ from the CPU preview"
+    return None
+
+
+def check_parts(run, exe, boot, tmp, env, whole):
+    """A picture that comes in two parts (AFTERGLOW_PARTS): once the second is there it is the scene's, at every scale and with
+    anti-aliasing, no half one gets into the window, and read back it is whole. Returns what is wrong, or None."""
+    parts = {**env, "AFTERGLOW_PARTS": "1"}
+
+    def play(name, *options, wanted=(), **more):
+        shots = {n: tmp / f"{name}-{n}.ppm" for n in wanted}
+        result = subprocess.run([*run, exe, boot, "--unthrottled", "--mute", "--frames", "12", *options,
+                                 *(a for n, path in shots.items() for a in ("--shot", f"{n}={path}"))],
+                                cwd=tmp, env={**parts, "KR_LOG_SHOWN": "1", **more}, capture_output=True, text=True, timeout=120)
+        return result.returncode, result.stdout + result.stderr, {n: read_ppm(path) for n, path in shots.items() if path.is_file()}
+
+    for name, options in (("parts", ("--scale", "1")), ("parts-large", ("--scale", "3")), ("parts-smooth", ("--scale", "1", "--msaa", "4"))):
+        want = whole
+        if name != "parts":
+            path = tmp / f"{name}-whole.ppm"
+            subprocess.run([*run, exe, boot, "--unthrottled", "--mute", "--shot", f"1={path}", *options], cwd=tmp, env=env,
+                           capture_output=True, text=True, timeout=120)
+            want = path
+        want = read_ppm(want)
+        status, log, got = play(name, *options, wanted=(1, 2, 6))
+        if status or len(got) != 3:
+            return f"a picture in parts ({name}): status {status}\n{log}"
+        half = len(want[2]) // 2
+        seam = 3 * want[0] if name == "parts-smooth" else 0     # Mesa's software renderer lets half of the next row's samples through.
+        if got[1][2][:half] != want[2][:half] or any(got[1][2][half + seam:]):
+            return f"the first part of a picture ({name}) is not the upper half alone"
+        if got[2] != want or got[6] != want:
+            return f"a picture in parts ({name}) is not the one drawn at once"
+        # Every second render completes a picture. The first time nobody can know that more is to come.
+        shown = [int(n) for n in re.findall(r"^katana-recomp: shown: frame \d+ render (\d+)$", log, re.M)]
+        if len(shown) != 12 or any(n % 2 for n in shown[3:]) or shown[-1] < 18:
+            return f"in the window ({name}) are the pictures of renders {shown}"
+    # Read back by the game from the first of its two buffers, after another picture has gone into the second.
+    out = tmp / "parts-read-back.bin"
+    status, log, _ = play("parts-read", "--scale", "1", AFTERGLOW_READ_BACK=str(out))
+    if status or not out.is_file() or out.read_bytes() != read_back_as_it_should_be():
+        return f"a picture in parts, read back: status {status}\n{log}"
+    # And a state, which has both parts in it
+    lines = {}
+    for name, options in (("parts-saved", ("--save-state", "7:parts.state")), ("parts-loaded", ("--load-state", "parts.state"))):
+        path = tmp / f"{name}.txt"
+        status, log, _ = play(name, "--scale", "1", *options, KR_STATE_HASHES=str(path))
+        lines[name] = STATE_LINE.findall(path.read_text(encoding="ascii")) if path.is_file() else []
+        if status or not lines[name]:
+            return f"{name}: status {status}\n{log}"
+    if lines["parts-loaded"] != lines["parts-saved"][6:]:
+        return f"a state with a picture in parts goes on another way: {lines}"
     return None
 
 
@@ -752,6 +811,22 @@ def compare(expected, actual):
     return close / (len(a) // 3), worst
 
 
+@contextlib.contextmanager
+def own_display():
+    """An X display without a screen for all of the tests: its number. (xvfb-run would start one for each, and now and then
+    fails to clean up after it.)"""
+    read, write = os.pipe()
+    server = subprocess.Popen(["Xvfb", "-displayfd", str(write), "-screen", "0", "1280x960x24", "-noreset", "-nolisten", "tcp"],
+                              pass_fds=(write,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.close(write)
+    try:
+        with os.fdopen(read) as said:
+            yield said.readline().strip()
+    finally:
+        server.terminate()
+        server.wait(timeout=20)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -772,14 +847,16 @@ def main(argv=None):
     except ValueError as exc:
         print(f"skipped: {exc}")
         return 77
-    wrapper = []
+    wrapper, display = [], contextlib.nullcontext()
     if os.name != "nt" and sys.platform != "darwin" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        if not shutil.which("xvfb-run"):
-            print("skipped: no display and no xvfb-run")
+        if not shutil.which("Xvfb"):
+            print("skipped: no display and no Xvfb")
             return 77
-        wrapper = ["xvfb-run", "-a", "-s", "-screen 0 1280x960x24"]
+        display = own_display()
 
-    with tempfile.TemporaryDirectory(prefix="kr-play-test-") as tmp:
+    with display as number, tempfile.TemporaryDirectory(prefix="kr-play-test-") as tmp:
+        if number:
+            wrapper = ["env", f"DISPLAY=:{number}"]
         tmp = Path(tmp).resolve()
         exe = tmp / ("afterglow_play.exe" if os.name == "nt" else "afterglow_play")
         names = tmp / "play_names.c"                      # as tools/play.py writes it
@@ -814,6 +891,7 @@ def main(argv=None):
         wrong_input = check_input(wrapper, exe, boot, tmp, env) or check_focus(wrapper, exe, boot, tmp, env)
         wrong_states = check_states(wrapper, exe, boot, tmp, env)
         wrong_read_back = check_read_back(wrapper, exe, boot, tmp, env)
+        wrong_parts = check_parts(wrapper, exe, boot, tmp, env, frame)
         wrong_pace = check_pace(wrapper, exe, boot, tmp, env)
         wrong_check = check_rollback_check(wrapper, exe, boot, tmp, env)
         wrong_online = check_online(wrapper, exe, boot, tmp, env)
@@ -838,6 +916,10 @@ def main(argv=None):
         print(wrong_read_back, file=sys.stderr)
         return 1
     print("Frame read-back test passed")
+    if wrong_parts:
+        print(wrong_parts, file=sys.stderr)
+        return 1
+    print("Test of a picture in parts passed")
     if wrong_pace:
         print(wrong_pace, file=sys.stderr)
         return 1
