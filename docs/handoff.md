@@ -8,6 +8,14 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
+**Three and four players (Red, 23 December).** Demolition's matches for up to four never worked here, with one screen or online, because of three things that only show with more than two:
+
+- **No game ever asked for the fourth controller.** The system bus said that it was revision 0, and there Katana's peripheral library leaves port D out. It says `0x0B` now ([maple.md](maple.md#the-fourth-controller)). Kamui reads the same register and sets up its rendering a little differently, so **every game gets other fingerprints**. References have to be made anew, OpenDemolition's are, and OpenMKGold's will be other ones as soon as it takes this version.
+- **The window showed half pictures.** Four views come in two renders, one for each half of the screen. The renderer now has an image for each frame buffer and shows a picture when all its parts are there ([play.md](play.md#the-gpu-renderer)). The CPU preview still draws one render.
+- **Online, whoever came first was let in at once,** before anybody knew what the others had, so optional features and the port in C were left out for more than two. Now early guests wait until the last one is in ([online.md](online.md#how-it-works)). A game's menu asks for three or four with `players` in `kr_online_launch_req`.
+
+`KR_NET_MACHINE` is new with this: a number that goes up with every change of the runtime that a game can see. Two players with builds of different age do as the older one did, more than two need the same. **Raise it with such a change, and leave a way to do as before**, as `kr_dev_set_bus_revision(0)` does here.
+
 **A game's own code can now be rewritten in C, one routine at a time (Red, 22 December).** [port.md](port.md) has the method. [`kr_port.h`](../runtime/include/kr/kr_port.h) lets a routine in C take a recompiled one's place, to the cycle and with interrupts. [`tools/port`](../tools/port) reads routines, lists what each needs, and compares the C with the original at every call and every frame. OpenDemolition has all of its game's 1,114 routines in C that way since 23 December ([its notes](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/port.md) say what they are and how they were checked), the menus and the main loop included. For whoever works here next:
 
 - **The port's sources are compiled at `-O1` by `check` and at `-O2` by the player**, and GCC warns about other things there. A game's own test should compile them as the player does, with every compiler it finds.

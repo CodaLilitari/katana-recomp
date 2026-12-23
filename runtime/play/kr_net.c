@@ -5,9 +5,13 @@
  * bits on HELLO and the agreed bits on WELCOME. Older builds send zero for both.
  *
  *   HELLO     guest to host: the guest's identity (64 bits), sent until a WELCOME comes, then
- *             which port it has (32 bits), which builds before December 2026 neither send nor read
+ *             which port it has and KR_NET_MACHINE (32 bits each). Builds before December 2026
+ *             neither send these two nor read them.
+ *   WAITING   host to guest: its port, the number of players and how many are in. Only with
+ *             more than two players, until the last one is in
  *   WELCOME   host to guest: its port, the number of players, the delay, the host's identity,
- *             then the same number again if the host has that port too, or else 0
+ *             then the same number of a port again if everyone has it, or else 0, and the
+ *             host's KR_NET_MACHINE
  *   READINGS  either way: for each port, the frame each side has every reading up to (its
  *             acknowledgements), the sender's latest fingerprint and its frame, the frame the
  *             host found two fingerprints different at, then blocks: a port, a count, the first
@@ -62,13 +66,15 @@ typedef int sock_t;
 #define HEADER 8u
 #define READINGS_HEAD (HEADER + 16u + 4u + 8u + 4u)
 
-enum { HELLO = 1, WELCOME, READINGS, BYE, FULL, REFUSED };
+enum { HELLO = 1, WELCOME, READINGS, BYE, FULL, REFUSED, WAITING };
 
 typedef struct {
     struct sockaddr_storage address;
     socklen_t length;
     int joined;
     uint64_t heard;                  /* when the last packet came, in ms */
+    uint8_t offered;                 /* what its HELLO named: features, port and KR_NET_MACHINE */
+    uint32_t revision, machine;
     uint64_t acked[KR_NET_PORTS];    /* readings of each port it has, as it last said */
 } peer;
 
@@ -80,11 +86,13 @@ struct kr_net {
     uint8_t offered, shared, polling;
     uint32_t revision;               /* of this machine's port, or 0 */
     int same_port;
+    uint32_t machine;                /* the lowest KR_NET_MACHINE that anybody has */
     unsigned short listening;
     peer peers[KR_NET_PORTS];        /* the host: by port; a guest: [0] is the host */
     kr_net_pad pad[KR_NET_PORTS][RING];
     uint64_t known[KR_NET_PORTS];    /* every reading of the port up to this frame is in */
     uint64_t sent, hello, started;   /* ms */
+    uint64_t waiting;                /* a guest: when the host last said that others are still to come */
     int changed;                     /* a new reading of our own to send at once */
     /* Keeping time (kr_net_ahead): when each of our readings was given, how long the line is
      * there and back, and when each player's newest reading came. */
@@ -450,6 +458,7 @@ void kr_net_offer_port(kr_net *n, uint32_t revision) {
 }
 
 int kr_net_same_port(const kr_net *n) { return n->ready && n->same_port; }
+unsigned kr_net_machine(const kr_net *n) { return n->ready ? n->machine : 0; }
 
 int kr_net_ready(const kr_net *n) { return n->ready; }
 unsigned kr_net_port(const kr_net *n) { return n->port; }
@@ -563,7 +572,7 @@ static int behind(const kr_net *n, const peer *to, unsigned to_port) {
     return 0;
 }
 
-static void welcome(kr_net *n, unsigned port);
+static void waiting(kr_net *n, unsigned port);
 
 static void send_due(kr_net *n, uint64_t now) {
     if (n->relay && (now - n->relay_ping >= (n->ready ? 2000u : 250u)))
@@ -572,7 +581,7 @@ static void send_due(kr_net *n, uint64_t now) {
         if (!n->ready) {                        /* those who have joined wait: tell them so */
             if (now - n->hello >= 1000u) {
                 for (unsigned p = 1; p < n->players; p++)
-                    if (n->peers[p].joined) welcome(n, p);
+                    if (n->peers[p].joined) waiting(n, p);
                 n->hello = now;
             }
             return;
@@ -586,10 +595,11 @@ static void send_due(kr_net *n, uint64_t now) {
         if (n->changed || resend) n->sent = now;
     } else if (!n->ready) {
         if (now - n->hello >= HELLO_MS) {
-            uint8_t packet[HEADER + 12];
+            uint8_t packet[HEADER + 16];
             header(packet, HELLO, 0, n->offered);
             put64(packet + HEADER, n->identity);
             put32(packet + HEADER + 8, n->revision);
+            put32(packet + HEADER + 12, KR_NET_MACHINE);
             send_to(n, &n->peers[0], packet, sizeof packet);
             n->hello = now;
         }
@@ -639,7 +649,7 @@ void kr_net_fingerprint(kr_net *n, uint64_t frame, uint64_t hash) {
 /* ---- receiving ------------------------------------------------------------------------------ */
 
 static void welcome(kr_net *n, unsigned port) {
-    uint8_t packet[HEADER + 16];
+    uint8_t packet[HEADER + 20];
     header(packet, WELCOME, 0, n->shared);
     packet[HEADER] = (uint8_t)port;
     packet[HEADER + 1] = (uint8_t)n->players;
@@ -647,7 +657,48 @@ static void welcome(kr_net *n, unsigned port) {
     packet[HEADER + 3] = 0;
     put64(packet + HEADER + 4, n->identity);
     put32(packet + HEADER + 12, n->same_port ? n->revision : 0);
+    put32(packet + HEADER + 16, KR_NET_MACHINE);
     send_to(n, &n->peers[port], packet, sizeof packet);
+}
+
+static unsigned joined(const kr_net *n) {
+    unsigned all = 1;
+    for (unsigned p = 1; p < n->players; p++) all += n->peers[p].joined != 0;
+    return all;
+}
+
+static void waiting(kr_net *n, unsigned port) {
+    uint8_t packet[HEADER + 4];
+    header(packet, WAITING, 0, 0);
+    packet[HEADER] = (uint8_t)port;
+    packet[HEADER + 1] = (uint8_t)n->players;
+    packet[HEADER + 2] = (uint8_t)joined(n);
+    packet[HEADER + 3] = 0;
+    send_to(n, &n->peers[port], packet, sizeof packet);
+}
+
+/* Someone has come, or gone again before the last one came. */
+static void count(kr_net *n) {
+    if (joined(n) < n->players) {
+        snprintf(n->status, sizeof n->status, "waiting for %u more on UDP port %u", n->players - joined(n),
+                 (unsigned)n->listening);
+        for (unsigned p = 1; p < n->players; p++)
+            if (n->peers[p].joined) waiting(n, p);
+        n->hello = now_ms();
+        return;
+    }
+    /* What all have in common, once: a lost WELCOME is repeated with exactly this, even after play starts. */
+    n->shared = n->offered;
+    n->same_port = n->revision != 0;
+    n->machine = KR_NET_MACHINE;
+    for (unsigned p = 1; p < n->players; p++) {
+        n->shared &= n->peers[p].offered;
+        n->same_port &= n->peers[p].revision == n->revision;
+        if (n->peers[p].machine < n->machine) n->machine = n->peers[p].machine;
+    }
+    n->ready = 1;
+    snprintf(n->status, sizeof n->status, "%u players, %u frames of delay", n->players, n->delay);
+    for (unsigned p = 1; p < n->players; p++) welcome(n, p);
 }
 
 static void hello(kr_net *n, const uint8_t *data, size_t size, const struct sockaddr_storage *from, socklen_t length) {
@@ -656,11 +707,14 @@ static void hello(kr_net *n, const uint8_t *data, size_t size, const struct sock
     stranger.length = length;
     for (unsigned p = 1; p < n->players; p++)
         if (n->peers[p].joined && same_address(&n->peers[p].address, from)) {
-            welcome(n, p);                              /* it did not hear the first */
+            n->peers[p].heard = now_ms();
+            if (n->ready) welcome(n, p);                /* it did not hear the first */
+            else waiting(n, p);
             return;
         }
     uint8_t answer[HEADER];
-    if (size < HEADER + 8 || get64(data + HEADER) != n->identity) {
+    uint32_t machine = size >= HEADER + 16 ? get32(data + HEADER + 12) : 1u;
+    if (size < HEADER + 8 || get64(data + HEADER) != n->identity || (n->players > 2 && machine != KR_NET_MACHINE)) {
         header(answer, REFUSED, 0, 0);
         send_to(n, &stranger, answer, sizeof answer);
         return;
@@ -672,26 +726,22 @@ static void hello(kr_net *n, const uint8_t *data, size_t size, const struct sock
         send_to(n, &stranger, answer, sizeof answer);
         return;
     }
-    /* Freeze only on first admission. A lost WELCOME must be retried
-     * with precisely the original agreement, even after play starts. */
-    if (n->players == 2) {
-        n->shared = n->offered & data[7];
-        n->same_port = n->revision && size >= HEADER + 12 && get32(data + HEADER + 8) == n->revision;
-    }
     n->peers[port] = stranger;
     n->peers[port].joined = 1;
     n->peers[port].heard = now_ms();
+    n->peers[port].offered = data[7];
+    n->peers[port].revision = size >= HEADER + 12 ? get32(data + HEADER + 8) : 0;
+    n->peers[port].machine = machine;
     for (unsigned q = 0; q < KR_NET_PORTS; q++) n->peers[port].acked[q] = n->delay;
-    welcome(n, port);
-    unsigned joined = 1;
-    for (unsigned p = 1; p < n->players; p++) joined += n->peers[p].joined;
-    if (joined == n->players) {
-        n->ready = 1;
-        snprintf(n->status, sizeof n->status, "%u players, %u frames of delay", n->players, n->delay);
-    } else {
-        snprintf(n->status, sizeof n->status, "waiting for %u more on UDP port %u", n->players - joined,
-                 (unsigned)n->listening);
-    }
+    count(n);
+}
+
+/* A guest that leaves while others are still to come makes room for another. Later it ends the match. */
+static int makes_room(kr_net *n, unsigned port) {
+    if (n->ready) return 0;
+    n->peers[port].joined = 0;
+    count(n);
+    return 1;
 }
 
 static void readings(kr_net *n, peer *from, unsigned from_port, const uint8_t *data, size_t size) {
@@ -764,7 +814,7 @@ static void receive(kr_net *n) {
             peer *g = &n->peers[sender];
             g->heard = now_ms();
             if (type == READINGS) readings(n, g, sender, data, size);
-            else if (type == BYE) {
+            else if (type == BYE && !makes_room(n, sender)) {
                 char text[64];
                 snprintf(text, sizeof text, "the player on port %c left", 'A' + sender);
                 end(n, text);
@@ -773,7 +823,13 @@ static void receive(kr_net *n) {
         }
         if (!same_address(&n->peers[0].address, &from)) continue;
         n->peers[0].heard = now_ms();
-        if (type == WELCOME && size >= HEADER + 12 && !n->ready) {
+        if (type == WAITING && size >= HEADER + 4 && !n->ready) {
+            unsigned port = data[HEADER], players = data[HEADER + 1], in = data[HEADER + 2];
+            if (port < 1 || port >= players || players > KR_NET_PORTS || in >= players) continue;
+            n->port = port;                             /* to say goodbye with */
+            n->waiting = now_ms();
+            snprintf(n->status, sizeof n->status, "port %c, waiting for %u more", 'A' + port, players - in);
+        } else if (type == WELCOME && size >= HEADER + 12 && !n->ready) {
             if (get64(data + HEADER + 4) != n->identity) {
                 end(n, "the host plays another build");
                 continue;
@@ -785,12 +841,18 @@ static void receive(kr_net *n) {
                 end(n, "the host sent a session this build cannot play");
                 continue;
             }
-            if ((data[7] & ~n->offered) || (n->players != 2 && data[7])) {
+            uint32_t machine = size >= HEADER + 20 ? get32(data + HEADER + 16) : 1u;
+            if (n->players > 2 && machine != KR_NET_MACHINE) {
+                end(n, "the host plays another build");
+                continue;
+            }
+            if (data[7] & ~n->offered) {
                 end(n, "the host selected unsupported session features");
                 continue;
             }
             n->shared = data[7];
             n->same_port = n->revision && size >= HEADER + 16 && get32(data + HEADER + 12) == n->revision;
+            n->machine = machine < KR_NET_MACHINE ? machine : KR_NET_MACHINE;
             start_rings(n);
             for (unsigned q = 0; q < KR_NET_PORTS; q++) n->peers[0].acked[q] = n->delay;
             n->ready = 1;
@@ -822,15 +884,15 @@ int kr_net_poll(kr_net *n, unsigned ms) {
     send_held(n, now, 0);
     if (n->hosting) {
         for (unsigned p = 1; p < n->players; p++)
-            if (n->peers[p].joined && now - n->peers[p].heard > SILENCE_MS) {
+            if (n->peers[p].joined && now - n->peers[p].heard > SILENCE_MS && !makes_room(n, p)) {
                 char text[64];
                 snprintf(text, sizeof text, "nothing from the player on port %c for 15 s", 'A' + p);
                 end(n, text);
             }
     } else if (n->ready && now - n->peers[0].heard > SILENCE_MS) {
         end(n, "nothing from the host for 15 s");
-    } else if (!n->ready && now - n->started > 60000u) {
-        end(n, "the host did not answer for a minute");
+    } else if (!n->ready && now - (n->waiting ? n->waiting : n->started) > (n->waiting ? SILENCE_MS : 60000u)) {
+        end(n, n->waiting ? "nothing from the host for 15 s" : "the host did not answer for a minute");
     }
     return !n->over;
 }

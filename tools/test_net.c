@@ -26,7 +26,8 @@ typedef int SOCKET;
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 static const uint64_t identity = UINT64_C(0x1234567887654321);
-enum { HELLO = 1, WELCOME = 2, HELLO_SIZE = 20, WELCOME_SIZE = 24, BEFORE_PORTS = 4 };   /* so much shorter then */
+enum { HELLO = 1, WELCOME = 2, REFUSED = 6, REFUSED_SIZE = 8, HELLO_SIZE = 24, WELCOME_SIZE = 28, BEFORE_PORTS = 8,    /* so much shorter then, */
+       BEFORE_MACHINES = 4 };                               /* or before they said what the runtime does */
 
 static kr_net *peer(unsigned players, unsigned short port, uint8_t offer) {
     char address[32], error[160];
@@ -101,18 +102,18 @@ static SOCKET between(unsigned short *port) {
     return s;
 }
 
-static void routed(unsigned players, int unsupported) {
-    kr_net *host = peer(players, 0, 0x81);
+static void routed(int unsupported) {
+    kr_net *host = peer(2, 0, 0x81);
     unsigned short port;
     SOCKET s = between(&port);
-    kr_net *guest = peer(players, port, 0x83);
+    kr_net *guest = peer(2, port, 0x83);
     uint8_t packet[2048];
     receive_packet(s, guest, packet, HELLO, HELLO_SIZE, 0x83);
     forward(s, host, packet, HELLO_SIZE);
-    receive_packet(s, host, packet, WELCOME, WELCOME_SIZE, players == 2 ? 0x81 : 0);
+    receive_packet(s, host, packet, WELCOME, WELCOME_SIZE, 0x81);
     CHECK(!kr_net_ready(guest) && !kr_net_features(guest));
     if (unsupported) {
-        packet[7] = players == 2 ? 0x85 : 1;  /* unoffered bit, or any bit in a larger session */
+        packet[7] = 0x85;                   /* one that the guest has not offered */
         forward(s, guest, packet, WELCOME_SIZE);
         CHECK(!kr_net_poll(guest, 100));
         CHECK(!kr_net_ready(guest) && !kr_net_features(guest));
@@ -152,11 +153,100 @@ static void ports(uint32_t of_host, uint32_t of_guest, int old, int expected) {
     kr_net_offer_port(guest, of_host);                  /* too late to matter */
     forward(s, guest, packet, old == 2 ? WELCOME_SIZE - BEFORE_PORTS : WELCOME_SIZE);
     CHECK(kr_net_poll(guest, 100) && kr_net_ready(guest) && kr_net_ready(host));
-    if (old != 2) CHECK(kr_net_same_port(host) == expected);
-    if (old != 1) CHECK(kr_net_same_port(guest) == expected);
+    if (old != 2) CHECK(kr_net_same_port(host) == expected && kr_net_machine(host) == (old ? 1 : KR_NET_MACHINE));
+    if (old != 1) CHECK(kr_net_same_port(guest) == expected && kr_net_machine(guest) == (old ? 1 : KR_NET_MACHINE));
     kr_net_close(guest);
     kr_net_close(host);
     closesocket(s);
+}
+
+/* More than two need builds that do the same: `old` is who has one from before that was said, the guest (1) or the host (2),
+ * and `other` says something else than KR_NET_MACHINE there. */
+static void groups(int old, int other) {
+    kr_net *host = peer(old == 1 ? 3 : 2, 0, 0);
+    unsigned short port;
+    SOCKET s = between(&port);
+    kr_net *guest = peer(3, port, 0);
+    uint8_t packet[2048];
+    receive_packet(s, guest, packet, HELLO, HELLO_SIZE, 0);
+    if (other && old == 1) packet[HELLO_SIZE - 4]++;
+    forward(s, host, packet, old == 1 && !other ? HELLO_SIZE - BEFORE_MACHINES : HELLO_SIZE);
+    if (old == 1) {
+        receive_packet(s, host, packet, REFUSED, REFUSED_SIZE, 0);
+        forward(s, guest, packet, REFUSED_SIZE);
+    } else {
+        receive_packet(s, host, packet, WELCOME, WELCOME_SIZE, 0);
+        packet[9] = 3;                      /* as such a host welcomes the first of two */
+        if (other) packet[WELCOME_SIZE - 4]++;
+        forward(s, guest, packet, other ? WELCOME_SIZE : WELCOME_SIZE - BEFORE_MACHINES);
+    }
+    CHECK(!kr_net_poll(guest, 100) && !kr_net_ready(guest) && strstr(kr_net_status(guest), "another build"));
+    kr_net_close(guest);
+    kr_net_close(host);
+    closesocket(s);
+}
+
+/* Of two players the newer one does as the older one: `more` is added to the number of one of them on the way. */
+static void two_machines(int of_host, int more) {
+    kr_net *host = peer(2, 0, 0);
+    unsigned short port;
+    SOCKET s = between(&port);
+    kr_net *guest = peer(2, port, 0);
+    uint8_t packet[2048];
+    receive_packet(s, guest, packet, HELLO, HELLO_SIZE, 0);
+    CHECK(!kr_net_machine(host) && !kr_net_machine(guest));
+    if (!of_host) packet[HELLO_SIZE - 4] = (uint8_t)(packet[HELLO_SIZE - 4] + more);
+    forward(s, host, packet, HELLO_SIZE);
+    receive_packet(s, host, packet, WELCOME, WELCOME_SIZE, 0);
+    if (of_host) packet[WELCOME_SIZE - 4] = (uint8_t)(packet[WELCOME_SIZE - 4] + more);
+    forward(s, guest, packet, WELCOME_SIZE);
+    CHECK(kr_net_poll(guest, 100) && kr_net_ready(guest) && kr_net_ready(host));
+    CHECK(kr_net_machine(of_host ? guest : host) == KR_NET_MACHINE + (unsigned)(more < 0 ? more : 0));
+    kr_net_close(guest);
+    kr_net_close(host);
+    closesocket(s);
+}
+
+static void is_told(kr_net *host, kr_net *guest, const char *what) {
+    for (unsigned i = 0; i < 1000 && !strstr(kr_net_status(guest), what); i++)
+        CHECK(kr_net_poll(host, 1) && kr_net_poll(guest, 1));
+    CHECK(strstr(kr_net_status(guest), what) && !kr_net_ready(guest) && !kr_net_ready(host));
+    CHECK(!kr_net_features(guest) && !kr_net_same_port(guest));
+}
+
+static kr_net *with_port(kr_net *n, uint32_t revision) {
+    kr_net_offer_port(n, revision);
+    return n;
+}
+
+/* Whoever comes early waits and is told for how many, and one who leaves again makes room. Then all have the same: the
+ * features that everybody offers, and the port unless somebody (`last`) has another or none. */
+static void together(uint32_t last, int expected) {
+    kr_net *all[4] = {with_port(peer(4, 0, 0x87), 7)}, *host = all[0];
+    unsigned short port = kr_net_listening(host);
+    all[1] = with_port(peer(4, port, 0x85), 7);
+    is_told(host, all[1], "port B, waiting for 2 more");
+    all[2] = with_port(peer(4, port, 0x83), 7);
+    is_told(host, all[2], "port C, waiting for 1 more");
+    is_told(host, all[1], "port B, waiting for 1 more");
+    CHECK(strstr(kr_net_status(host), "waiting for 1 more"));
+    kr_net_close(all[1]);
+    is_told(host, all[2], "port C, waiting for 2 more");
+    all[1] = with_port(peer(4, port, 0x85), 7);
+    is_told(host, all[1], "port B, waiting for 1 more");
+    all[3] = with_port(peer(4, port, 0xff), last);
+    for (unsigned i = 0, ready = 0; i < 1000 && ready < 4; i++) {
+        ready = 0;
+        for (unsigned p = 0; p < 4; p++) {
+            CHECK(kr_net_poll(all[p], 1));
+            ready += kr_net_ready(all[p]);
+        }
+    }
+    for (unsigned p = 0; p < 4; p++) {
+        CHECK(kr_net_ready(all[p]) && kr_net_players(all[p]) == 4 && kr_net_port(all[p]) == p);
+        CHECK(kr_net_features(all[p]) == 0x81 && kr_net_same_port(all[p]) == expected && kr_net_machine(all[p]) == KR_NET_MACHINE);
+    }
+    for (unsigned p = 0; p < 4; p++) kr_net_close(all[p]);
 }
 
 /* One machine goes on to frame 30, the other stops at 10. Each knows how far apart they are: the
@@ -198,11 +288,10 @@ int main(void) {
     session(2, 0, 1, 0);
     session(2, 1, 1, 1);
     session(2, 0xa5, 0x93, 0x81);
-    session(3, 1, 1, 0);
-    session(4, 0xff, 0xff, 0);
-    routed(2, 0);
-    routed(2, 1);
-    routed(3, 1);
+    session(3, 1, 1, 1);
+    session(4, 0xff, 0x93, 0x93);
+    routed(0);
+    routed(1);
     puts("Loopback feature negotiation passed");
     ports(7, 7, 0, 1);
     ports(7, 8, 0, 0);
@@ -211,6 +300,13 @@ int main(void) {
     ports(0, 0, 0, 0);
     ports(7, 7, 1, 0);
     ports(7, 7, 2, 0);
+    for (int old = 1; old <= 2; old++)
+        for (int other = 0; other < 2; other++) groups(old, other);
+    for (int of_host = 0; of_host < 2; of_host++)
+        for (int more = -1; more < 2; more++) two_machines(of_host, more);
+    together(7, 1);
+    together(8, 0);
+    together(0, 0);
     puts("Loopback agreement on the port passed");
     keeping_time();
     puts("Loopback time keeping passed");

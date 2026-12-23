@@ -57,6 +57,7 @@ typedef struct {
     uint32_t room;         /* room code for KR_ONLINE_RELAY */
     unsigned delay;        /* input delay frames (1..30) */
     unsigned rollback;     /* rollback window frames (0..30) */
+    unsigned players;      /* for KR_ONLINE_HOST: how many play, 2 to 4 (0: two) */
 } kr_online_launch_req;
 
 /* Runtime environment queries. */

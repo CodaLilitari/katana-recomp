@@ -51,19 +51,27 @@ kr_net *kr_net_relay(const char *relay_address, uint32_t room_code, int is_host,
 /* The UDP port a host listens on (the one it was given, or the one the system chose). */
 unsigned short kr_net_listening(const kr_net *n);
 
-/* Set game-defined optional feature bits before the first poll. A two-player
- * session shares the intersection. Zero until ready and for larger groups,
- * where a guest can start before every other player's offer has arrived. */
+/* Set game-defined optional feature bits before the first poll. A session
+ * has those that everybody offered. Zero until ready. */
 void kr_net_offer(kr_net *n, uint8_t features);
 uint8_t kr_net_features(const kr_net *n);
 
-/* Which port this machine has (kr_port_revision and KR_SAFE_POINT_RULES), before the first poll; 0 for none. Two players
- * may run it if both have the same, which kr_net_same_port says once the session is ready. A
- * build from before ports, or a larger group, never has the same. */
+/* Which port this machine has (kr_port_revision and KR_SAFE_POINT_RULES), before the first poll; 0 for none. The players
+ * may run it if all have the same, which kr_net_same_port says once the session is ready. A
+ * build from before ports never has the same. */
 void kr_net_offer_port(kr_net *n, uint32_t revision);
 int kr_net_same_port(const kr_net *n);
 
-/* Whether every player has joined; until then players and the delay may be unknown to a guest. */
+/* What the runtime does that a game can see. It goes up with every change of that, and more than two players can only play
+ * together if all have the same. With two, both do as the older one does: kr_net_machine is the lower of the two numbers once
+ * the session is ready, and 1 for a build that has none.
+ * 2, since 23 December 2026: the game finds the production console's system bus, and with that a fourth controller, and a
+ * frame that was drawn in parts is read back whole. */
+#define KR_NET_MACHINE 2u
+unsigned kr_net_machine(const kr_net *n);
+
+/* Whether every player has joined. Whoever comes before the last one waits, and until then a guest may not know the number
+ * of players and the delay. */
 int kr_net_ready(const kr_net *n);
 unsigned kr_net_port(const kr_net *n);          /* this machine's controller: 0 is port A */
 unsigned kr_net_players(const kr_net *n);

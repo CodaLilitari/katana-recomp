@@ -1187,7 +1187,7 @@ static uint64_t first_wrong(void) {
 static void execute_relaunch(const kr_online_launch_req *req) {
     char *argv_new[32];
     int n = 0;
-    char port_buf[16], room_buf[16], delay_buf[16], rb_buf[16], scale_buf[16], msaa_buf[16];
+    char port_buf[16], room_buf[16], players_buf[16], delay_buf[16], rb_buf[16], scale_buf[16], msaa_buf[16];
     argv_new[n++] = saved_exe;
     if (saved_boot[0]) {
         argv_new[n++] = saved_boot;
@@ -1213,6 +1213,10 @@ static void execute_relaunch(const kr_online_launch_req *req) {
         if (req->mode == KR_ONLINE_HOST) {
             snprintf(port_buf, sizeof port_buf, "%u", (unsigned)(req->port ? req->port : KR_NET_DEFAULT_PORT));
             argv_new[n++] = "--host"; argv_new[n++] = port_buf;
+            if (req->players > 2 && req->players <= KR_NET_PORTS) {
+                snprintf(players_buf, sizeof players_buf, "%u", req->players);
+                argv_new[n++] = "--online-players"; argv_new[n++] = players_buf;
+            }
             snprintf(delay_buf, sizeof delay_buf, "%u", req->delay ? req->delay : 2u);
             argv_new[n++] = "--input-delay"; argv_new[n++] = delay_buf;
         } else if (req->mode == KR_ONLINE_JOIN) {
@@ -2151,8 +2155,9 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
     /* A port without a number cannot be compared with anybody's, so it stays off too. */
     kr_port_off |= !kr_net_same_port(net);
     if (kr_port_revision()) {
-        fprintf(stderr, "katana-recomp: online: port %08x: %s\n", (unsigned)kr_port_revision(),
-                no_port ? "switched off" : kr_port_off ? "not used: the other side does not have it" : "both have it");
+        int two = kr_net_players(net) == 2;
+        fprintf(stderr, "katana-recomp: online: port %08x: %s\n", (unsigned)kr_port_revision(), no_port ? "switched off" : kr_port_off ?
+                two ? "not used: the other side does not have it" : "not used: not everyone has it" : two ? "both have it" : "everyone has it");
     }
     set_title();
     return 1;
@@ -2504,6 +2509,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     unsigned connected = net ? kr_net_players(net) : (unsigned)players;   /* online: one controller each */
+    if (net && kr_net_machine(net) < 2) {                       /* The other one has a build from before that (kr_net.h). */
+        kr_dev_set_bus_revision(0);
+        kr_gl_keep_parts(0);
+    }
     for (unsigned port = 1; port < connected; port++) kr_maple_connect(port, 1);
     if (memory) {
         SDL_CreateDirectory(memory);            /* if it is not there yet */
