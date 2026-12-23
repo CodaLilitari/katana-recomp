@@ -17,13 +17,15 @@ typedef struct check_routine {
     uint8_t reads;                    /* which results some caller reads */
     uint8_t unset;                    /* the game calls it without all of its arguments (Game.unset) */
     uint8_t waits;                    /* it goes on for many frames, or for ever (Game.waits) */
-    uint32_t unread;                  /* bit n: nobody reads its result if its second argument is n (Game.unread) */
+    uint32_t unread;                  /* bit n: nobody reads its result if its second argument is n; all: ever (Game.unread) */
     uint8_t spare_of, spare;          /* a register, or 0, and how far behind what it points to there is a word that the
                                        * original fills with whatever its stack holds (Game.spare) */
     uint8_t mode;
     unsigned long calls, compared;
     unsigned long interrupted;        /* of those: with an interrupt or timer event in between */
     unsigned long wrong, other_time;
+    unsigned long other_stack;        /* it led to something with another stack pointer than the original, where that matters */
+    unsigned long left;               /* not compared, as another of the game's tasks ran meanwhile */
     uint64_t longest;
     uint16_t of_kind[33];             /* how many were compared for each second argument up to 31, and for all others */
 } check_routine;
@@ -35,6 +37,8 @@ extern const uint32_t check_leftovers[][2];                       /* from, to (G
 
 /* Every routine of the game's own is replaced by one that comes here. */
 void check_enter(kr_ctx *c, check_routine *f);
+/* and so is every one of the libraries whose time depends on the stack pointer (Game.stack_matters). */
+void check_stack(kr_ctx *c, uint32_t address, kr_fn original);
 
 /* A game may have a say (Game.checker). */
 

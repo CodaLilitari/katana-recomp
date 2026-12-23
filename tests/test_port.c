@@ -111,15 +111,16 @@ void f_8c200100(kr_ctx *c) { (void)c; assert(0); }
 PORT(8c200100) {
     ENTER(0x8c200100u);
     FRAME(24);                                              /* given back when it returns */
-    uint32_t stack = c->r[15];
-    assert(stack == 0x8CFF0000u - 24u);
-    WITH_ROOM(at, 12) {
-        assert(at == stack - 16 && c->r[15] == at);
-        *EDIT(uint32_t, at + 8u) = 0;
-        c->r[0] = *VIEW(uint32_t, at + 8u);
+    uint32_t stack = c->r[15], words = 0;
+    assert(stack == 0x8CFF0000u - 24u && IN_FRAME(8) == stack + 8u);
+    *EDIT(uint32_t, IN_FRAME(8)) = 0;
+    c->r[0] = *VIEW(uint32_t, IN_FRAME(8));
+    ON_STACK(12) {
+        assert(c->r[15] == stack - 12u);
+        words++;
         CALL(GENERATED);
     }
-    assert(c->r[0] == 101 && c->r[15] == stack && !c->resume);
+    assert(c->r[0] == 101 && words == 1 && c->r[15] == stack && !c->resume);
     CALL(0x8C200000u);                                      /* and one in C the same way */
 }
 

@@ -298,9 +298,7 @@ static unsigned menu_from, menu_to;
  * stack. It writes that down now and then, for a fingerprint. AFTERGLOW_IN_C=1. With 2 it can be saved: the generated loop
  * has its count in r8. */
 static void draw_again_in_c(kr_ctx *c, int can_save) {
-    kr_port_depth++;
-    kr_port_outermost = 0x8C010200u;
-    kr_port_stack = c->r[15];
+    kr_port_enter(c, 0x8C010200u);
     for (unsigned turn = 1;; turn++) {
         SPEND(1024);
         if (can_save) {

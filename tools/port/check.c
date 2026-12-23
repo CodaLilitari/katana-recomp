@@ -14,6 +14,7 @@
  *
  *     PORT_CHECK        check, or play: ours instead of the original, or original. Of routines that go on for many
  *                       frames (Game.waits) check only plays the original: it has to come back to be compared.
+ *                       Nor is a call compared in which another of the game's tasks runs because the routine waits.
  *     PORT_CHECK_ONLY   addresses with commas: only these are checked
  *     PORT_CHECK_EVERY  N: after a routine's first 20,000 calls, compare one in N
  *     PORT_CHECK_SHOW   addresses with commas: prints what these are called with, and from where
@@ -222,10 +223,10 @@ static void take_trail(struct trail *t) {
     uint32_t count = kr_trace_pos - trail_from;
     t->count = count < TRAIL ? count : TRAIL;
     for (uint32_t i = 0; i < t->count; i++) {
-        t->entered[i] = kr_trace_ring[(trail_from + i) & 255u];
-        t->when[i] = kr_trace_clock[(trail_from + i) & 255u];
+        t->entered[i] = kr_trace_ring[(trail_from + i) % KR_TRACE_SIZE];
+        t->when[i] = kr_trace_clock[(trail_from + i) % KR_TRACE_SIZE];
     }
-    if (count > 256u) t->count = 0;
+    if (count > KR_TRACE_SIZE) t->count = 0;
     trail_from = kr_trace_pos;
 }
 
@@ -256,6 +257,84 @@ static void show_parting(const struct trail *theirs) {
     uint32_t from = same_way > 3 ? same_way - 3 : 0;
     show_way("The original entered", theirs, from, 8);
     show_way("Ours entered        ", &mine, from, 8);
+}
+
+/* ---- the stack pointer ------------------------------------------------------------------------------ */
+
+/* Something copied to the stack or from there takes longer or shorter by where it lies in a block of memory. So the
+ * library's copy and its like (Game.stack_matters) are to find the stack pointer where the original has it. That is up to all
+ * routines in C that led there (FRAME in kr_port.h). */
+#define LEVELS 12u
+static struct entry { uint32_t address, stack, levels, routine[LEVELS], its_stack[LEVELS]; } *entries;
+static uint32_t entry_count, entry_room, entry_next, began;             /* where the trail of this run begins */
+
+static int is_known(uint32_t at) { return at > began && kr_trace_pos - at < KR_TRACE_SIZE; }          /* one more than its place */
+/* Who led there: all that are still at work, and with which stack pointer each of them was entered. That is seen in the trail,
+ * which goes back 4,096 entries: one that is still at work had more of the stack left than those after it. */
+static void find_levels(const kr_ctx *c, uint32_t address, struct entry *e) {
+    *e = (struct entry){.address = address, .stack = c->r[15]};
+    uint32_t pointer = c->r[15];
+    for (uint32_t at = kr_trace_pos; e->levels < LEVELS && is_known(at); at--) {
+        uint32_t its = kr_trace_stack[(at - 1u) % KR_TRACE_SIZE];
+        if (its <= pointer) continue;
+        e->routine[e->levels] = kr_trace_ring[(at - 1u) % KR_TRACE_SIZE];
+        e->its_stack[e->levels++] = pointer = its;
+    }
+}
+/* What an interrupt or another task enters meanwhile has not been called by who is at work. */
+static void leave_out(uint32_t entered) {
+    if (kr_trace_pos - entered > KR_TRACE_SIZE) entered = kr_trace_pos - KR_TRACE_SIZE;
+    for (; entered != kr_trace_pos; entered++) kr_trace_stack[entered % KR_TRACE_SIZE] = 0;
+}
+/* The same routines on our own way there. All of them are still at work, so each had more of the stack left than whoever was entered
+ * after it, or as much if it `may_take_nothing`: that is what one looks like whose FRAME is missing. */
+static int find_again(const struct entry *theirs, struct entry *e, int may_take_nothing) {
+    uint32_t pointer = e->stack, at = kr_trace_pos;
+    for (e->levels = 0; e->levels < theirs->levels; at--) {
+        if (!is_known(at)) return 0;
+        uint32_t its = kr_trace_stack[(at - 1u) % KR_TRACE_SIZE];
+        if (its < pointer || (its == pointer && !may_take_nothing)) continue;
+        pointer = its;
+        if (kr_trace_ring[(at - 1u) % KR_TRACE_SIZE] != theirs->routine[e->levels]) continue;
+        e->routine[e->levels] = theirs->routine[e->levels];
+        e->its_stack[e->levels++] = its;
+    }
+    return 1;
+}
+static void show_levels(const char *whose, const struct entry *e) {
+    fprintf(stderr, "port check:     %-12s", whose);
+    for (uint32_t i = e->levels; i--;) fprintf(stderr, " %08x (%u)", e->routine[i], e->its_stack[i] - (i ? e->its_stack[i - 1u] : e->stack));
+    fprintf(stderr, " %08x\n", e->address);
+}
+static uint32_t find_theirs(uint32_t address, struct entry *mine, int may_take_nothing) {
+    uint32_t n = entry_next;
+    while (n < entry_count && (entries[n].address != address || !find_again(&entries[n], mine, may_take_nothing))) n++;
+    return n;
+}
+/* The C may do without some of the libraries' calls. So two belong together if the same routines lead there. */
+static void compare_entry(uint32_t address, uint32_t pointer) {
+    struct entry mine = {.address = address, .stack = pointer};
+    uint32_t n = find_theirs(address, &mine, 0);
+    if (n == entry_count) n = find_theirs(address, &mine, 1);
+    if (n == entry_count) return;
+    entry_next = n + 1u;
+    if (entries[n].stack == pointer || now->other_stack++) return;
+    fprintf(stderr, "port check: %08x %s leads to %08x with another stack pointer\n", now->address, now->name, address);
+    show_levels("The original", &entries[n]);
+    show_levels("Ours", &mine);
+}
+void check_stack(kr_ctx *c, uint32_t address, kr_fn original) {
+    if (where == IN_ORIGINAL) {
+        if (entry_count == entry_room) {
+            entry_room = entry_room ? 2 * entry_room : 64;
+            entries = realloc(entries, entry_room * sizeof *entries);
+            if (!entries) exit(1);
+        }
+        find_levels(c, address, &entries[entry_count++]);
+    } else if (where == IN_OURS) {
+        compare_entry(address, c->r[15]);
+    }
+    original(c);
 }
 
 /* ---- interrupts ------------------------------------------------------------------------------------- */
@@ -310,7 +389,9 @@ static void original_event(kr_ctx *c, uint32_t pc) {
     e->first = change_count;
     take_trail(&e->before);
     look_away();
+    uint32_t entered = kr_trace_pos;
     kr_port_event_at(c, pc);                       /* it comes back, so the original need not unwind */
+    leave_out(entered);
     look_again();
     e->count = change_count - e->first;
     e->to = kr_cycles;
@@ -350,10 +431,10 @@ void __wrap_kr_event(kr_ctx *c) { __wrap_kr_event_at(c, 0); }
 /* The console's boot ROM keeps things to itself, such as what the drive is doing. So it is asked only once, and ours is
  * given the answers: its registers, and what it wrote to main memory. An argument can be the address of something on the
  * stack. That is not in the same place for both, so it is kept by itself. */
-#define ON_STACK 8u                    /* so many words of it */
+#define STACK_WORDS 8u                    /* so many words of it */
 static struct answer {
-    uint32_t target, asked[4], given[4], first, count, put[4][ON_STACK];
-    uint8_t puts[4][ON_STACK];
+    uint32_t target, asked[4], given[4], first, count, put[4][STACK_WORDS];
+    uint8_t puts[4][STACK_WORDS];
     uint64_t took;
     int known;
 } *answers;
@@ -363,7 +444,7 @@ static uint32_t on_stack(uint32_t address) {            /* how many of them ther
     uint32_t at = address & (RAM_BYTES - 1u);
     if (!kr_is_ram(address) || at < low || at >= stack) return 0;
     uint32_t words = (stack - at) / 4u;
-    return words < ON_STACK ? words : ON_STACK;
+    return words < STACK_WORDS ? words : STACK_WORDS;
 }
 
 unsigned kr_hle_reads(const kr_ctx *c, uint32_t target), kr_hle_fills(const kr_ctx *c, uint32_t target);
@@ -458,7 +539,8 @@ static void compare_registers(const kr_ctx *c, const kr_ctx *mine) {
         if (c->r[r] != mine->r[r]) differs("register r", r, c->r[r], mine->r[r]);
     for (unsigned r = 12; r < 16; r++)
         if (!same(c->fr[r], mine->fr[r])) differs("register fr", r, c->fr[r], mine->fr[r]);
-    unsigned results = second < 32 && now->unread >> second & 1 ? now->reads & ~(unsigned)READS_R0 : now->reads;
+    unsigned results = now->reads;
+    if (now->unread == ~0u || (second < 32 && now->unread >> second & 1)) results &= ~(unsigned)READS_R0;
     for (unsigned r = 0; r < 2; r++) {
         if (results >> r & 1 && c->r[r] != mine->r[r]) differs("result r", r, c->r[r], mine->r[r]);
         if (now->reads >> (2 + r) & 1 && !same(c->fr[r], mine->fr[r])) differs("result fr", r, c->fr[r], mine->fr[r]);
@@ -470,6 +552,11 @@ static void compare_registers(const kr_ctx *c, const kr_ctx *mine) {
     if (now->reads & READS_MACH && c->mach != mine->mach) differs("mach", 0, c->mach, mine->mach);
     compare_words("the store queues' byte", c->sq, mine->sq, sizeof c->sq);
     if (now->reads & READS_MATRIX) compare_words("the matrix's byte", c->xf, mine->xf, sizeof c->xf);
+}
+
+/* The next check copies the pages that were written, whatever has become of their marks. */
+static void mark_again(void) {
+    for (unsigned p = 0; p < PAGES; p++) kr_ram_pages[p] |= they_wrote[p];
 }
 
 static void compare(kr_ctx *c, check_routine *f) {
@@ -485,7 +572,7 @@ static void compare(kr_ctx *c, check_routine *f) {
     memcpy(targets_before, queue_targets(), sizeof targets_before);
     memset(they_wrote, 0, PAGES);
     access_count = access_next = event_count = event_next = change_count = answer_count = answer_next = 0;
-    given_count = given_next = 0;
+    given_count = given_next = entry_count = entry_next = 0;
     clock_off.found = 0;
     parted = 0;
     now = f;
@@ -493,10 +580,15 @@ static void compare(kr_ctx *c, check_routine *f) {
     spare = f->spare_of && c->r[f->spare_of] ? (c->r[f->spare_of] + f->spare) & (RAM_BYTES - 1u) : 1;
 
     where = IN_ORIGINAL;
-    trail_from = kr_trace_pos;
+    trail_from = began = kr_trace_pos;
     if (f->unset) remember_given(c);
     f->original(c);
     where = GAME;
+    if (c->resume || c->pr != mine.pr) {           /* It waits, and the CPU goes to another of the game's tasks. The */
+        f->left++;                                 /* original has unwound, and goes on once that one lets it. */
+        mark_again();
+        return;
+    }
     static struct trail to_the_end;
     take_trail(&to_the_end);
     for (unsigned p = 0; p < PAGES; p++) they_wrote[p] |= kr_ram_pages[p];
@@ -509,7 +601,7 @@ static void compare(kr_ctx *c, check_routine *f) {
     memcpy(queue_targets(), targets_before, sizeof targets_before);
 
     where = IN_OURS;
-    trail_from = kr_trace_pos;
+    trail_from = began = kr_trace_pos;
     kr_ram = twin;
     kr_cycles = start;
     kr_next_event = event_count ? events[0].from : UINT64_MAX;
@@ -677,15 +769,36 @@ static void make_calls(kr_ctx *c) {
     }
 }
 
+/* A frame begins where its routine is entered. While C runs instead of the original that can also be from another routine in C,
+ * which does not come through here. So the headless runner watches it (KR_WATCH), and the linker sends that here first. */
+static void new_frame(kr_ctx *c) {
+    frames++;
+    if (calls) make_calls(c);
+}
+void __real_kr_trace_hit(uint32_t address, const kr_ctx *c);
+void __wrap_kr_trace_hit(uint32_t address, kr_ctx *c);
+void __wrap_kr_trace_hit(uint32_t address, kr_ctx *c) {
+    if (tidy && address == check_frame) new_frame(c);
+    __real_kr_trace_hit(address, c);
+}
+static void watch_frames(void) {
+    const char *others = getenv("KR_WATCH");
+    char frame[16], all[512];
+    snprintf(frame, sizeof frame, "%08x", check_frame);
+    if (!check_frame || (others && strstr(others, frame))) return;
+    snprintf(all, sizeof all, "%s%s%s", others ? others : "", others && *others ? "," : "", frame);
+    setenv("KR_WATCH", all, 1);
+}
+
 static const char *show;
 static void show_call(const kr_ctx *c, const check_routine *f) {
-    fprintf(stderr, "port check show: %08x in frame %u from %08x r4-7 %08x %08x %08x %08x fr4-7 %g %g %g %g\n", f->address, frames, c->pr, c->r[4],
-            c->r[5], c->r[6], c->r[7], kr_f(c, 4), kr_f(c, 5), kr_f(c, 6), kr_f(c, 7));
+    fprintf(stderr, "port check show: %08x in frame %u from %08x r4-7 %08x %08x %08x %08x fr4-7 %g %g %g %g at %u\n", f->address, frames, c->pr,
+            c->r[4], c->r[5], c->r[6], c->r[7], kr_f(c, 4), kr_f(c, 5), kr_f(c, 6), kr_f(c, 7), (unsigned)(kr_cycles / KR_FRAME_CYCLES));
 }
 
 /* What a routine is for is often said by its second argument, a small number. The first 1,000 calls for each of those are
  * compared, and then one of so many. What such a call calls itself can be compared in all the others. */
-static int is_known(check_routine *f, uint32_t kind) {
+static int is_well_known(check_routine *f, uint32_t kind) {
     uint16_t *compared_so_far = &f->of_kind[kind < 32 ? kind : 32];
     if (*compared_so_far >= 1000) return f->calls % every != 0;
     ++*compared_so_far;
@@ -699,10 +812,7 @@ void check_enter(kr_ctx *c, check_routine *f) {
         memset(kr_ram_pages, 1, PAGES);
     }
     f->calls++;
-    if (f->address == check_frame && where == GAME) {
-        frames++;
-        if (calls) make_calls(c);
-    }
+    if (!tidy && where == GAME && f->address == check_frame) new_frame(c);
     if (show) {
         char address[16];
         snprintf(address, sizeof address, "%08x", f->address);
@@ -712,7 +822,7 @@ void check_enter(kr_ctx *c, check_routine *f) {
     if (tidy && f->unset && f->ours) f->ours(c);
     else if (where == IN_ORIGINAL || where == IN_EVENT || !f->ours || f->mode == OFF) f->original(c);
     else if (where == IN_OURS || f->mode == PLAY) f->ours(c);
-    else if (is_known(f, c->r[5])) f->original(c);
+    else if (is_well_known(f, c->r[5])) f->original(c);
     else compare(c, f);
     if (tidy) clear_used_stack(c->r[15]);
 }
@@ -725,6 +835,7 @@ __attribute__((constructor)) static void set_up(void) {
     if (calls && *calls == '@') calls = contents_of(calls + 1);
     if (!how) return;
     tidy = strcmp(how, "check") != 0;
+    if (tidy) watch_frames();
     if (one_in && strtoul(one_in, NULL, 0)) every = strtoul(one_in, NULL, 0);
     kr_port_given = give;
     kr_port_given_room = give_room;
@@ -747,8 +858,8 @@ static void report(void) {
     done = 1;
     for (uint32_t i = 0; i < check_count; i++) {
         const check_routine *f = &check_table[i];
-        if (f->ours) fprintf(stderr, "port check total: %08x %s %lu %lu %lu %lu %lu %llu\n", f->address, f->name, f->calls,
-                             f->compared, f->interrupted, f->wrong, f->other_time, (unsigned long long)f->longest);
+        if (f->ours) fprintf(stderr, "port check total: %08x %s %lu %lu %lu %lu %lu %lu %lu %llu\n", f->address, f->name, f->calls,
+                             f->compared, f->interrupted, f->wrong, f->other_time, f->other_stack, f->left, (unsigned long long)f->longest);
     }
     fprintf(stderr, "port check unmarked: %lu\nport check entered:", unmarked);
     for (uint32_t i = 0; i < check_count; i++)

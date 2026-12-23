@@ -15,13 +15,18 @@ SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
 import argparse
 import collections
 from concurrent.futures import ThreadPoolExecutor
+import functools
+import gzip
 import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 import state_diff
@@ -32,7 +37,7 @@ from .program import FP, KATANA, MACH, MACL, Program
 HERE = Path(__file__).resolve().parent
 CHD = KATANA / "third_party/libchdr"
 WRAPPED = ("_Exit", "kr_read8_slow", "kr_read16_slow", "kr_read32_slow", "kr_write8_slow", "kr_write16_slow",
-           "kr_write32_slow", "kr_ta_write", "kr_event_at", "kr_event", "kr_hle_call")
+           "kr_write32_slow", "kr_ta_write", "kr_event_at", "kr_event", "kr_hle_call", "kr_trace_hit")
 READS = {0: 1, 1: 2, FP: 4, FP + 1: 8, **{q: 16 for q in MATRIX}, MACL: 32, MACH: 64}       # as check.h has them
 DEAD_STACK = 0x8000                                                     # as kr_state.h has it: below the stack pointer
 
@@ -48,7 +53,7 @@ def generate(game, program, boot, work):
     tables = work / "every-routine.csv"
     taken = set(table.claimed(game))
     write_if_changed(tables, "address,function\n" +
-                     "".join(f"{a:08x},check_{a:08x}\n" for a in program.own if a not in taken))
+                     "".join(f"{a:08x},check_{a:08x}\n" for a in (*program.own, *game.stack_matters) if a not in taken))
     libraries = [game.path(name) for name, _ in game.libraries]
     out, done = work / "generated", work / "generated.key"
     parts = [tables, *libraries, *sorted((KATANA / "recomp").rglob("*.py"))]
@@ -61,6 +66,13 @@ def generate(game, program, boot, work):
     subprocess.run(command, check=True)
     done.write_text(key)
     return out
+
+
+def unread(game, address):
+    """Game.unread as check.h has it: a bit for each second argument, or all of them"""
+    if address not in game.unread:
+        return 0
+    return sum(1 << n for n in game.unread[address]) or 0xFFFFFFFF
 
 
 def wrappers(game, program, flow, work):
@@ -76,7 +88,9 @@ def wrappers(game, program, flow, work):
             ours = f"port_{a:08x}"
             reads = sum({READS[q] for q in flow.results(a)})
         rows.append(f'    {{0x{a:08x}u, "{ported.get(a, "")}", f_{a:08x}, {ours}, {reads}, {int(a in game.unset)}, {int(a in game.waits)}, '
-                    f"{sum(1 << n for n in game.unread.get(a, ())):#x}, {', '.join(map(str, game.spare.get(a, (0, 0))))}, 0, 0, 0, 0, 0, 0, 0}},")
+                    f"{unread(game, a):#x}, {', '.join(map(str, game.spare.get(a, (0, 0))))}, 0, 0, 0, 0, 0, 0, 0, 0}},")
+    lines += [f"void f_{a:08x}(kr_ctx *c); void check_{a:08x}(kr_ctx *c); void check_{a:08x}(kr_ctx *c) {{ check_stack(c, 0x{a:08x}u, f_{a:08x}); }}"
+              for a in game.stack_matters]
     path = work / "wrappers.c"
     write_if_changed(path, "\n".join(lines) + "\ncheck_routine check_table[] = {\n" + "\n".join(rows) +
                      f"\n}};\nconst uint32_t check_count = {len(rows)};\nconst uint32_t check_frame = 0x{game.frame:08x}u;\n"
@@ -139,21 +153,80 @@ def compile_all(game, cc, generated, wrapper, work, counted=None):
     return runner
 
 
-Total = collections.namedtuple("Total", "name calls compared interrupted wrong other_time longest")
-NOTHING = (0,) * 6
+Total = collections.namedtuple("Total", "name calls compared interrupted wrong other_time other_stack left longest")
+NOTHING = (0,) * 8
 
 
-def play(game, runner, args, case, settings, may_fail=False):
-    """play one run: (what the runner exited with, its log)"""
+MEMORY = "KR_MAPLE_MEMORY"
+left_on_units, one_at_a_time = {}, threading.RLock()
+
+
+def units_left_by(game, runner, args, case):
+    """{file: bytes}: the memory units as a run leaves them, for another that goes on with them"""
+    with one_at_a_time:
+        key = str(runner), case
+        if key not in left_on_units:
+            left_on_units[key] = play(game, runner, args, case, {"PORT_CHECK": "original"}, units=True)
+        return left_on_units[key]
+
+
+@functools.lru_cache
+def digest_of(file, _changed):
+    return hashlib.sha256(Path(file).read_bytes()).hexdigest()
+
+
+def kept_in(args, runner):
+    """where `check` keeps what each run came to with this program. If it is stopped, it goes on from there the next time."""
+    return args.work / "compared" / digest_of(runner, runner.stat().st_mtime_ns)[:16]
+
+
+def name_of(env, files):
+    """a run by all that it is played with"""
+    all_of_it = hashlib.sha256()
+    for name, value in sorted(env.items()):
+        if name.startswith(("KR_", "PORT_CHECK")) and name != MEMORY:
+            all_of_it.update(f"{name}={Path(value[1:]).read_text() if value.startswith('@') else value}\0".encode())
+    for name, content in sorted(files.items()):
+        all_of_it.update(f"{name} {hashlib.sha256(content).hexdigest()}\0".encode())
+    return all_of_it.hexdigest() + ".gz"
+
+
+def play(game, runner, args, case, settings, may_fail=False, units=False, keep=False):
+    """play one run: (what the runner exited with, its log), or with `units` what is on its memory units afterwards. With `keep` only if
+    that has not been done before."""
     cycles, variables = game.cases()[case]
+    before = variables.get(MEMORY)                                  # None: it has none; "": new ones; or the run that left them,
+    before, change = before if isinstance(before, tuple) else (before, None)            # and what to do with them first
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("KR_", "PORT_CHECK"))}
-    env.update(KR_CYCLES=str(cycles), KR_TIMEOUT="3600", KR_DISC=str(args.disc), **variables, **settings)
+    env.update(KR_CYCLES=str(cycles), KR_TIMEOUT="3600", KR_DISC=str(args.disc), **settings)
+    env.update((k, v) for k, v in variables.items() if k != MEMORY)
     if "KR_LIBFLAC" in os.environ:
         env["KR_LIBFLAC"] = os.environ["KR_LIBFLAC"]
-    result = subprocess.run([str(runner), str(args.boot), hex(game.base)], capture_output=True, env=env)
+    with tempfile.TemporaryDirectory(prefix="kr-units-") as folder:
+        files = {}
+        if before is not None:
+            env[MEMORY] = folder
+            files = dict(units_left_by(game, runner, args, before)) if before else {}
+            files = change(files) if change else files
+            for name, content in files.items():
+                (Path(folder) / name).write_bytes(content)
+        kept = kept_in(args, runner) / name_of(env, files) if keep else None
+        if kept and kept.is_file():
+            return 0, gzip.decompress(kept.read_bytes()).decode("utf-8", "replace")
+        result = subprocess.run([str(runner), str(args.boot), hex(game.base)], capture_output=True, env=env)
+        after = {file.name: file.read_bytes() for file in sorted(Path(folder).iterdir())}
     log = result.stderr.decode("utf-8", "replace")
+    log += "".join(f"\nport check: unit {name} {hashlib.sha256(content).hexdigest()}" for name, content in after.items())
     if result.returncode and not may_fail:
-        raise RuntimeError(f"{case}: the runner exited {result.returncode}\n{log[-2000:]}")
+        said = "\n".join(line for line in log.splitlines() if not re.match("port check (total|entered)", line))
+        raise RuntimeError(f"{case}: the runner exited {result.returncode}\n{said[-2000:]}")
+    if units:
+        return after
+    if kept and not result.returncode:
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        new = kept.with_suffix(".new")
+        new.write_bytes(gzip.compress(log.encode(), 6))
+        new.replace(kept)
     return result.returncode, log
 
 
@@ -180,7 +253,7 @@ def add_up(logs):
                 unmarked += int(line.split()[-1])
             elif line.startswith("port check entered:"):
                 entered.update(int(a, 16) for a in line.split()[3:])
-            elif line.startswith("port check:") and not line.startswith("port check: frame"):       # what a call came to
+            elif line.startswith("port check:") and not re.match("port check: (frame|unit) ", line):     # what a call came to
                 notes.append(line)
     return totals, notes, unmarked, entered, where
 
@@ -214,13 +287,21 @@ def played(game, counted):
     return all_played, all_lines, missing
 
 
+def faults(total):
+    text = f"{total.wrong} differences, {total.other_time} took other cycles"
+    return text + (f", {total.other_stack} with another stack pointer where it matters" if total.other_stack else "")
+
+
 def check_calls(game, runner, args, cases):
     totals, notes, unmarked, entered, chosen, started = {}, [], 0, set(), args.only, time.time()
     told = set()
+    for old in (args.work / "compared").glob("*"):          # by another program, before something was changed
+        if old != kept_in(args, runner):
+            shutil.rmtree(old)
     for turn in range(8):
         settings = {"PORT_CHECK": "check", "PORT_CHECK_ONLY": chosen, "PORT_CHECK_EVERY": str(args.every)}
         found, more, lost, seen, where = add_up(dict(side_by_side(
-            lambda case: play(game, runner, args, case, settings)[1], cases)))
+            lambda case: play(game, runner, args, case, settings, keep=not args.lines)[1], cases)))
         notes += more
         unmarked += lost
         entered |= seen
@@ -231,14 +312,14 @@ def check_calls(game, runner, args, cases):
         # A routine that is only called from inside others was hardly compared by itself: do those alone, in the runs that
         # call them most.
         few = [a for a, t in sorted(totals.items())
-               if t.compared < min(t.calls, 100) and (not args.only or f"{a:08x}" in args.only)]
+               if t.compared + t.left < min(t.calls, 100) and (not args.only or f"{a:08x}" in args.only)]
         inside = ",".join(f"{a:08x}" for a in few)
         print(f"Pass {turn + 1}: {sum(t.compared for t in found.values()):,} calls compared, "
               f"{sum(t.wrong for t in found.values())} differences", flush=True)
         for address, t in sorted(found.items()):
-            if (t.wrong or t.other_time) and address not in told:
+            if (t.wrong or t.other_time or t.other_stack) and address not in told:
                 told.add(address)
-                print(f"  {address:08x} {t.name}: {t.wrong} differences, {t.other_time} took other cycles", flush=True)
+                print(f"  {address:08x} {t.name}: {faults(t)}", flush=True)
                 print("".join(f"    {note}\n" for note in more if f" {address:08x} " in note[:22])[:1200], end="", flush=True)
         if not inside or inside == chosen:
             break
@@ -248,14 +329,19 @@ def check_calls(game, runner, args, cases):
     for line in notes[:40]:
         print(line)
     for address, t in sorted(totals.items()):
-        if t.wrong or t.other_time:
-            print(f"{address:08x} {t.name}: {t.compared} calls compared, {t.wrong} differences, {t.other_time} took other cycles")
-    unseen = [f"{a:08x}" for a, t in sorted(totals.items()) if not t.compared and (not args.only or f"{a:08x}" in args.only)]
-    wrong, other = sum(t.wrong for t in totals.values()), sum(t.other_time for t in totals.values())
+        if t.wrong or t.other_time or t.other_stack:
+            print(f"{address:08x} {t.name}: {t.compared} calls compared, {faults(t)}")
+    unseen = [f"{a:08x}" for a, t in sorted(totals.items())
+              if not t.compared and not t.left and (not args.only or f"{a:08x}" in args.only)]
+    left = [f"{a:08x}" for a, t in sorted(totals.items()) if t.left and not t.compared]
+    wrong, other, stack = (sum(getattr(t, what) for t in totals.values()) for what in ("wrong", "other_time", "other_stack"))
     print(f"{len(totals)} routines in C: {sum(1 for t in totals.values() if t.compared)} compared in "
           f"{sum(t.compared for t in totals.values()):,} calls, {sum(t.interrupted for t in totals.values()):,} of them with an "
-          f"interrupt or timer event in between. Differences: {wrong}. Other cycles: {other}. Unmarked writes: {unmarked}. "
-          f"Never compared: {' '.join(unseen) or 'none'}. ({time.time() - started:.0f} s)")
+          f"interrupt or timer event in between. Differences: {wrong}. Other cycles: {other}. Another stack pointer: {stack}. "
+          f"Unmarked writes: {unmarked}. "
+          f"Never compared: {' '.join(unseen) or 'none'}. " +
+          (f"For runs alone, since other tasks run meanwhile: {' '.join(left)}. " if left else "") +
+          f"({time.time() - started:.0f} s)")
     known = table.routines(game)
     needed = {a for a, (_, reached, _) in known.items() if reached}
     size = sum(known[a][0] for a in needed & entered) / max(1, sum(known[a][0] for a in needed))
@@ -266,13 +352,14 @@ def check_calls(game, runner, args, cases):
         number, lines, missing = played(game, args.work / "lines")
         print(f"Lines of the port that were played: {number:,} of {lines:,}" + ("" if number == lines else ". Not these:"))
         print("\n".join(missing), end="\n" if missing else "")
-    return not (wrong or unmarked or other)
+    return not (wrong or unmarked or other or stack)
 
 
 def drawn(log):
-    """what a run's summary says of what was sent to the tile accelerator, and when the run ended, but not in what"""
+    """what a run's summary says of what was sent to the tile accelerator, and when the run ended, but not in what; and
+    what is on its memory units"""
     return [re.sub(r", pr \w+ sr \w+$", "", line) for line in log.splitlines()
-            if re.match(r"katana-recomp: (ta |yuv_textures=|cycle target)", line)]
+            if re.match(r"katana-recomp: (ta |yuv_textures=|cycle target)|port check: unit ", line)]
 
 
 def different(files, without, stack=0):
@@ -346,7 +433,7 @@ def check_runs(game, runner, args, cases, flow):
                     state.unlink()
         if waits:
             text += f"; C waits at {sum(waits.values()):,} of them ({', '.join(routine for routine, _ in waits.most_common(4))})"
-        return first is None and same_picture, text + ("" if same_picture else "; something else was drawn")
+        return first is None and same_picture, text + ("" if same_picture else "; something else was drawn or saved")
 
     fine = True
     for case, (same, text) in side_by_side(one, cases):
@@ -356,6 +443,10 @@ def check_runs(game, runner, args, cases, flow):
 
 
 def check_rewinds(game, runner, args, cases):
+    saves = [case for case in cases if MEMORY in game.cases()[case][1]]
+    if saves:                                                       # What is on a unit stays there when a run goes back.
+        print(f"Left out, as they have memory units: {', '.join(saves)}", flush=True)
+        cases = [case for case in cases if case not in saves]
     prints = args.work / "fingerprints"
     prints.mkdir(exist_ok=True)
 

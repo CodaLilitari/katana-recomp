@@ -196,16 +196,23 @@ static void run_errand(void (*fn)(void *arg), void *arg) {
 
 /* ---- in a checkpoint, and in a snapshot --------------------------------------------------------------- */
 
-/* What is on the stack, and with C that waits, a bit for each page of main RAM that it may still write to through a
- * pointer it already has (EDIT in kr_port.h). Those count as written from here on. */
+/* What is on the stack, and with C that waits, each page of main RAM that it may still write to through a pointer it
+ * already has (EDIT in kr_port.h), and which of the routines that are running has it. Those pages count as written from
+ * here on. */
 #define PAGES (sizeof kr_port_held / sizeof kr_port_held[0])
 
+struct held_page { uint16_t page, depth; };
+
 struct kept {
-    uint8_t *bytes, *at;
-    uint32_t *held;
-    unsigned depth, shown, waits, calls, here;
+    uint8_t *bytes, *at;                    /* what is on the stack and where, then what follows */
+    unsigned depth, held, shown, waits, calls, here;
     uint32_t outermost, stack;
 };
+
+static size_t bytes_of(const struct kept *k) { return (size_t)(top - k->at); }
+/* The routines' entries come first, so everything lies as it has to: the stack is a whole number of words. */
+static uint32_t *running_of(const struct kept *k) { return (uint32_t *)(void *)(k->bytes + bytes_of(k)); }
+static struct held_page *held_of(const struct kept *k) { return (struct held_page *)(void *)(running_of(k) + k->depth); }
 
 static void *room_for(size_t size) {
     void *room = malloc(size);
@@ -218,21 +225,17 @@ static void keep(void *user, uint8_t *out) {
     (void)user;
     struct kept k = {.at = game_at, .depth = kr_port_depth, .shown = kr_port_shown, .waits = kr_port_waits, .calls = kr_call_depth,
                      .here = kr_call_here, .outermost = kr_port_outermost, .stack = kr_port_stack};
-    size_t size = (size_t)(top - k.at);
-    k.bytes = room_for(size);
-    memcpy(k.bytes, k.at, size);
-    if (k.depth) {
-        k.held = room_for(PAGES / 8u);
-        for (unsigned page = 0; page < PAGES; page += 32u) {
-            uint32_t bits = 0;
-            for (unsigned i = 0; i < 32u; i++) {
-                uint32_t held = kr_port_held[page + i] == kr_port_entry;
-                bits |= held << i;
-                kr_ram_pages[page + i] |= (uint8_t)held;
-            }
-            k.held[page / 32u] = bits;
-        }
+    static struct held_page held[PAGES];
+    for (unsigned page = 0; k.depth && page < PAGES; page++) {
+        const kr_port_holder *h = &kr_port_held[page];
+        if (!h->entry || h->depth >= k.depth || kr_port_running[h->depth] != h->entry) continue;
+        held[k.held++] = (struct held_page){(uint16_t)page, (uint16_t)h->depth};
+        kr_ram_pages[page] = 1;
     }
+    k.bytes = room_for(bytes_of(&k) + k.depth * sizeof *kr_port_running + k.held * sizeof *held);
+    memcpy(k.bytes, k.at, bytes_of(&k));
+    if (k.depth) memcpy(running_of(&k), kr_port_running, k.depth * sizeof *kr_port_running);
+    if (k.held) memcpy(held_of(&k), held, k.held * sizeof *held);
     memcpy(out, &k, sizeof k);
 }
 
@@ -240,7 +243,7 @@ static void back(void *user, const uint8_t *in) {
     (void)user;
     struct kept k;
     memcpy(&k, in, sizeof k);
-    memcpy(k.at, k.bytes, (size_t)(top - k.at));
+    memcpy(k.at, k.bytes, bytes_of(&k));
     game_at = k.at;
     kr_port_depth = k.depth;
     kr_port_shown = k.shown;
@@ -249,11 +252,13 @@ static void back(void *user, const uint8_t *in) {
     kr_port_stack = k.stack;
     kr_call_depth = k.calls;
     kr_call_here = k.here;
-    kr_port_entry++;                        /* what was held since is not any more */
-    for (unsigned page = 0; k.held && page < PAGES; page++) {
-        if (!(k.held[page / 32u] >> page % 32u & 1u)) continue;
-        kr_port_held[page] = kr_port_entry;
-        kr_ram_pages[page] = 1;
+    /* The same routines are running as then, and what others have been given since is theirs no more: entries go on
+     * counting, so none that comes has the number of one before. */
+    if (k.depth) memcpy(kr_port_running, running_of(&k), k.depth * sizeof *kr_port_running);
+    for (unsigned i = 0; i < k.held; i++) {
+        struct held_page h = held_of(&k)[i];
+        kr_port_held[h.page] = (kr_port_holder){h.depth, kr_port_running[h.depth]};
+        kr_ram_pages[h.page] = 1;
     }
 }
 
@@ -262,7 +267,6 @@ static void drop(void *user, const uint8_t *in) {
     struct kept k;
     memcpy(&k, in, sizeof k);
     free(k.bytes);
-    free(k.held);
 }
 
 /* A snapshot can be loaded by another process, where the same functions are at other addresses. So there is none

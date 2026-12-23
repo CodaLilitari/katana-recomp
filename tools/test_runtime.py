@@ -570,7 +570,7 @@ def main():
                 (Path(tmp) / "files-disc").mkdir()
                 subprocess.run([exe], check=True, cwd=Path(tmp) / "files-disc", env=env, timeout=15)
             else:
-                subprocess.run([exe], check=True, cwd=tmp, env=env, timeout=15)
+                subprocess.run([exe], check=True, cwd=tmp, env=env, timeout=60)    # "stack" takes 7 s
         check_toolchain(args.cc, tmp, env)
         # Run the full synthetic scene and pin the decoded RGB, independent
         # of host-specific PNG compression or stdout redirection.

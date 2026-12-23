@@ -3,6 +3,7 @@
 import argparse
 from contextlib import redirect_stdout
 import dataclasses
+import gzip
 import hashlib
 import io
 from pathlib import Path
@@ -154,11 +155,10 @@ static uint32_t ask(kr_ctx *c, uint32_t what, uint32_t result, uint32_t function
 }}
 PORT({0:08x}) {{
     ENTER(0x{0:08x}u);
+    FRAME(16);
     uint32_t number = ask(c, 24, 0, 0);
-    WITH_ROOM(result, 16) {{
-        ask(c, number, result, 1);
-        c->r[0] = number + *VIEW(uint32_t, result);
-    }}
+    ask(c, number, IN_FRAME(0), 1);
+    c->r[0] = number + *VIEW(uint32_t, IN_FRAME(0));
 }}
 """
 
@@ -350,9 +350,15 @@ class TestTable(MadeUpGame):
         self.write("a.c", PORT.format(self.at[1], self.at[2]) + "/* changed */\n")
         self.run_tool("table")
         self.assertNotEqual((self.root / "port/revision.h").read_text(), before)
-        done, files = table.coverage(self.game)
-        self.assertEqual((done["done"], done["routines"], files["a.c"][0]), (2, 4, 2))
+        counts, files = table.coverage(self.game)
+        self.assertEqual((counts["done"][0], counts["needed"][0], files["a.c"][0]), (2, 4, 2))
         self.assertRegex(self.run_tool("coverage")[1], r"In C: +2 of 4 routines")
+        # What native code replaces is not ours, and a routine that nobody calls does not count.
+        (self.root / "others.csv").write_text(f"address,function\n{self.at[3]:08x},someone_else\n")
+        self.game = dataclasses.replace(self.game, not_reached=(self.at[2],))
+        self.run_tool("map", self.boot, "--cache", self.cache)
+        self.assertRegex(self.run_tool("coverage")[1], r"In C: +1 of 3 routines.*\nNative code: +1 more, .*: replaced by others.csv\n"
+                                                       r"Never used: +1 others, .* 1 of those are in C as well\.\n")
 
     def test_what_a_port_line_may_not_say(self):
         for text, wrong in ((f"PORT({self.at[1]:08X}) {{}}\n", "eight lower-case digits"),
@@ -367,6 +373,16 @@ class TestTable(MadeUpGame):
         (self.root / "others.csv").write_text(f"address,function\n{self.at[1]:08x},someone_else\n")
         with self.assertRaisesRegex(ValueError, "already replaced by others.csv"):
             table.table_text(self.game)
+
+    def test_a_routine_behind_a_native_one(self):
+        """The one that stands in front of it calls ours itself. So the port's table does not have it."""
+        self.write("a.c", f"PORT({self.at[1]:08x}) {{}}\nPORT({self.at[2]:08x}) {{}}\n")
+        behind = dataclasses.replace(self.game, behind=(self.at[1],))
+        with self.assertRaisesRegex(ValueError, f"{self.at[1]:08x} is to be behind a native replacement, and there is none"):
+            table.table_text(behind)
+        (self.root / "others.csv").write_text(f"address,function\n{self.at[1]:08x},someone_else\n")
+        self.assertEqual([line for line in table.table_text(behind).splitlines() if "port_" in line],
+                         [f"{self.at[2]:08x},port_{self.at[2]:08x}"])
 
     def test_the_number_is_in_one_file(self):
         self.write("a.c", f"PORT({self.at[1]:08x}) {{}}\n")
@@ -404,6 +420,20 @@ class TestCheck(Building):
         self.assertRegex(said, r"2 routines in C: 2 compared in [\d,]{5,} calls, \d+ of them with an interrupt or timer event")
         self.assertIn("Never compared: none", said)
         self.assertIn("enter 4 of the 4 routines the game can reach, 100% of their bytes", said)
+
+        # What a run came to is kept, so a check that was stopped goes on where it was: here with something else in what is kept.
+        kept = list((self.folder / "work/compared").glob("*/*"))
+        self.assertTrue(kept)
+        for file in kept:
+            file.write_bytes(gzip.compress(re.sub(rb"(port check total: \w{8} \S+ \d+ \d+ \d+) 0 ", rb"\1 3 ", gzip.decompress(file.read_bytes()))))
+        status, said = outcome("check", right)
+        self.assertEqual(status, 1, said)
+        self.assertIn("a.c: 3 differences", said)
+        for file in kept:
+            file.unlink()
+        status, said = outcome("check", right)
+        self.assertEqual(status, 0, said)
+
         status, said = outcome("runs", right)
         self.assertEqual(status, 0, said)
         self.assertRegex(said, r"short: \d+ frames, all the same\n")
@@ -459,13 +489,13 @@ class TestCheck(Building):
         self.assertEqual(check.different((one, two), ["matrix"], 0x8C200020), ["8c100000-8c100001", "8cffff80-8cffff81", "sound"])
 
     def test_adding_up_reports(self):
-        log = ("port check total: 8c06b300 lists.c 10 8 1 0 0 24\n"
+        log = ("port check total: 8c06b300 lists.c 10 7 1 0 0 0 1 24\n"
                "port check: 8c06b4e0 lists.c, call 3: word 8c001000 is 00000001, ours 00000002\n"
-               "port check total: 8c06b4e0 lists.c 5 5 0 1 0 24\nport check unmarked: 2\n"
+               "port check total: 8c06b4e0 lists.c 5 5 0 1 0 3 0 24\nport check unmarked: 2\n"
                "port check entered: 8c06b300 8c06b4e0\n")
         totals, notes, unmarked, entered, where = check.add_up({"a": log, "b": log})
-        self.assertEqual(totals[0x8C06B300], check.Total("lists.c", 20, 16, 2, 0, 0, 24))
-        self.assertEqual((totals[0x8C06B4E0].wrong, len(notes), unmarked, len(entered)), (2, 2, 4, 2))
+        self.assertEqual(totals[0x8C06B300], check.Total("lists.c", 20, 14, 2, 0, 0, 0, 2, 24))
+        self.assertEqual((totals[0x8C06B4E0].wrong, totals[0x8C06B4E0].other_stack, len(notes), unmarked, len(entered)), (2, 6, 2, 4, 2))
         self.assertEqual(where[0x8C06B300], {"a": 10, "b": 10})
 
 
@@ -527,6 +557,52 @@ class TestWaiting(Building):
         self.assertRegex(said, rf"2 routines in C: 1 compared in .* Never compared: {self.at[1]:08x}\.")
 
 
+class TestTasks(Building):
+    """routines that wait, so that the CPU goes to another task: each has a stack of its own, and the first word of the table is
+    where the other one's is. A task's return address and r8 are on top of it."""
+    routines = (lambda at: [literal(15, STACK), imm(8, 0), literal(1, STACK - 0x10000), store(1, 8), literal(2, at[2]),
+                            store(1, 2, 4), literal(2, TABLE), store(2, 1), label("again"), move(4, 8), literal(1, at[1]), jsr(1),
+                            NOP, literal(1, at[5]), jsr(1), NOP, literal(1, at[4]), jsr(1), NOP, branch("bra", "again"), add(8, 1)],
+                # waits every other time
+                lambda at: [push(8), PUSH_PR, move(8, 4), literal(2, RESULT), store(2, 8), move(0, 4), any_of(1),
+                            branch("bf", "on"), literal(1, at[3]), jsr(1), NOP, label("on"), literal(2, RESULT), store(2, 8, 4),
+                            POP_PR, RTS, pop(8)],
+                lambda at: [literal(8, RESULT + 8), label("again"), fetch(2, 8), add(2, 1), store(8, 2), literal(1, at[3]), jsr(1),
+                            NOP, branch("bra", "again"), NOP],
+                # the CPU for the other one
+                lambda at: [PUSH_PR, push(8), literal(1, TABLE), fetch(2, 1), store(1, 15), move(15, 2), pop(8), POP_PR, RTS, NOP],
+                nothing,
+                # always waits
+                lambda at: [PUSH_PR, literal(1, at[3]), jsr(1), NOP, POP_PR, RTS, NOP])
+    text = """PORT({2:08x}) {{
+    ENTER(0x{2:08x}u);
+    FRAME(4);
+    CALL(0x{1:08x}u);
+}}
+PORT({0:08x}) {{
+    ENTER(0x{0:08x}u);
+    FRAME(8);
+    uint32_t n = c->r[4], *result = EDIT(uint32_t, 0x8C200100u);
+    result[0] = n;
+    if (!(n & 1u)) CALL(0x{1:08x}u);
+    result[1] = n;
+}}
+"""
+
+    def test_calls_that_wait_are_for_runs(self):
+        self.game = dataclasses.replace(self.game, frame=self.at[4], cases=lambda: {"short": (100_000, {})})
+        right = HEAD + self.text.format(self.at[1], self.at[3], self.at[5])
+        # What goes wrong while it waits, no check of a call can see.
+        for text, status in ((right, 0), (right.replace("result[1] = n;", "result[1] = n + (n == 40);"), 1)):
+            found, said = self.outcome("check", text)
+            self.assertEqual(found, 0, said)
+            self.assertRegex(said, r"2 routines in C: 1 compared in [\d,]{3,} calls")
+            self.assertIn(f"Never compared: none. For runs alone, since other tasks run meanwhile: {self.at[5]:08x}. (", said)
+            found, said = self.outcome("runs", text)
+            self.assertEqual(found, status, said)
+        self.assertIn("different from frame 41, in 8c200104-8c200105", said)
+
+
 class TestBootRom(Building):
     """a routine that has the boot ROM ask the drive something: it is given another number every time"""
     routines = (lambda at: [literal(15, STACK), imm(8, 0), label("again"), literal(1, at[1]), jsr(1), NOP, literal(2, RESULT),
@@ -541,8 +617,8 @@ class TestBootRom(Building):
         status, said = self.outcome("check", right)
         self.assertEqual(status, 0, said)
         self.assertRegex(said, r"1 routines? in C: 1 compared in [\d,]{3,} calls")
-        for old, new, seen in (("ask(c, number, result, 1);", "ask(c, number, 0, 1);", "calls of the boot ROM, at"),
-                               ("ask(c, number, result, 1);", "", "number of calls of the boot ROM")):
+        for old, new, seen in (("ask(c, number, IN_FRAME(0), 1);", "ask(c, number, 0, 1);", "calls of the boot ROM, at"),
+                               ("ask(c, number, IN_FRAME(0), 1);", "", "number of calls of the boot ROM")):
             with self.subTest(new):
                 status, said = self.outcome("check", right.replace(old, new))
                 self.assertEqual(status, 1, said)
@@ -550,6 +626,62 @@ class TestBootRom(Building):
 
 
 HEAD = '#include "kr/kr_port.h"\n#include "revision.h"\nPORT_REVISION(MADE_UP_REVISION)\n'
+
+
+class TestWhereTheStackIs(Building):
+    """a library that takes longer for some places on the stack than for others. The checker says who leads there with another
+    stack pointer, also where that makes no difference in this run."""
+    routines = (lambda at: [literal(15, STACK), literal(1, at[1]), jsr(1), NOP, literal(1, at[3]), jsr(1), NOP, imm(0, 0),
+                            branch("bf", "never"), label("never"), literal(1, at[1]), jsr(1), NOP, branch("bra", "never"), NOP],
+                lambda at: [PUSH_PR, add(15, -8), literal(1, at[2]), jsr(1), NOP, add(15, 8), POP_PR, RTS, NOP],
+                lambda at: [PUSH_PR, push(8), literal(1, at[4]), jsr(1), NOP, pop(8), POP_PR, RTS, NOP], nothing, nothing)
+
+    def port(self, first, second):
+        outer, inner, _, library = self.at[1:5]
+        return (f"{HEAD}static void inner(kr_ctx *c) {{\n    ENTER(0x{inner:08x}u);\n    {second}\n    CALL(0x{library:08X}u);\n}}\n"
+                f"PORT({inner:08x}) {{ inner(c); }}\n"
+                f"PORT({outer:08x}) {{\n    ENTER(0x{outer:08x}u);\n    {first}\n    inner(c);\n}}\n")
+
+    def test_who_leads_there_with_another_one(self):
+        outer, inner, frame, library = self.at[1:5]
+        self.game = dataclasses.replace(self.game, frame=frame, code=(BASE, library), stack_matters=(library,))
+        status, said = self.outcome("check", self.port("FRAME(12);", "FRAME(8);"))
+        self.assertEqual(status, 0, said)
+        self.assertIn("Another stack pointer: 0.", said)
+        for first, second, ours in (("FRAME(12);", "", (12, 0)), ("", "FRAME(8);", (0, 8)), ("", "", (0, 0))):
+            with self.subTest(first + second):
+                status, said = self.outcome("check", self.port(first, second))
+                self.assertEqual(status, 1, said)
+                self.assertRegex(said, rf"{outer:08x} a\.c leads to {library:08x} with another stack pointer\n.*"
+                                       rf"The original {outer:08x} \(12\) {inner:08x} \(8\) {library:08x}\n.*"
+                                       rf"Ours +{outer:08x} \({ours[0]}\) {inner:08x} \({ours[1]}\) {library:08x}\n")
+        self.game = dataclasses.replace(self.game, stack_matters=())    # Nobody has said that it matters.
+        status, said = self.outcome("check", self.port("", ""))
+        self.assertEqual(status, 0, said)
+
+
+class TestTwoWaysToTheSame(Building):
+    """One routine leads to such a library twice, and between that another one does as well. Its C does without the library, as it
+    may: then the second of the two is still compared with the original's second."""
+    routines = (lambda at: [literal(15, STACK), label("again"), literal(1, at[1]), jsr(1), NOP, literal(1, at[4]), jsr(1), NOP,
+                            branch("bra", "again"), NOP],
+                lambda at: [PUSH_PR, literal(1, at[2]), jsr(1), NOP, literal(1, at[3]), jsr(1), NOP, literal(1, at[2]), jsr(1), NOP,
+                            POP_PR, RTS, NOP],
+                lambda at: [PUSH_PR, literal(1, at[5]), jsr(1), NOP, POP_PR, RTS, NOP],
+                lambda at: [PUSH_PR, add(15, -8), literal(1, at[5]), jsr(1), NOP, add(15, 8), POP_PR, RTS, NOP], nothing, nothing)
+
+    def test_one_that_is_left_out(self):
+        outer, twice, between, frame, library = self.at[1:6]
+        self.game = dataclasses.replace(self.game, frame=frame, code=(BASE, library), stack_matters=(library,))
+        for takes, leaves_out, status in ((4, False, 0), (4, True, 0), (8, True, 1), (0, True, 1)):
+            with self.subTest(takes=takes, leaves_out=leaves_out):
+                gone, said = self.outcome("check", (
+                    f"{HEAD}static void twice(kr_ctx *c) {{\n    ENTER(0x{twice:08x}u);\n    FRAME({takes});\n    CALL(0x{library:08X}u);\n}}\n"
+                    f"static void between(kr_ctx *c) {{\n    ENTER(0x{between:08x}u);\n    FRAME(12);\n    "
+                    f"{'ENTER' if leaves_out else 'CALL'}(0x{library:08X}u);\n}}\n"
+                    f"PORT({outer:08x}) {{\n    ENTER(0x{outer:08x}u);\n    FRAME(4);\n    twice(c);\n    between(c);\n    twice(c);\n}}\n"))
+                self.assertEqual(gone, status, said)
+                self.assertEqual(status, int("another stack pointer\n" in said), said)
 
 
 class TestLeftToChance(Building):
@@ -574,8 +706,8 @@ class TestLeftToChance(Building):
                 f"PORT({tell:08x}) {{\n    ENTER(0x{tell:08x}u);\n    c->r[0] = c->r[5] & 1 ? 7 : 0;\n}}\n"
                 f"PORT({shade:08x}) {{\n    ENTER(0x{shade:08x}u);\n    float f = UNSET(4, 0.0f);\n"
                 "    *EDIT(float, c->r[4]) = f;\n}\n"
-                f"PORT({find:08x}) {{\n    ENTER(0x{find:08x}u);\n    WITH_ROOM(room, 4) {{\n        UNSET_ROOM(room, 4);\n"
-                "        *EDIT(uint32_t, c->r[4]) = *VIEW(uint32_t, room);\n    }\n}\n")
+                f"PORT({find:08x}) {{\n    ENTER(0x{find:08x}u);\n    FRAME(4);\n    UNSET_ROOM(IN_FRAME(0), 4);\n"
+                "    *EDIT(uint32_t, c->r[4]) = *VIEW(uint32_t, IN_FRAME(0));\n}\n")
 
     def test_each_has_to_be_said(self):
         words, tell, shade, frame, find = self.at[1:6]
@@ -590,6 +722,15 @@ class TestLeftToChance(Building):
                 status, said = self.outcome("check", self.port())
                 self.assertEqual(status, 1, said)
                 self.assertRegex(said, rf"{routine:08x} a\.c, call \d+: {seen}")
+
+    def test_a_result_that_nobody_ever_reads(self):
+        words, tell, shade, frame, find = self.at[1:6]
+        always_0 = self.port().replace("c->r[5] & 1 ? 7 : 0", "0")
+        for values, status in (((0,), 1), ((), 0)):
+            with self.subTest(values):
+                self.game = dataclasses.replace(self.game, frame=frame, spare={words: (4, 12)}, unread={tell: values}, unset=(shade, find))
+                found, said = self.outcome("check", always_0)
+                self.assertEqual(found, status, said)
 
     def test_calls_the_game_does_not_make(self):
         words, tell, _, frame = self.at[1:5]
@@ -613,11 +754,30 @@ class TestLeftBehind(Building):
                 lambda at: [imm(1, 3), times(4, 1), RTS, PRODUCT_TO_R0], nothing)
 
     def test_two_runs_are_the_same(self):
-        self.game = dataclasses.replace(self.game, frame=self.at[2])
+        self.game = dataclasses.replace(self.game, frame=self.at[2], cases=lambda: {"short": (100_000, {})})
         status, said = self.outcome("runs", f"{HEAD}PORT({self.at[1]:08x}) {{\n    ENTER(0x{self.at[1]:08x}u);\n"
                                     "    c->r[0] = c->r[4] * 3u;\n}\n")
         self.assertEqual(status, 0, said)
         self.assertRegex(said, r"short: [\d,]+ frames, all the same\n")
+
+        # A run can have memory units: new ones, or those that another run has left.
+        def cases():
+            return {"first": (100_000, {"KR_MAPLE_MEMORY": ""}), "second": (100_000, {"KR_MAPLE_MEMORY": "first"})}
+        self.game = dataclasses.replace(self.game, cases=cases)
+        args = argparse.Namespace(boot=self.boot, disc=self.disc)
+        logs = [check.play(self.game, self.folder / "work/port_check", args, case, {})[1] for case in cases()]
+        self.assertEqual([re.search(r"memory unit in port A, socket 1: .*/A1.bin( \(new\))?\n", log).group(1) for log in logs],
+                         [" (new)", None])
+        self.assertEqual(*(re.findall("port check: unit A1.bin [0-9a-f]{64}", log) for log in logs))
+
+        # What another run has left can also be changed first: here there are two of them then, and one has something else on it.
+        def with_another(units):
+            self.assertEqual(list(units), ["A1.bin"])
+            return units | {"A2.bin": b"\1" + units["A1.bin"][1:]}
+        self.game = dataclasses.replace(self.game, cases=lambda: cases() | {"third": (100_000, {"KR_MAPLE_MEMORY": ("first", with_another)})})
+        log = check.play(self.game, self.folder / "work/port_check", args, "third", {})[1]
+        self.assertEqual(re.findall(r"memory unit in port A, socket (\d): .*/A\d.bin\n", log), ["1", "2"])
+        self.assertEqual(len(set(re.findall("port check: unit A[12].bin ([0-9a-f]{64})", log))), 2)
 
 
 if __name__ == "__main__":

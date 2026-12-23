@@ -44,6 +44,10 @@ class Game:
     port: str = "port"                              # the folder with the port's C
     names: tuple[str, ...] = ()                     # tables with the columns address and name
     replaced: tuple[str, ...] = ()                  # replacement tables that are not the port's
+    behind: tuple[int, ...] = ()                    # routines in C that one of those stands in front of. It calls ours itself,
+                                                    # so the port's table leaves them out, and the checker leaves out the other
+    not_reached: tuple[int, ...] = ()               # what looks as if something led to it and is only the end of another routine,
+                                                    # or is known to a routine that nobody calls: they do not count
     libraries: tuple[tuple[str, str], ...] = ()     # (table, C file): native libraries the checker is built with
     checker: str | None = None                      # C file with what the checker has to know about the game
     cases: Callable[[], dict] = dict                # {name: (cycles, {variable: value})}, the runs a check plays
@@ -55,6 +59,9 @@ class Game:
     idle: tuple[tuple[int, str], ...] = ()          # registers a routine reads though nothing comes of it, like the last
                                                     # column of a matrix that is only used for x, y and z: (routine, names)
 
+    stack_matters: tuple[int, ...] = ()             # library routines whose time depends on where the stack is, like a copy
+                                                    # that is faster between aligned places: the C has to lead to them with
+                                                    # the stack pointer that the original has (FRAME in kr_port.h)
     unset: tuple[int, ...] = ()                     # routines that the game calls without setting all of their arguments,
                                                     # or that read their own stack before they have written there: the C
                                                     # says what it takes instead (UNSET and UNSET_ROOM in kr_port.h)
@@ -65,7 +72,9 @@ class Game:
     unread: dict[int, tuple[int, ...]] = dataclasses.field(default_factory=dict)
                                                     # {routine: values of its second argument} with which nobody reads what it
                                                     # returns, like the answer of an object that is only told of something,
-                                                    # and the original gives back whatever the register holds
+                                                    # and the original gives back whatever the register holds. Without any
+                                                    # values nobody ever does: a routine that somebody has given the address
+                                                    # of could return something, for all that the tools can see
 
     def path(self, name):
         return self.root / name

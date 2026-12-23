@@ -19,25 +19,43 @@
 /* What is at an address in main RAM or in the operand cache's. Rewinding and online play copy only
  * the 4 KB pages of main RAM that are marked as written, so nothing may be written through a
  * pointer that did not come from EDIT. VIEW's points at const to keep that honest. EDIT's is good
- * for as long as the routine runs, even if frames go by. */
+ * for as long as the routine runs, even if frames go by, or until LET_GO. */
+_Noreturn void kr_port_nothing_at(uint32_t address);
+static inline uint8_t *kr_port_cache(uint32_t address, uint32_t bytes) {
+    uint8_t *at = kr_cache_ram(address, bytes);
+    if (!at) kr_port_nothing_at(address);
+    return at;
+}
 static inline const void *kr_port_view(uint32_t address, uint32_t bytes) {
-    return KR_IN_CACHE_RAM(address) ? kr_cache_ram(address, bytes) : kr_ram + (address & 0x00FFFFFFu);
+    return KR_IN_CACHE_RAM(address) ? kr_port_cache(address, bytes) : kr_ram + (address & 0x00FFFFFFu);
+}
+static inline void kr_port_hold(uint32_t page) {
+    kr_port_holder *h = &kr_port_held[page];
+    if (h->depth < kr_port_depth && kr_port_running[h->depth] == h->entry) return;  /* one that is still running has it */
+    if (kr_port_depth) *h = (kr_port_holder){kr_port_depth - 1u, kr_port_running[kr_port_depth - 1u]};
 }
 static inline void *kr_port_edit(uint32_t address, uint32_t bytes) {
-    if (KR_IN_CACHE_RAM(address)) return kr_cache_ram(address, bytes);
+    if (KR_IN_CACHE_RAM(address)) return kr_port_cache(address, bytes);
     uint32_t first = address & 0x00FFFFFFu, page = first >> 12, last = (first + bytes - 1u) >> 12;
     for (;; page++) {
         kr_ram_pages[page & 4095u] = 1;
-        kr_port_held[page & 4095u] = kr_port_entry;
+        kr_port_hold(page & 4095u);
         if (page >= last) return kr_ram + first;
     }
 }
 #define VIEW(type, address) ((const type *)kr_port_view((address), sizeof(type)))
 #define EDIT(type, address) ((type *)kr_port_edit((address), sizeof(type)))
 
+/* Since C may still write there, every checkpoint copies each page that a routine now running has got from EDIT. A loop that
+ * goes on for a whole match would have got all there are. LET_GO() at its beginning: nothing is written any more through
+ * a pointer from before, neither here nor in the C functions that have called this one. */
+#define LET_GO() kr_port_let_go()
+static inline void kr_port_let_go(void) { if (kr_port_depth) kr_port_running[kr_port_depth - 1u] = kr_port_next_entry(); }
+
 /* The same for what is always in the operand cache (0x7C000000 up), which the game must have
- * switched on. An object must not go over the end of one of its two banks of 4 KB. */
-#define CACHE(type, address) ((type *)(void *)kr_cache_ram((address), sizeof(type)))
+ * switched on. An object must not go over the end of one of its two banks of 4 KB. Otherwise there
+ * is nothing, and the run ends with a message (kr_port_nothing_at). */
+#define CACHE(type, address) ((type *)(void *)kr_port_cache((address), sizeof(type)))
 
 /* ---- the tile accelerator --------------------------------------------------------------------- */
 
@@ -78,9 +96,11 @@ static inline void kr_port_idle(kr_ctx *c, unsigned cycles) {
  * CAN_SAVE(0x8c051092): here, and it would go on at that address, where a loop of it begins or a call returns to.
  * CALL_FROM(address, 0x8c050c78): CALL, and the same for as long as that takes. The second address is the one that
  * the original calls it from, or rather goes on at afterwards, and is in c->pr from here on, as it is there.
- * Both only do something if the C that waits further out can be done without too. */
-#define CAN_SAVE(pc) do { if (kr_port_saver) kr_port_save_here(c, (pc)); } while (0)
+ * Both only do something if the C that waits further out can be done without too. Both also LET_GO.
+ * CALL_SEEN_FROM is for a routine that looks at where it is called from, and says nothing about saving. */
+#define CAN_SAVE(pc) do { LET_GO(); if (kr_port_saver) kr_port_save_here(c, (pc)); } while (0)
 #define CALL_FROM(address, pc) kr_port_call_from(c, (address), (pc))
+#define CALL_SEEN_FROM(address, pc) kr_port_call_seen_from(c, (address), (pc))
 
 /* FRAME(24) after ENTER takes as much of the game's stack as the game's routine does, until the C function returns. That
  * matters only if something below it is called whose time depends on where its own stack is, as that of a copy does which
@@ -91,11 +111,14 @@ static inline void kr_port_leave(struct kr_port_frame *f) { f->c->r[15] += f->by
     __attribute__((cleanup(kr_port_leave))) struct kr_port_frame kr_frame = {c, (size)}; \
     c->r[15] -= kr_frame.bytes
 
-/* Room on the game's stack, for what such a routine is given the address of: in WITH_ROOM(at, 12) { ... } `at` is the
- * address of 12 bytes. They are gone when the braces end, so nothing may jump out of these. */
-#define WITH_ROOM(at, bytes) \
-    for (uint32_t at = (c->r[15] -= ((bytes) + 7u) & ~7u), at##_open = 1; at##_open; \
-         c->r[15] += ((bytes) + 7u) & ~7u, at##_open = 0)
+/* What such a routine is given the address of can lie in the frame, as it does in the game: IN_FRAME(16) is the address 16
+ * bytes from its lower end. */
+#define IN_FRAME(at) (c->r[15] + (at))
+
+/* A call with more than four whole numbers (or addresses) or eight floats has the others on the stack, for as long as it
+ * takes: ON_STACK(4) f(c, 1, 2, 3, 4, 5); */
+#define ON_STACK(bytes) \
+    for (uint32_t kr_on_stack = (c->r[15] -= (bytes), 1u); kr_on_stack; c->r[15] += (bytes), kr_on_stack = 0u)
 
 /* Now and then a game calls a routine and forgets one of its arguments: that is then whatever the register holds at the
  * moment. C cannot know this, so the routine says what it takes instead, right after ENTER, always and once:
@@ -108,6 +131,14 @@ static inline void kr_port_leave(struct kr_port_frame *f) { f->c->r[15] += f->by
 extern float (*kr_port_given)(int n, float otherwise);
 extern void (*kr_port_given_room)(uint32_t at, uint32_t bytes);
 static inline void kr_port_clear(uint32_t at, uint32_t bytes) { memset(kr_port_edit(at, bytes), 0, bytes); }
+
+_Noreturn void kr_port_too_deep(uint32_t address);
+static inline void kr_port_enter(kr_ctx *c, uint32_t address) {
+    unsigned depth = kr_port_depth++;
+    if (!depth) kr_port_outermost = address, kr_port_stack = c->r[15];
+    if (depth >= KR_PORT_DEEPEST) kr_port_too_deep(address);
+    kr_port_running[depth] = kr_port_next_entry();
+}
 
 /* PORT(8c123456) { ... } stands at that address in the game. `c` holds the arguments in r4 to r7 and
  * fr4 to fr11, and takes the result in r0 or fr0: the braces hand them to the C function and back.
@@ -123,8 +154,8 @@ static inline void kr_port_clear(uint32_t at, uint32_t bytes) { memset(kr_port_e
             return; \
         } \
         uint32_t macl = c->macl, mach = c->mach, pr = c->pr; \
-        if (!kr_port_depth++) kr_port_outermost = 0x##address##u, kr_port_stack = c->r[15], kr_port_entry++; \
-        CAN_SAVE(0x##address##u); \
+        kr_port_enter(c, 0x##address##u); \
+        if (kr_port_saver) kr_port_save_here(c, 0x##address##u); \
         port_body_##address(c); \
         kr_port_depth--; \
         c->macl = macl; \

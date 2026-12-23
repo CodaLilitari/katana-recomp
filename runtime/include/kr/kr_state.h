@@ -110,7 +110,7 @@ uint64_t kr_state_hash(const kr_ctx *c, unsigned flags);
  * leaves something else there than the recompiled one (kr_port.h). `without` names other parts of
  * main memory to leave out, by offset: say, where a task's registers are kept while another runs. */
 #define KR_STATE_STACK 0x8000u
-#define KR_STATE_RANGES 32u
+#define KR_STATE_RANGES 64u
 typedef struct { uint32_t from, to; } kr_state_range;
 uint64_t kr_state_hash_live(const kr_ctx *c, const kr_state_range *without, unsigned count);
 

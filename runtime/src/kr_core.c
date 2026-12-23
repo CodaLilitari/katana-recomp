@@ -548,10 +548,25 @@ void kr_call(kr_ctx *c, uint32_t target) {
 /* ---- a port (kr_port.h) --------------------------------------------------------------------- */
 
 int kr_port_off;
-uint32_t kr_port_entry, kr_port_held[4096];
+uint32_t kr_port_entry, kr_port_running[KR_PORT_DEEPEST];
+kr_port_holder kr_port_held[4096];
 static uint32_t port_revision;
 void kr_port_register(uint32_t revision) { port_revision = revision; }
 uint32_t kr_port_revision(void) { return port_revision; }
+
+/* It has asked for something in the operand cache's memory, which the game has not switched on, or beyond its end. */
+_Noreturn void kr_port_nothing_at(uint32_t address);
+void kr_port_nothing_at(uint32_t address) {
+    fprintf(stderr, "katana-recomp: the port asks for memory in the operand cache, at %08x, where there is none\n", address);
+    abort();
+}
+
+_Noreturn void kr_port_too_deep(uint32_t address);
+void kr_port_too_deep(uint32_t address) {
+    fprintf(stderr, "katana-recomp: %08x is called from %u routines in C, one inside the other: more than there is room for\n", address,
+            KR_PORT_DEEPEST);
+    abort();
+}
 
 /* Something is due. After an interrupt the game goes on where it was, at pc: generated code would
  * unwind and be entered there again. Whoever calls this is still there and just goes on. A handler
@@ -599,14 +614,16 @@ void kr_port_event(kr_ctx *c, uint32_t entry) {
     kr_port_waits--;
 }
 
-/* Calls generated code from a routine in C. If an interrupt unwinds that code, it goes on from
- * here until it returns to an address that is no code's: ours. */
+/* Calls generated code from a routine in C. If that unwinds, for an interrupt or because the CPU
+ * goes to another of the game's tasks, whose code then returns elsewhere, all goes on from here
+ * until something returns to an address that is no code's: ours. */
 #define BACK_IN_C 0x8C000001u
 static void call_until(kr_ctx *c, uint32_t target, uint32_t back) {
     unsigned here = kr_call_here;
     kr_call_here = kr_call_depth;
     c->pr = back;
     kr_call_once(c, target);
+    if (c->resume == 0 && c->pr != back) c->resume = c->pr;
     while (c->resume != 0) {
         kr_safe_point_reached(c);
         if (c->resume == back) break;
@@ -643,9 +660,11 @@ void kr_port_save_here(kr_ctx *c, uint32_t pc) {
 }
 
 /* The address that the original goes on at is code, but the C runs in its place, so nothing else can get there. */
+void kr_port_call_seen_from(kr_ctx *c, uint32_t target, uint32_t back) { call_until(c, target, back); }
 void kr_port_call_from(kr_ctx *c, uint32_t target, uint32_t back) {
     unsigned shown = kr_port_shown;
     if (shown + 1u == kr_port_depth) kr_port_shown++;
+    if (kr_port_depth) kr_port_running[kr_port_depth - 1u] = kr_port_next_entry();      /* LET_GO in kr_port.h */
     call_until(c, target, back);
     kr_port_shown = shown;
 }

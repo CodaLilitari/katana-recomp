@@ -36,6 +36,8 @@ void kr_runtime_init(void);
 #define TURNS_BACK 0x8C100620u              /* and what follows each call */
 #define TURNS_ON   0x8C100630u
 #define C_TURNS   0x8C200500u               /* and in C */
+#define C_LOOP    0x8C200600u               /* in C, for as long as the run lasts: calls WAITS, ROUNDS times */
+#define C_AROUND  0x8C200700u               /* in C: calls C_LOOP */
 #define WAITS     0x8C200000u               /* in C */
 #define INSIDE    0x8C200100u               /* in C */
 #define ASKS      0x8C200200u               /* in C: waits with interrupts off */
@@ -45,7 +47,9 @@ void kr_runtime_init(void);
 #define AWAKE     0x8C300004u               /* OTHER is */
 #define RESULTS   0x8C300010u
 #define OTHERS    0x8C300100u
-#define NOTES     0x8C310000u               /* a page for each round, which C writes to all the time through one pointer */
+#define NOTES     0x8C310000u               /* a page for every two rounds, which C writes to all the time through one pointer */
+#define LOOPS     0x8C320000u               /* and two that C_LOOP writes to in turn, a round each, although INSIDE asks for them too */
+#define AROUND    0x8C322000u               /* and C_AROUND's */
 #define ISTNRM    0x005F6900u
 #define IML2NRM   0x005F6910u
 #define ROUNDS    6u
@@ -139,6 +143,7 @@ static uint32_t wait_for(kr_ctx *c, struct kept *k, uint32_t frames, unsigned cy
 
 static uint32_t inside(kr_ctx *c, uint32_t frames, uint32_t seed) {
     ENTER(0x8c200100u);
+    if (kr_port_outermost == C_AROUND) ++*EDIT(uint32_t, c->r[12] + 0x800u);
     struct kept k = {.sum = seed % 1000u + 0.5, .share = 0.25f};
     uint32_t turns = wait_for(c, &k, frames, 500);
     return come_to(&k, turns);
@@ -146,7 +151,7 @@ static uint32_t inside(kr_ctx *c, uint32_t frames, uint32_t seed) {
 
 static uint32_t waits(kr_ctx *c, uint32_t frames, uint32_t seed) {
     ENTER(0x8c200000u);
-    struct kept k = {.sum = seed + 0.25, .share = 1.5f, .notes = EDIT(uint32_t, NOTES + (seed / 1001u << 12))};
+    struct kept k = {.sum = seed + 0.25, .share = 1.5f, .notes = EDIT(uint32_t, NOTES + (seed / 2002u << 12))};
     for (unsigned i = 0; i < 40; i++) k.mixed[i] = seed * 2654435761u + i;
     uint32_t turns = wait_for(c, &k, frames, 400);
     c->r[4] = 1u + frames % 2u;
@@ -352,6 +357,31 @@ PORT(8c200500) {
     c->r[9] = before[2];
 }
 
+void f_8c200600(kr_ctx *c) { (void)c; CHECK(0); }
+PORT(8c200600) {
+    ENTER(0x8c200600u);
+    for (uint32_t i = 0; i < ROUNDS; i++) {
+        if (i) SPEND(30);
+        LET_GO();
+        c->r[12] = LOOPS + (i % 2u << 12);
+        uint32_t *came_to = kr_port_edit(c->r[12], 4u * ROUNDS);
+        c->r[4] = 1u + i % 3u;
+        c->r[5] = i * 1001u;
+        CALL(WAITS);
+        for (uint32_t until = frames_seen() + 1u; frames_seen() < until;) SPEND(300);
+        came_to[i] = c->r[0];
+    }
+}
+
+void f_8c200700(kr_ctx *c) { (void)c; CHECK(0); }
+PORT(8c200700) {
+    ENTER(0x8c200700u);
+    uint32_t *after = EDIT(uint32_t, AROUND);
+    CALL(C_LOOP);
+    for (uint32_t until = frames_seen() + 1u; frames_seen() < until;) SPEND(300);
+    *after = c->r[0];
+}
+
 static void native(kr_ctx *c) { c->r[0] = kr_lib_call(c, INSIDE, 3, 7, 0, 0); }
 static void finish(kr_ctx *c) { c->pr = 0; }
 
@@ -380,7 +410,8 @@ static void look(kr_ctx *c) {
 const kr_fn_entry kr_fn_table[] = {
     {HANDLER, handler}, {GAME, game}, {BETWEEN, between}, {NATIVE, native}, {LOOK, look}, {UNTIL, until},
     {FINISH, finish}, {TURNS, turns},
-    {WAITS, port_8c200000}, {INSIDE, port_8c200100}, {ASKS, port_8c200200}, {C_UNTIL, port_8c200400}, {C_TURNS, port_8c200500}
+    {WAITS, port_8c200000}, {INSIDE, port_8c200100}, {ASKS, port_8c200200}, {C_UNTIL, port_8c200400}, {C_TURNS, port_8c200500},
+    {C_LOOP, port_8c200600}, {C_AROUND, port_8c200700}
 };
 const uint32_t kr_fn_count = sizeof kr_fn_table / sizeof kr_fn_table[0];
 const kr_fn_entry kr_continuation_table[] = {
@@ -451,16 +482,19 @@ static void record(kr_ctx *c) {
 
 static void only_look(kr_ctx *c, void *user) { (void)user; record(c); }
 
-/* What C was given to write to counts as written from the start, for as long as the routine runs, and nothing else. */
-static unsigned held_at;
+/* What C was given to write to counts as written from the start, for as long as the routine runs that asked for it or until
+ * it lets go, and nothing else. What C_LOOP calls is over long before that is. */
+static unsigned held_at, without_loop;
 
 static void look_at_marks(void) {
-    unsigned marked = 0, notes = 0;
+    unsigned marked = 0, notes = 0, around = kr_port_depth && kr_port_outermost == C_AROUND;
+    unsigned loop = around && kr_ram_pages[0x320] + kr_ram_pages[0x321] == 1;       /* but as it is entered, and after it */
     for (unsigned i = 0; i < 4096u; i++) {
         marked += kr_ram_pages[i];
         notes += kr_ram_pages[i] && i - 0x310u < ROUNDS;
     }
-    CHECK(marked == notes && notes <= (kr_port_depth != 0));
+    CHECK(marked == notes + around + loop && kr_ram_pages[0x322] == around && notes <= (kr_port_depth > around + loop));
+    CHECK(loop || !around || kr_port_depth == 1 || ++without_loop <= 2);
     held_at += notes;
 }
 
@@ -690,6 +724,24 @@ int main(void) {
     printf("Snapshots in a main loop in C: %u between its turns, %u in generated code, %u in another task, %u at the entry of C\n",
            soon.in_c, soon.in_generated, soon.in_other, soon.on_entry);
     CHECK(soon.in_c >= 5 && soon.on_entry >= 2 && soon.in_generated >= 10 && soon.in_other >= 2 && at_once >= 10 && never < last / 3u);
+
+    /* The same with rewinds, for a main loop that is always there */
+    begin(c);
+    run_turns(c, C_AROUND, &plain);
+    memset(&was, 0, sizeof was);
+    CHECK(kr_state_ring(12));
+    kr_state_verify_pages(1);
+    unmarked = kr_state_unmarked();
+    furthest = held_at = 0;
+    begin(c);
+    kr_safe_points(go_back, &furthest);
+    run_turns(c, C_AROUND, &o);
+    kr_safe_points(NULL, NULL);
+    CHECK(!memcmp(&o, &plain, sizeof o) && kr_state_unmarked() == unmarked);
+    CHECK(was.at == was.seen && was.again > 3 * was.at && held_at > 2 * was.at);
+    kr_state_verify_pages(0);
+    CHECK(kr_state_ring(0));
+    puts("A page is held only until the routine that asked for it returns or lets go");
 
     /* Nothing goes back into native code that waits for the game. */
     memset(&was, 0, sizeof was);

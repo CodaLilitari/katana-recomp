@@ -28,6 +28,7 @@ The recompiled routine stays in the build. It is what a check compares with, and
 | --- | --- |
 | `VIEW(type, address)` | A pointer to read through: main memory, or the operand cache used as memory from `0x7C000000` |
 | `EDIT(type, address)` | A pointer to write through, good until the routine returns. It marks the pages of main memory, and rewinding and online play copy only marked pages. |
+| `LET_GO()` | At the beginning of a loop that goes on for many frames: nothing is written any more through a pointer from before. Otherwise every checkpoint would copy [all that the loop has ever got](state.md#c-that-waits). |
 | `CACHE(type, address)` | The same for what is always in the operand cache, without looking which it is |
 | `QUEUE(type, address)`, `SEND(address)` | A store queue, and sending it off |
 | `kr_read32(c, address)` and its like | Hardware registers |
@@ -35,14 +36,25 @@ The recompiled routine stays in the build. It is what a check compares with, and
 | `SPEND(cycles)` | Where the game's loop jumps back |
 | `IDLE(cycles)` | The same in a loop that only looks at main memory again until an interrupt changes it: all the turns until then at once |
 | `CALL(address)` | A routine that is not in C. Its arguments go into `c` first. |
-| `CAN_SAVE(address)`, `CALL_FROM(address, after)` | In a routine that runs for a long time: a place where [the game can be saved](#saving-the-game-while-c-runs), and a call during which it can |
-| `FRAME(bytes)` | After `ENTER`: takes as much stack as the original does, where that [matters](#what-the-c-has-to-respect) |
-| `WITH_ROOM(at, bytes) { ... }` | Room on the game's stack, for such a routine to write to: `at` is its address |
+| `CAN_SAVE(address)`, `CALL_FROM(address, after)` | In a routine that runs for a long time: a place where [the game can be saved](#saving-the-game-while-c-runs), and a call during which it can. Both also let go. |
+| `CALL_SEEN_FROM(address, after)` | A call of something that looks at where it has been called from |
+| `FRAME(bytes)`, `IN_FRAME(at)` | After `ENTER`: takes as much of the game's stack as the original does, until the C returns. `IN_FRAME(16)` is an address in it, for what other routines are given the address of. |
+| `ON_STACK(bytes) f(...)` | A call that has arguments on the stack: the ones after the fourth whole number |
 | `UNSET(4, 0.0f)`, `UNSET_ROOM(at, bytes)` | After `ENTER`: a float argument that the game forgets to give, or room on its stack that the original reads though it has not written it, and what the C [takes instead](#what-the-original-leaves-to-chance) |
 
 **Time.** The recompiled game counts virtual time: 24 cycles for entering a routine, and for a jump back one for every instruction it goes back over. Interrupts and timers come at those points and nowhere else. If the C spends the same in the same places, a run stays the same to the cycle. The reader prints what a jump costs, as `(+27)`.
 
-**Where the stack is.** It hardly ever matters that a C function does not use the game's stack. But a library may copy something from or to its own stack, and do that faster between two places that are both aligned to eight bytes. Then what is below a C function takes another time than below the original. Demolition's music and movies do that while the game waits for the disc. `FRAME` puts the stack pointer where the original would have it; the reader prints the number, as in `96 bytes, 12 of stack`.
+**Where the stack is.** C has its variables somewhere else, so it hardly ever matters where the game's stack pointer is. But a library may copy something from or to its own stack, and do that faster between two places that are both aligned to eight bytes. Then what is below a C function takes another time than below the original. In Demolition that is so for every texture that is loaded and every picture that is begun, however many routines there are in between. `FRAME` puts the stack pointer where the original would have it: what it pushes, and its variables. The reader prints the most a routine ever takes, as in `96 bytes, 12 of stack`, and that includes the arguments of its calls, which `ON_STACK` takes for as long as one of them lasts.
+
+A game's script names such library routines under `stack_matters`. `check` then compares the stack pointer with which they are entered, and says who led there and how much each has taken:
+
+```
+port check: 8c0506c0 game.c leads to 8c039fc0 with another stack pointer
+port check:     The original 8c0506c0 (196) 8c0bd5a0 (40) 8c0c3e0c (24) 8c039fc0
+port check:     Ours         8c0506c0 (192) 8c0bd5a0 (40) 8c0c3e0c (24) 8c039fc0
+```
+
+Here the first one has forgotten that it calls the second with five arguments. Such a mistake may cost nothing in one run and a few cycles in another, and those are hard to trace back to it.
 
 **Interrupts.** One that comes at an `ENTER` or a `SPEND` is taken there. The game's handler runs, and the C goes on. The handler may also wake another of the game's tasks, as Demolition's disc library does: that task then runs on top of the waiting C until it gives the CPU back (`kr_port_event` in `kr_core.c`).
 
@@ -88,6 +100,8 @@ They are in [`tools/port`](../tools/port). A game has a small script that descri
 | `runs BOOT DISC --work D` | Plays each run with the C and without, and compares every frame |
 | `rewind BOOT DISC --work D` | Plays each run with the C, and once more going back eight frames at every ninth and on again |
 
+If a table of the game's native code already replaces a routine, the port cannot have it. There is one exception. OpenDemolition's Online menu stands in front of the game's main menu, adds a line and calls the original for the rest. That original can be in C as well: the script names it under `behind`, the native code calls `port_8c069020`, and the port's table leaves it out. `check` compares it like all others.
+
 **What `read` prints is made from the game's code. Read it, never commit it.** It works out what a routine is given and what its callers read of what it returns ([`flow.py`](../tools/port/flow.py)), follows constants through branches, and names what the game's symbol tables name:
 
 ```
@@ -119,13 +133,17 @@ The game goes on from the original's work, so a mistake cannot spread.
 
 Not every call is compared, or a check would take days. In each run it is the first 1,000 calls of a routine and then one in 16 (`--every`), and that for each small second argument by itself: there many routines are told what to do, and what is rare should not drown in what is not. While one routine is compared, those it calls are not. What was hardly compared because of that gets a pass of its own afterwards, in the runs that call it most.
 
+What each run came to is kept in the work folder, for as long as the program stays the same. So a check that takes hours can be stopped, and the next one goes on from there.
+
 `runs` is the other half: the C really takes the original's place for a whole run. At every frame it compares a fingerprint of all that the game can still read (`KR_WATCH_HASH` in [headless builds](headless.md#repeat-a-guest-time-checkpoint)), with the same virtual clock. Where two runs part, it plays both again up to that frame and says which addresses differ, and in which registers.
 
-If a frame ends while a routine in C waits, the original has in registers and on its stack what the C has in local variables. So both leave out the registers then, and the stack from where that routine was entered. `runs` says at how many frames that was so, and in which routines. This is also how the ones are compared that go on for many frames or never return, like a menu or the main loop. `check` cannot: a call has to end before it can be compared. The game's script names them under `waits`, `check` plays the original, and compares what that calls.
+If a frame ends while a routine in C waits, the original has in registers and on its stack what the C has in local variables. So both leave out the registers then, and the stack from where that routine was entered. `runs` says at how many frames that was so, and in which routines. This is also how the ones are compared that go on for many frames or never return, like a menu or the main loop. `check` cannot: a call has to end before it can be compared. The game's script names them under `waits`, `check` plays the original, and compares what that calls. Nor can it compare a call during which another of the game's tasks gets the CPU, as one of Demolition's does while a film plays or a memory unit is written. It counts those separately, as left to `runs`.
+
+What the runs are is up to the game's script (`cases`): for each its length in cycles and the headless runner's variables, mostly what is on the controllers. `KR_MAPLE_MEMORY` is not a folder there. An empty word stands for new memory units, and the name of another run for what that one leaves on its own, so one run can load what another has saved. A pair of that name and a function changes it first: the function gets `{file: bytes}` and gives back what the run shall find, such as a damaged save, a unit without room, or two of them. What is on them in the end has to be the same too.
 
 Both of these runs clear the stack a routine has used when it returns. What the C leaves there is not what the recompiled routine leaves, and a later routine can bring it back to light: a name in a buffer of 32 bytes has something behind its end that nobody ever set or reads.
 
-`rewind` is for online play. It plays each run as rollback would, going back all the time, into the middle of C too. Every frame gone through again has to be what it was the first time, the run has to end as one without that, and every page that the C wrote has to be marked. A variable that is not part of a checkpoint shows here.
+`rewind` is for online play. It plays each run without memory units as rollback would, going back all the time, into the middle of C too. Every frame gone through again has to be what it was the first time, the run has to end as one without that, and every page that the C wrote has to be marked. A variable that is not part of a checkpoint shows here.
 
 Two things a check cannot see. If all calls of a routine come through a pointer, its result is what any such call reads, which may be too much. (Of those that a library makes only `r0` counts.) And a run only reaches part of the game: `check` says how much.
 
@@ -137,7 +155,7 @@ Compiled code now and then uses what nobody has set. C cannot do that, so a game
 | --- | --- |
 | `idle` | A routine reads registers though nothing comes of it: the last column of a matrix that is only used for x, y and z, for example. One such routine makes everything before it look as if it mattered. |
 | `unset` | The game calls a routine without one of its arguments, or a routine reads its own stack before it has written there. The C says what it takes instead: `float size = UNSET(4, 0.0f)`, and `UNSET_ROOM` makes such room zero. Call by call it is given what the original had, and `runs` has the C in both. |
-| `unread` | With some second arguments nobody reads what a routine returns, like the answer of an object that is only told that time goes by, and the original gives back whatever the register holds. |
+| `unread` | With some second arguments nobody reads what a routine returns, like the answer of an object that is only told that time goes by, and the original gives back whatever the register holds. Without any (`()`) nobody ever does: that is for a routine that somebody has given the address of, since such a one could return something for all that the tools can see. |
 | `spare` | Behind a result is a word that the original fills from its stack, as it copies four words where there are only three. |
 | `leftovers` | When an interrupt comes, or the disc library's task runs, the game keeps the registers of whatever was interrupted in main memory. The C has something else in those it does not need, so the comparisons leave these places out: for Demolition the stack that interrupts have for themselves, the word that keeps the other stack's pointer, and that task's floats and last product. |
 
@@ -154,7 +172,7 @@ PORT_CHECK_CALL="5000 8c0790e0(8c078a20(37),1f4); 5100 8c200300 = [8c20c150] + 5
 PORT_CHECK_CALL="5000 8c200300 = 8c077900(8c20c160,8c0afa20); 5001 [8c200300] ? [[8c200300]]([8c200300],8,32)"
 ```
 
-Before frame 5,000 the routine at `8C0790E0` is called with what another one returns and a number, before frame 5,100 a word is written, and so on. Numbers are hexadecimal, but for the frame's. `[x]` is the word at `x`, and `f` stands before a float. `x ? y` does `y` only if `x` is not 0. The second line looks for an object and, if there is one, calls its method, whose address is the object's first word. The log says what each came to. Everything that follows is the game's own reaction, compared like all the rest. A long list of calls can be in a file, one on each line: `PORT_CHECK_CALL=@FILE`. `PORT_CHECK_ONLY` limits the comparison to some routines, and `PORT_CHECK_SHOW` prints what the ones it names are called with, from where and in which frame: that is how one finds the addresses of a run's objects. Such calls are made up, so give them something that could happen. An object without the parts that it always has sends the original into the void as well.
+As frame 5,000 begins, in the C or in the original, the routine at `8C0790E0` is called with what another one returns and a number, before frame 5,100 a word is written, and so on. Numbers are hexadecimal, but for the frame's. `[x]` is the word at `x`, and `f` stands before a float. `x ? y` does `y` only if `x` is not 0. The second line looks for an object and, if there is one, calls its method, whose address is the object's first word. The log says what each came to. Everything that follows is the game's own reaction, compared like all the rest. A long list of calls can be in a file, one on each line: `PORT_CHECK_CALL=@FILE`. `PORT_CHECK_ONLY` limits the comparison to some routines, and `PORT_CHECK_SHOW` prints what the ones it names are called with, from where, in which of the game's frames, and at which frame of the run, as a controller script counts them: that is how one finds the addresses of a run's objects. In a call's arguments a hexadecimal number that begins with `f` needs a 0 before it, or it is taken for a float. Such calls are made up, so give them something that could happen. An object without the parts that it always has sends the original into the void as well.
 
 This goes further than one would think. In OpenDemolition a script of a page has each thing that an arena has for itself driven into, shot at and destroyed, one after the other. Those eight runs play three quarters of the port.
 

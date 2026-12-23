@@ -38,12 +38,16 @@ def ported(game):
 
 
 def claimed(game):
-    """{address: table} for every address that a table of someone else already replaces"""
+    """{address: table} for every address that a table of someone else already replaces, and for good (Game.behind)"""
     found = {}
     for name in game.replaced:
         with game.path(name).open(encoding="utf-8") as f:
             for row in csv.DictReader(line for line in f if not line.startswith("#")):
                 found[int(row["address"], 16)] = name
+    for address in game.behind:
+        if address not in found:
+            raise ValueError(f"{address:08x} is to be behind a native replacement, and there is none")
+        del found[address]
     return found
 
 
@@ -53,7 +57,8 @@ def table_text(game):
     for address, name in ported(game):
         if address in others:
             raise ValueError(f"{address:08x} in {name} is already replaced by {others[address]}")
-        out.write(f"{address:08x},port_{address:08x}\n")
+        if address not in game.behind:
+            out.write(f"{address:08x},port_{address:08x}\n")
     return out.getvalue()
 
 
@@ -91,25 +96,30 @@ def routines(game):
 
 
 def coverage(game):
-    """what there is and what is done: {name: number}, and {file: (routines, bytes)}"""
+    """what there is and what is done: {name: (routines, bytes)}, the tables that replace the native ones, and {file: (routines, bytes)}"""
     known, files = routines(game), {}
-    for address, name in ported(game):
+    ours = ported(game)
+    for address, name in ours:
         if address not in known:
             raise ValueError(f"{address:08x} in {name} is not in {game.routines}")
         n, size = files.get(name, (0, 0))
         files[name] = n + 1, size + known[address][0]
-    needed = [size for size, reached, _ in known.values() if reached]
-    return {"routines": len(needed), "bytes": sum(needed), "idle": len(known) - len(needed),
-            "idle_bytes": sum(size for size, reached, _ in known.values() if not reached),
-            "done": sum(n for n, _ in files.values()), "done_bytes": sum(size for _, size in files.values()),
-            "named": sum(1 for _, _, name in known.values() if name)}, files
+    needed = {a for a, (_, reached, _) in known.items() if reached}
+    done, others = {a for a, _ in ours}, claimed(game)
+
+    def sizes(addresses):
+        return len(addresses), sum(known[a][0] for a in addresses)
+
+    native = needed & others.keys() - done
+    return {"needed": sizes(needed), "done": sizes(needed & done), "native": sizes(native), "tables": sorted({others[a] for a in native}),
+            "idle": sizes(known.keys() - needed), "idle_done": sizes(done - needed)}, files
 
 
 def map_text(game, program, flow, names):
     out = io.StringIO()
     out.write(NOTE.format(game.script) + "address,size,reached,name\n")
     for routine in program.own:
-        reached = "yes" if routine in flow.reached else "no"
+        reached = "yes" if routine in flow.reached and routine not in game.not_reached else "no"
         out.write(f"{routine:08x},{program.size(routine)},{reached},{names.get(routine, '')}\n")
     return out.getvalue()
 
@@ -142,10 +152,13 @@ def main(game, command, argv):
             path.write_text(text, encoding="utf-8", newline="\n")
         print(f"{game.table}: {len(ported(game))} routines")
         return 0
-    c, files = coverage(game)
-    print(f"In C:         {c['done']:5} of {c['routines']} routines, {c['done_bytes']:7,} of {c['bytes']:,} bytes "
-          f"({c['done_bytes'] / c['bytes']:.2%})")
-    print(f"Never used:   {c['idle']:5} more, {c['idle_bytes']:,} bytes: nothing in the program leads to them")
+    counts, files = coverage(game)
+    (needed, needed_bytes), (done, done_bytes), (native, native_bytes) = (counts[k] for k in ("needed", "done", "native"))
+    print(f"In C:         {done:5} of {needed} routines, {done_bytes:7,} of {needed_bytes:,} bytes ({done_bytes / needed_bytes:.2%})")
+    if native:
+        print(f"Native code:  {native:5} more, {native_bytes:,} bytes: replaced by {', '.join(counts['tables'])}")
+    print(f"Never used:   {counts['idle'][0]:5} others, {counts['idle'][1]:,} bytes: nothing in the program leads to them. "
+          f"{counts['idle_done'][0]} of those are in C as well.")
     for name, (n, size) in sorted(files.items()):
         print(f"  {game.port}/{name:<16} {n:4} routines {size:7,} bytes")
     return 0

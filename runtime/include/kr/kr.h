@@ -82,8 +82,10 @@ void kr_maple_reached(void);
 /* Function-entry trace for diagnosing hangs: build with -DKR_TRACE. */
 #ifdef KR_TRACE
 void kr_trace_check_timeout(void);
-extern uint32_t kr_trace_ring[256];          /* the last functions entered, and when */
-extern uint64_t kr_trace_clock[256];
+#define KR_TRACE_SIZE 4096u
+extern uint32_t kr_trace_ring[KR_TRACE_SIZE];                /* the last functions entered, */
+extern uint32_t kr_trace_stack[KR_TRACE_SIZE];               /* with which stack pointer, */
+extern uint64_t kr_trace_clock[KR_TRACE_SIZE];               /* and when */
 extern uint32_t kr_trace_pos;
 /* Most entries need only the ring store and a zero bucket check. The
  * slow path compares full addresses, including collisions in the index. */
@@ -114,8 +116,9 @@ int kr_calls_configure(const char *list, const char *limit);
 void kr_calls_enter(uint32_t address, const kr_ctx *c);
 void kr_calls_back(uint32_t function, const kr_ctx *c);
 void kr_calls_report(void);
-#define KR_TRACE_ENTRY(a) do { kr_trace_clock[kr_trace_pos & 255u] = kr_cycles; \
-    kr_trace_ring[(kr_trace_pos++) & 255u] = (a); \
+#define KR_TRACE_ENTRY(a) do { kr_trace_clock[kr_trace_pos % KR_TRACE_SIZE] = kr_cycles; \
+    kr_trace_stack[kr_trace_pos % KR_TRACE_SIZE] = c->r[15]; \
+    kr_trace_ring[(kr_trace_pos++) % KR_TRACE_SIZE] = (a); \
     if (kr_watch_heads[KR_WATCH_BUCKET(a)]) kr_trace_hit((a), c); \
     if (kr_boundary_on) kr_boundary_enter((a), c); \
     if (kr_calls_on) kr_calls_enter((a), c); \
@@ -289,13 +292,18 @@ extern unsigned kr_port_shown;                            /* so many of them, fr
                                                            * recompiled ones could go on in their place (CAN_SAVE in kr_port.h) */
 extern uint32_t kr_port_outermost, kr_port_stack;         /* the address of the first of them and where the stack was then, */
 extern unsigned kr_port_waits;                            /* and how many of them something has interrupted */
-extern uint32_t kr_port_entry;                            /* one more each time a first one is entered */
-extern uint32_t kr_port_held[4096];                       /* the last such entry in which a page of main RAM was given to C to
-                                                           * write to: until it returns, it may do so at any time */
+extern uint32_t kr_port_entry;                            /* one more each time one is entered, and never 0 then */
+static inline uint32_t kr_port_next_entry(void) { return ++kr_port_entry ? kr_port_entry : ++kr_port_entry; }
+#define KR_PORT_DEEPEST 1024u
+extern uint32_t kr_port_running[KR_PORT_DEEPEST];         /* and what it was then, of each that is running */
+typedef struct { uint32_t depth, entry; } kr_port_holder;
+extern kr_port_holder kr_port_held[4096];                 /* which of them has been given a page of main RAM to write to, the outermost
+                                                           * if there are several: until it returns, it may do so at any time */
 void kr_port_event(kr_ctx *c, uint32_t entry);
 void kr_port_event_at(kr_ctx *c, uint32_t pc);
 void kr_port_call(kr_ctx *c, uint32_t target);
 void kr_port_call_from(kr_ctx *c, uint32_t target, uint32_t back);
+void kr_port_call_seen_from(kr_ctx *c, uint32_t target, uint32_t back);
 void kr_port_save_here(kr_ctx *c, uint32_t pc);
 extern void (*kr_port_saver)(kr_ctx *c);                  /* waits for such a place (kr_state_save_soon in kr_state.h) */
 

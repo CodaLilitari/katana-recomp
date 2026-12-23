@@ -280,8 +280,8 @@ static int state_configure(void) {
 }
 
 #ifdef KR_TRACE
-uint32_t kr_trace_ring[256];
-uint64_t kr_trace_clock[256];
+uint32_t kr_trace_ring[KR_TRACE_SIZE], kr_trace_stack[KR_TRACE_SIZE];
+uint64_t kr_trace_clock[KR_TRACE_SIZE];
 uint32_t kr_trace_pos;
 
 static uint64_t deadline_ms;
@@ -633,7 +633,7 @@ static void snapshot(const char *reason, int status) {
     }
     fprintf(stderr, "katana-recomp: last function entries, oldest first:\n");
     for (uint32_t i = 0; i < 256; i++) {
-        uint32_t a = kr_trace_ring[(kr_trace_pos + i) & 255u];
+        uint32_t a = kr_trace_ring[(kr_trace_pos - 256u + i) % KR_TRACE_SIZE];
         if (a) fprintf(stderr, " %08x", a);
     }
     fprintf(stderr, "\n");
