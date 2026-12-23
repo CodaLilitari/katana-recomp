@@ -1,6 +1,6 @@
 # Native AICA/Shinobi transport
 
-This is a clean-room host-protocol implementation, not an ARM CPU emulator and not Sega SDK code. The observed behavior comes from Demolition's US v1.001 `1ST_READ.BIN` (SHA-256 `5a2e46e7b4c0937837923552592319b00f06cf49e433a7da97e24327efbace0f`). The implementation is in `runtime/src/kr_aica.c`; focused tests are in `tests/test_aica.c`.
+This is a clean-room host-protocol implementation, not an ARM CPU emulator and not Sega SDK code. The observed behavior comes from Demolition's US v1.001 `1ST_READ.BIN` (SHA-256 `5a2e46e7b4c0937837923552592319b00f06cf49e433a7da97e24327efbace0f`). The implementation is in `runtime/src/kr_aica.c`; focused tests are in `tests/test_aica.c`. What the driver does with the chip's 64 voices is in [a file of its own](#voices-for-native-code), which a game's native code can use without any of the rest.
 
 ## Observed interface
 
@@ -99,6 +99,12 @@ The requests carry the sound chip's units, so the mixer uses the chip's scales, 
 Rendering changes nothing the game can see: with and without `KR_AUDIO`, the runner's whole trace for Demolition's `steer` case is identical apart from the audio line.
 
 **The cursor has to move for effects too.** Until 14 December 2026 the cursor model ignored `0xAD`. The mixer played those effects, but for the game their positions stayed at zero and the event it had asked for, ten samples before the end, never came. Demolition then never retired a voice. In its `steer` case it took a new channel for every effect until all 64 had been used, after which 72 starts landed on channel 28, and it went on sending level and pan every frame for effects that had ended a minute earlier: 49,580 level requests in the run, against 9,126 with the cursor moving. With `0xAD` and `0x93` in the cursor model the same run keeps its effects on channels 0 to 17, and its close requests go from 86 to 147. One thing did not change: a 73 ms sample that the game starts again on almost every frame for about a second at a time (70 quick restarts before, 68 after). Coda heard it in the earlier render as rapid electronic chatter, and counted 61 of the 72 starts cut off by the next one. Whether a console does the same is open. It is a change the game can see, so a game project's references change with it.
+
+## Voices for native code
+
+A port that has replaced its sound library needs neither the ring nor the driver. [`kr_voice.h`](../runtime/include/kr/kr_voice.h) is what is left: 64 voices, each with a sample in sound memory, a pitch, a level, a side and a loop, and a function for each thing that a library asks its driver for. A voice knows where it is in virtual time whether anybody listens or not, and can be asked to say so once when it comes to a sample (`kr_voice_mark`, `kr_voice_come`). The mixer makes it heard. `kr_aica.c` turns the driver's requests into the same calls, so a recompiled library and a native one get the same voices.
+
+`kr_voice_pitch_of` turns samples a second into an octave and a fraction as the AUDIO64 library does, rounding included, without the logarithm and the power it uses for that, whose last digits are not the same on every system. All 1,128,901 rates that the library takes were compared with it: 131 come out otherwise, by one step, from 176,400 a second on. `kr_voice_view` and `kr_voice_edit` are for sound memory; the second mixes first what is due of it. The voices are a part of save states and of rewinding (`voices`). `tests/test_voice.c` checks them by themselves.
 
 ## Coverage and limits
 

@@ -13,15 +13,16 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE = ("core", "dev", "bios", "disc", "aica", "mixer", "maple", "state", "stack")
+CORE = ("core", "dev", "bios", "disc", "aica", "voice", "mixer", "maple", "state", "stack")
 PREVIEW = ("texture", "sample", "geometry", "material", "scene", "raster", "capture")
 SUITES = {
-    "aica": ("aica", "mixer", "state"),
+    "aica": ("aica", "voice", "mixer", "state"),
+    "voice": ("voice", "mixer", "state"),
     "mixer": ("mixer", "state"),
     "maple": ("maple", "state"),
     "maple_trace": ("maple", "state"),  # the same test built as a trace build: scripts that wait for a function
     "backup": ("maple", "state"),
-    "dev_rtc": ("dev", "aica", "mixer", "maple", "state"),
+    "dev_rtc": ("dev", "aica", "voice", "mixer", "maple", "state"),
     "gdrom_getscd": ("disc", "mixer", "state"),
     "dev_dma": (*CORE, "texture"),
     "ocram": CORE,

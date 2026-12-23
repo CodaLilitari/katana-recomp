@@ -35,7 +35,7 @@ The state is made of parts, each registered by the module that owns it with `kr_
 | --- | --- | --- |
 | `kr_core.c` | the context; main RAM; video RAM; sound RAM; the operand cache; Holly's registers; area 0 and the on-chip registers (their non-zero 4 KB pages); the code copies found so far (by function address) | |
 | `kr_dev.c` | the clock and the next event; vertical blank in and out; render done; the timer unit's last update and fractions; the tile accelerator's list state; the YUV converter | the parameter being put together for a front end; the video memory a front end watches |
-| `kr_aica.c`, `kr_mixer.c` | the sound driver's request ring and channels (not its pointer to sound RAM) | the mixer's voices and how far it has mixed |
+| `kr_aica.c`, `kr_voice.c`, `kr_mixer.c` | the sound driver's request ring (not its pointer to sound RAM), and where its voices are | the mixer's voices and how far it has mixed |
 | `kr_disc.c` | the drive's request, the next request number, sector modes, the audio play state | how far the mixer has read an audio track, and its repeats |
 | `kr_maple.c` | what the controllers are doing | how far a controller script has got |
 | `runtime/lib` | the file library and the save library, once a front end calls `kr_files_register_state` and `kr_backup_register_state` | |
