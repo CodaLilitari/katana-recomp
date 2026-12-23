@@ -19,9 +19,21 @@ def sources(game):
     return sorted(game.path(game.port).glob("*.c"))
 
 
+def library(game):
+    """{address: (how it is compared, name)} of the library routines that the game calls (Game.library)"""
+    if not game.library:
+        return {}
+    with game.path(game.library).open(encoding="utf-8") as f:
+        rows = {int(row["address"], 16): (row["how"], row["name"]) for row in csv.DictReader(line for line in f if not line.startswith("#"))}
+    for address, (how, _) in rows.items():
+        if how not in ("call", "run") or game.code[0] <= address < game.code[1]:
+            raise ValueError(f"{address:08x} in {game.library}: `how` is `call` or `run`, and the game's own routines are not in it")
+    return rows
+
+
 def ported(game):
     """[(address, file)] of every PORT(...) line"""
-    rows, seen = [], {}
+    rows, seen, known = [], {}, library(game)
     for path in sources(game):
         text = path.read_text(encoding="utf-8")
         lines = LINE.findall(text)
@@ -31,8 +43,8 @@ def ported(game):
     for address, name in rows:
         if address in seen:
             raise ValueError(f"{address:08x} is in {seen[address]} and in {name}")
-        if not game.code[0] <= address < game.code[1]:
-            raise ValueError(f"{address:08x} in {name} is outside the game's code")
+        if not game.code[0] <= address < game.code[1] and address not in known:
+            raise ValueError(f"{address:08x} in {name} is outside the game's code" + (f" and not in {game.library}" if known else ""))
         seen[address] = name
     return sorted(rows)
 
@@ -98,7 +110,7 @@ def routines(game):
 def coverage(game):
     """what there is and what is done: {name: (routines, bytes)}, the tables that replace the native ones, and {file: (routines, bytes)}"""
     known, files = routines(game), {}
-    ours = ported(game)
+    ours = [(address, name) for address, name in ported(game) if game.code[0] <= address < game.code[1]]
     for address, name in ours:
         if address not in known:
             raise ValueError(f"{address:08x} in {name} is not in {game.routines}")
@@ -157,6 +169,9 @@ def main(game, command, argv):
     print(f"In C:         {done:5} of {needed} routines, {done_bytes:7,} of {needed_bytes:,} bytes ({done_bytes / needed_bytes:.2%})")
     if native:
         print(f"Native code:  {native:5} more, {native_bytes:,} bytes: replaced by {', '.join(counts['tables'])}")
+    others = library(game)
+    if others:
+        print(f"Libraries:    {len(others.keys() & {a for a, _ in ported(game)}):5} of the {len(others)} routines that the game calls")
     print(f"Never used:   {counts['idle'][0]:5} others, {counts['idle'][1]:,} bytes: nothing in the program leads to them. "
           f"{counts['idle_done'][0]} of those are in C as well.")
     for name, (n, size) in sorted(files.items()):

@@ -49,11 +49,18 @@ class Game:
     not_reached: tuple[int, ...] = ()               # what looks as if something led to it and is only the end of another routine,
                                                     # or is known to a routine that nobody calls: they do not count
     libraries: tuple[tuple[str, str], ...] = ()     # (table, C file): native libraries the checker is built with
+    library: str | None = None                      # a list of the library routines that the game calls (address, how, name). They
+                                                    # can be in C as well: with `call` a routine is compared call by call like the
+                                                    # game's own, and `run` says that only whole runs can tell, since the C does
+                                                    # not work the way the original does
+    library_memory: tuple[tuple[int, int], ...] = ()    # main memory that only the libraries know: `runs` leaves it out, and the devices
     checker: str | None = None                      # C file with what the checker has to know about the game
     cases: Callable[[], dict] = dict                # {name: (cycles, {variable: value})}, the runs a check plays
     frame: int = 0                                  # a routine the game enters about once a frame, for `runs`
     leftovers: tuple[tuple[int, int], ...] = ()     # main memory that is not compared: where what the C had in its
                                                     # registers may end up (docs/port.md)
+    waiting_loops: str | None = None                # a list of loops that wait for a device by asking a routine again and again
+                                                    # (recompile.py --waits), for a clock that goes by frames
     waits: tuple[int, ...] = ()                     # routines in C that go on for many frames or for ever, like a menu and the
                                                     # main loop: `check` cannot compare such a call, so that is up to `runs`
     idle: tuple[tuple[int, str], ...] = ()          # registers a routine reads though nothing comes of it, like the last

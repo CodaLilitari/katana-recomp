@@ -355,10 +355,12 @@ static int valid_vector(uint32_t address) {
  * KR_WATCH_HASH_LIKE=FILE: leaving out the same where the run did that wrote this file. It is the
  * recompiled game's, with the same entries.
  * KR_WATCH_HASH_WITHOUT=FROM-TO,...: leaving these parts of main memory out, with "matrix" as one
- * of them the second bank of floats too, and with "mac" MACH and MACL.
+ * of them the second bank of floats too, with "mac" MACH and MACL, and with "devices" all that is not main memory or the
+ * operand cache's.
  * KR_WATCH_HASH_SAVE=NUMBER:FILE: a save state at this one of the entries, where the run ends. */
 static uint32_t hash_at;
 static int hash_no_matrix, hash_no_mac;
+static unsigned hash_flags;
 static FILE *hash_file, *hash_like;
 static uint64_t hash_save_at;
 static const char *hash_save_file;
@@ -375,6 +377,9 @@ static int parse_hash(const char *p, const char *without, const char *save, cons
             } else if (!strncmp(without, "mac", 3)) {
                 without += 3;
                 hash_no_mac = 1;
+            } else if (!strncmp(without, "devices", 7)) {
+                without += 7;
+                hash_flags = KR_STATE_MEMORY;
             } else {
                 if (hash_ranges == KR_STATE_RANGES || !parse_word(&without, &r.from) || *without++ != '-' ||
                         !parse_word(&without, &r.to) || !kr_is_ram(r.from) || !kr_is_ram(r.to - 1u)) return 0;
@@ -417,7 +422,7 @@ static void write_hash(const kr_ctx *c, uint64_t number) {
     if (hash_no_matrix) memset(seen.xf, 0, sizeof seen.xf);
     if (hash_no_mac) seen.mach = seen.macl = 0;
     fprintf(hash_file, "%llu %llu %016llx %08x %08x\n", (unsigned long long)number, (unsigned long long)kr_cycles,
-            (unsigned long long)kr_state_hash_live(&seen, hash_without, hash_ranges), routine, routine ? stack : 0u);
+            (unsigned long long)kr_state_hash_live(&seen, hash_without, hash_ranges, hash_flags), routine, routine ? stack : 0u);
     fflush(hash_file);
 }
 
@@ -710,7 +715,7 @@ int main(int argc, char **argv) {
     }
     if (!parse_hash(getenv("KR_WATCH_HASH"), getenv("KR_WATCH_HASH_WITHOUT"), getenv("KR_WATCH_HASH_SAVE"), getenv("KR_WATCH_HASH_LIKE"))) {
         fprintf(stderr, "katana-recomp: invalid KR_WATCH_HASH (expected ADDRESS:FILE, with the address in KR_WATCH) or "
-                        "KR_WATCH_HASH_WITHOUT (up to %u of FROM-TO in main RAM, \"matrix\" and \"mac\", with commas) or "
+                        "KR_WATCH_HASH_WITHOUT (up to %u of FROM-TO in main RAM, \"matrix\", \"mac\" and \"devices\", with commas) or "
                         "KR_WATCH_HASH_SAVE (NUMBER:FILE) or KR_WATCH_HASH_LIKE (a FILE that KR_WATCH_HASH wrote)\n",
                 KR_STATE_RANGES);
         return 2;

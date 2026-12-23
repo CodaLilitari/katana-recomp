@@ -297,28 +297,28 @@ static void test_parts(kr_ctx *c) {
     kr_state_range without[2] = {{0x2000, 0x2010}, {0x1800, 0x1900}};
     uint32_t stack = c->r[15];
     c->r[15] = 0x8C020000u;
-    uint64_t live = kr_state_hash_live(c, NULL, 0), less = kr_state_hash_live(c, without, 2);
+    uint64_t live = kr_state_hash_live(c, NULL, 0, 0), less = kr_state_hash_live(c, without, 2, 0);
     CHECK(live != less);
     kr_ctx kept = *c;
     c->r[7]++; c->fr[11]++; c->rbank[0]++; c->spc++; c->fpul++;
     kr_ram[0x1FFFF]++; kr_ram[0x18000]++;
-    CHECK(kr_state_hash_live(c, NULL, 0) == live && kr_state_hash_live(c, without, 2) == less);
+    CHECK(kr_state_hash_live(c, NULL, 0, 0) == live && kr_state_hash_live(c, without, 2, 0) == less);
     *c = kept;
     uint8_t *counts[] = {(uint8_t *)&c->r[8], (uint8_t *)&c->fr[12], (uint8_t *)&c->xf[3], (uint8_t *)&c->sq[0],
                          (uint8_t *)&c->macl, &kr_ram[0x20000], &kr_ram[0x17FFF], &kr_ram[0x17FF], &kr_ram[0x1900],
                          &kr_ram[0x2010], (uint8_t *)&game_block[0]};
     for (unsigned i = 0; i < sizeof counts / sizeof counts[0]; i++) {
         ++*counts[i];
-        CHECK(kr_state_hash_live(c, NULL, 0) != live && kr_state_hash_live(c, without, 2) != less);
+        CHECK(kr_state_hash_live(c, NULL, 0, 0) != live && kr_state_hash_live(c, without, 2, 0) != less);
         --*counts[i];
     }
     for (uint32_t at = 0x1800; at < 0x2010; at += at == 0x18FF ? 0x701u : 1u) {        /* what is left out, end to end */
         if (at % 5u) continue;
         kr_ram[at]++;
-        CHECK(kr_state_hash_live(c, NULL, 0) != live && kr_state_hash_live(c, without, 2) == less);
+        CHECK(kr_state_hash_live(c, NULL, 0, 0) != live && kr_state_hash_live(c, without, 2, 0) == less);
         kr_ram[at]--;
     }
-    CHECK(kr_state_hash_live(c, NULL, 0) == live && kr_state_hash_live(c, without, 2) == less);
+    CHECK(kr_state_hash_live(c, NULL, 0, 0) == live && kr_state_hash_live(c, without, 2, 0) == less);
     kr_ram[0x1FFFF]--; kr_ram[0x18000]--;
     c->r[15] = stack;
     CHECK(kr_state_hash(c, KR_STATE_GAME) == game);

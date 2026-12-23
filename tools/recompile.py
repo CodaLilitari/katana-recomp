@@ -30,6 +30,9 @@ def main() -> int:
     p.add_argument("--out", required=True)
     p.add_argument("--overrides", action="append", default=[],
                    help="CSV of address,function naming native replacements (repeatable)")
+    p.add_argument("--waits", action="append", default=[], metavar="FILE",
+                   help="where loops begin that wait for a device by asking a routine again and again: an address on each line "
+                        "(repeatable). Only a clock that goes by frames needs to know")
     p.add_argument("--per-file", type=int, default=300)
     args = p.parse_args()
     t0 = time.time()
@@ -47,9 +50,13 @@ def main() -> int:
                 address = int(row["address"], 16)
                 if overrides.setdefault(address, row["function"]) != row["function"]:
                     p.error(f"{address:08x} is given two replacements")
+    waits = set()
+    for name in args.waits:
+        with open(name, encoding="utf-8") as f:
+            waits.update(int(word, 16) for line in f for word in line.split("#")[0].split())
     try:
         paths = emit_all(an, args.out, overrides, per_file=args.per_file,
-                         protected_inputs=(args.binary, *args.overrides))
+                         protected_inputs=(args.binary, *args.overrides, *args.waits), waits=waits)
     except (OSError, ValueError) as exc:
         p.error(str(exc))
     size = sum(os.path.getsize(p) for p in paths)

@@ -34,7 +34,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { KR_STATE_GAME = 1u, KR_STATE_HOST = 2u, KR_STATE_REWIND_ONLY = 4u };
+enum { KR_STATE_GAME = 1u, KR_STATE_HOST = 2u, KR_STATE_REWIND_ONLY = 4u, KR_STATE_MEMORY = 8u };
 
 /* A block: size bytes at data, fixed for the run. Registering a name again replaces it. */
 void kr_state_block(const char *name, void *data, size_t size, unsigned flags);
@@ -108,11 +108,13 @@ uint64_t kr_state_hash(const kr_ctx *c, unsigned flags);
  * the registers a routine need not keep, its arguments among them, what the last interrupt left
  * in its own, and KR_STATE_STACK bytes of stack below the stack pointer. A routine written in C
  * leaves something else there than the recompiled one (kr_port.h). `without` names other parts of
- * main memory to leave out, by offset: say, where a task's registers are kept while another runs. */
+ * main memory to leave out, by offset: say, where a task's registers are kept while another runs. With KR_STATE_MEMORY
+ * in flags it is only of the context, main memory and the operand cache's, and not of any device: for a game on libraries
+ * of its own time and one on native ones, which do not use the devices. */
 #define KR_STATE_STACK 0x8000u
 #define KR_STATE_RANGES 64u
 typedef struct { uint32_t from, to; } kr_state_range;
-uint64_t kr_state_hash_live(const kr_ctx *c, const kr_state_range *without, unsigned count);
+uint64_t kr_state_hash_live(const kr_ctx *c, const kr_state_range *without, unsigned count, unsigned flags);
 
 /* Rewinding, for rollback (docs/state.md#rewinding): checkpoints in memory, each costing
  * the pages written since the one before and the parts without pages. kr_state_ring keeps

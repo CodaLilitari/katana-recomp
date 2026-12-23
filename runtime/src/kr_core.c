@@ -588,8 +588,9 @@ static int interrupted(kr_ctx *c, uint32_t pc) {
 
 /* Generated code that was interrupted as it entered a routine enters it once more, which takes
  * its time once more. */
-static int entered_again(void) {
-    kr_cycles += KR_CYCLES_PER_CALL;
+static int entered_again(kr_ctx *c) {
+    (void)c;
+    KR_SPEND_AT(KR_CYCLES_PER_CALL, 0u);
     return kr_cycles >= kr_next_event;
 }
 
@@ -597,7 +598,7 @@ float (*kr_port_given)(int n, float otherwise);
 void (*kr_port_given_room)(uint32_t at, uint32_t bytes);
 
 void kr_port_event_at(kr_ctx *c, uint32_t pc) {
-    while (interrupted(c, pc) && !resumable(pc) && entered_again()) {}
+    while (interrupted(c, pc) && !resumable(pc) && entered_again(c)) {}
 }
 
 /* The same for a routine in C, which is at no address: it gets one of its own while it waits.
@@ -608,7 +609,7 @@ void kr_port_event(kr_ctx *c, uint32_t entry) {
     kr_call_here = kr_call_depth;
     while (interrupted(c, pc) && entry) {
         KR_TRACE_ENTRY(entry);
-        if (!entered_again()) break;
+        if (!entered_again(c)) break;
     }
     kr_call_here = here;
     kr_port_waits--;

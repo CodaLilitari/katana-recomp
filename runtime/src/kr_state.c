@@ -339,6 +339,7 @@ static uint64_t hash(const kr_ctx *c, unsigned flags, const kr_state_range *with
     for (unsigned i = 0; i < part_count; i++) {
         const part *p = &parts[i];
         if (!(p->flags & flags)) continue;
+        if (flags & KR_STATE_MEMORY && strcmp(p->name, "ram") && strcmp(p->name, "operand-cache")) continue;
         h = mix(h, (const uint8_t *)p->name, strlen(p->name));
         if (!p->has_code) {
             h = strcmp(p->name, "ram") ? mix(h, p->data, p->size) : mix_ram(h, p->data, p->size, without, count);
@@ -362,7 +363,7 @@ static uint64_t hash(const kr_ctx *c, unsigned flags, const kr_state_range *with
 
 uint64_t kr_state_hash(const kr_ctx *c, unsigned flags) { return hash(c, flags, NULL, 0); }
 
-uint64_t kr_state_hash_live(const kr_ctx *c, const kr_state_range *without, unsigned count) {
+uint64_t kr_state_hash_live(const kr_ctx *c, const kr_state_range *without, unsigned count, unsigned flags) {
     kr_ctx live = *c;
     memset(live.r, 0, 8 * sizeof live.r[0]);
     memset(live.rbank, 0, sizeof live.rbank);
@@ -381,7 +382,7 @@ uint64_t kr_state_hash_live(const kr_ctx *c, const kr_state_range *without, unsi
         if (out[i].from < out[i - 1u].to) out[i].from = out[i - 1u].to;
         if (out[i].to < out[i].from) out[i].to = out[i].from;
     }
-    return hash(&live, KR_STATE_GAME, out, n);
+    return hash(&live, KR_STATE_GAME | flags, out, n);
 }
 
 /* ---- rewinding ------------------------------------------------------------------------------------

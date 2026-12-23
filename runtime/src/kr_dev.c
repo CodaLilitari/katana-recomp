@@ -31,6 +31,27 @@
 uint64_t kr_cycles;
 uint64_t kr_next_event;
 
+#ifdef KR_FRAME_CLOCK
+/* The code has gone on for half a second without waiting. Perhaps it does wait, in a way that nobody has recognised: so time
+ * goes by from now on as it would without a clock by frames, until something happens. Each such place is told once. */
+uint64_t kr_spent;
+__attribute__((noinline)) void kr_lost_patience(uint32_t pc);           /* a debugger can stop here and say who waits */
+void kr_lost_patience(uint32_t pc) {
+    static uint32_t told[64];
+    static unsigned count;
+    for (unsigned i = 0; i < count; i++)
+        if (told[i] == pc) return;
+    if (count == sizeof told / sizeof *told) return;
+    told[count++] = pc;
+    fprintf(stderr, "katana-recomp: impatient at %08x in frame %llu\n", pc, (unsigned long long)(kr_cycles / KR_FRAME_CYCLES));
+}
+void kr_impatient(kr_ctx *c, unsigned n, uint32_t pc) {
+    (void)c;
+    if (kr_spent - n <= KR_PATIENCE) kr_lost_patience(pc);
+    kr_cycles += n;
+}
+#endif
+
 /* A front end's hooks (kr_host.h). Unset in headless runs. */
 static const kr_host *host;
 void kr_host_attach(const kr_host *h) { host = h; }
@@ -271,6 +292,9 @@ void kr_event_at(kr_ctx *c, uint32_t pc) {
     if (!in_irq) kr_aica_poll();  /* let the handler drain an acknowledged ring */
     sync_sound_irq();
     if (kr_cycles >= next_vblank_in) {
+#ifdef KR_FRAME_CLOCK
+        kr_spent = 0;
+#endif
         next_vblank_in += CYCLES_PER_FRAME;
         if (host && host->vblank) kr_on_host_stack(host_vblank, c);     /* host input for this frame, then pacing */
         kr_safe_point_due = 1;                       /* the first chance after this, if wanted */
@@ -783,7 +807,7 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
     if (kr_boundary_on) kr_boundary_add(device_class(a), 1);
 #endif
     if (in_tmu(a)) {                                  /* bring the counters up to date */
-        kr_cycles += 16;
+        KR_SPEND_AT(16u, 0u);
         tmu_update();
         return 0;
     }
@@ -813,7 +837,11 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
         *v = 0x00000011u;
         return 1;
     case PVR_SPG_STATUS: {
+#ifdef KR_FRAME_CLOCK
+        KR_LEAP();                                   /* Whoever looks at this waits for it. */
+#else
         kr_cycles += 200;                            /* a polling loop lets time pass */
+#endif
         uint32_t line = (uint32_t)((kr_cycles % CYCLES_PER_FRAME) / CYCLES_PER_LINE);
         *v = line | (line >= VBLANK_LINE ? 1u << 11 : 0) |
              (line >= VBLANK_LINE && line < VBLANK_LINE + 3 ? 1u << 13 : 0);
@@ -827,12 +855,12 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
         *v = bus_revision;
         return 1;
     case SB_ISTNRM:
-        kr_cycles += 50;
+        KR_SPEND_AT(50u, 0u);
         *v = (reg(p) & 0x3FFFFFu) | (reg(SB_ISTEXT) ? 1u << 30 : 0) | (reg(SB_ISTERR) ? 1u << 31 : 0);
         return 1;
     case SB_C2DST:
     case SB_MDST:
-        kr_cycles += 50;
+        KR_SPEND_AT(50u, 0u);
         return 0;
     }
     return 0;
@@ -922,6 +950,9 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
 void kr_dev_register_state(void) {
     kr_state_block("clock", &kr_cycles, sizeof kr_cycles, KR_STATE_GAME);
     kr_state_block("next-event", &kr_next_event, sizeof kr_next_event, KR_STATE_GAME);
+#ifdef KR_FRAME_CLOCK
+    kr_state_block("spent", &kr_spent, sizeof kr_spent, KR_STATE_HOST);
+#endif
     kr_state_block("vblank-in", &next_vblank_in, sizeof next_vblank_in, KR_STATE_GAME);
     kr_state_block("vblank-out", &next_vblank_out, sizeof next_vblank_out, KR_STATE_GAME);
     kr_state_block("render-done", &render_done_at, sizeof render_done_at, KR_STATE_GAME);

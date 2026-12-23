@@ -48,21 +48,35 @@ def write_if_changed(path, text):
         path.write_text(text, encoding="utf-8")
 
 
+def only_watched(game):
+    """the library routines that are to find the stack where the original has it (Game.stack_matters), as long as they are not in C"""
+    ours = {a for a, _ in table.ported(game)}
+    return [a for a in game.stack_matters if a not in ours]
+
+
+def wrapped(game, program):
+    """every routine that is or could be in C: the game's own, and those of the libraries that it calls"""
+    return sorted({*program.own, *table.library(game)} - {*only_watched(game)})
+
+
 def generate(game, program, boot, work):
     """the recompiled game with every routine of its own going through check_enter"""
     tables = work / "every-routine.csv"
     taken = set(table.claimed(game))
     write_if_changed(tables, "address,function\n" +
-                     "".join(f"{a:08x},check_{a:08x}\n" for a in (*program.own, *game.stack_matters) if a not in taken))
+                     "".join(f"{a:08x},check_{a:08x}\n" for a in (*wrapped(game, program), *only_watched(game)) if a not in taken))
     libraries = [game.path(name) for name, _ in game.libraries]
     out, done = work / "generated", work / "generated.key"
-    parts = [tables, *libraries, *sorted((KATANA / "recomp").rglob("*.py"))]
+    waits = [game.path(game.waiting_loops)] if game.waiting_loops else []
+    parts = [tables, *libraries, *waits, *sorted((KATANA / "recomp").rglob("*.py"))]
     key = hashlib.sha256(b"".join(p.read_bytes() for p in parts)).hexdigest()
     if out.is_dir() and done.is_file() and done.read_text() == key:
         return out
     command = [sys.executable, "-B", KATANA / "tools/recompile.py", boot, "--out", out, "--base", hex(game.base)]
     for path in (tables, *libraries):
         command += ["--overrides", path]
+    for path in waits:
+        command += ["--waits", path]
     subprocess.run(command, check=True)
     done.write_text(key)
     return out
@@ -77,9 +91,9 @@ def unread(game, address):
 
 def wrappers(game, program, flow, work):
     """the C file with one wrapper and one line of the table for each routine"""
-    ported = dict(table.ported(game))
+    ported, others = dict(table.ported(game)), table.library(game)
     lines, rows = ['#include "check.h"'], []
-    for i, a in enumerate(program.own):
+    for i, a in enumerate(wrapped(game, program)):
         lines.append(f"void f_{a:08x}(kr_ctx *c); void check_{a:08x}(kr_ctx *c); "
                      f"void check_{a:08x}(kr_ctx *c) {{ check_enter(c, &check_table[{i}]); }}")
         ours, reads = "0", 0
@@ -87,10 +101,10 @@ def wrappers(game, program, flow, work):
             lines.append(f"void port_{a:08x}(kr_ctx *c);")
             ours = f"port_{a:08x}"
             reads = sum({READS[q] for q in flow.results(a)})
-        rows.append(f'    {{0x{a:08x}u, "{ported.get(a, "")}", f_{a:08x}, {ours}, {reads}, {int(a in game.unset)}, {int(a in game.waits)}, '
+        rows.append(f'    {{0x{a:08x}u, "{ported.get(a, "")}", f_{a:08x}, {ours}, {reads}, {int(a in game.unset)}, {int(a in game.waits or others.get(a, ("",))[0] == "run")}, '
                     f"{unread(game, a):#x}, {', '.join(map(str, game.spare.get(a, (0, 0))))}, 0, 0, 0, 0, 0, 0, 0, 0}},")
     lines += [f"void f_{a:08x}(kr_ctx *c); void check_{a:08x}(kr_ctx *c); void check_{a:08x}(kr_ctx *c) {{ check_stack(c, 0x{a:08x}u, f_{a:08x}); }}"
-              for a in game.stack_matters]
+              for a in only_watched(game)]
     path = work / "wrappers.c"
     write_if_changed(path, "\n".join(lines) + "\ncheck_routine check_table[] = {\n" + "\n".join(rows) +
                      f"\n}};\nconst uint32_t check_count = {len(rows)};\nconst uint32_t check_frame = 0x{game.frame:08x}u;\n"
@@ -99,14 +113,14 @@ def wrappers(game, program, flow, work):
     return path
 
 
-def compile_all(game, cc, generated, wrapper, work, counted=None):
+def compile_all(game, cc, generated, wrapper, work, counted=None, defines=()):
     """the runner, compiling only what changed since last time. With a folder for `counted`, how often each line of the
     port is played is written there when a run ends (played, below)."""
     objects = work / "objects"
     objects.mkdir(exist_ok=True)
     common = ["-std=c11", "-O1", "-DKR_TRACE", "-DKR_WITH_CHD", "-D_DEFAULT_SOURCE", "-ffp-contract=off",
               "-fno-strict-aliasing", f"-I{KATANA}/runtime/include", f"-I{generated}", f"-I{CHD}/include", f"-I{HERE}",
-              f"-I{game.path(game.port)}"]
+              f"-I{game.path(game.port)}", *(f"-D{define}" for define in defines)]
     quiet = ["-w", f"-I{CHD}/deps/lzma-26.02/include", f"-I{CHD}/deps/miniz-3.1.2", f"-I{CHD}/deps/zstd-1.6.0"]
     strict = ["-Wall", "-Wextra", "-Werror"]
 
@@ -369,7 +383,7 @@ def different(files, without, stack=0):
     found = []
     for name, (_, x) in a.items():
         y = b[name][1]
-        if x == y:
+        if x == y or ("devices" in without and name not in ("cpu", "ram", "operand-cache")):
             continue
         if name == "cpu":
             words = zip(state_diff.CONTEXT, struct.iter_unpack("<I", x), struct.iter_unpack("<I", y))
@@ -392,7 +406,8 @@ def different(files, without, stack=0):
 def check_runs(game, runner, args, cases, flow):
     prints = args.work / "fingerprints"
     prints.mkdir(exist_ok=True)
-    without = [f"{low:08x}-{high:08x}" for low, high in game.leftovers]
+    without = [f"{low:08x}-{high:08x}" for low, high in game.leftovers + game.library_memory]
+    without += ["devices"] * bool(game.library_memory)              # What stands for a library may not need them.
     still_read = flow.wanted(game.frame, flow.results(game.frame))[0][game.frame]
     without += [name for name, registers in (("matrix", MATRIX), ("mac", PRODUCT)) if not still_read & registers]
 
@@ -417,7 +432,9 @@ def check_runs(game, runner, args, cases, flow):
     def one(case):
         """(whether they are the same, what there is to say)"""
         lines, logs, _ = both(case)
-        first = next((i for i, (x, y) in enumerate(zip(*lines)) if x[:3] != y[:3]), None)
+        columns = slice(0, 3, 2) if "devices" in without else slice(0, 3)       # without the clock, or with it
+        first = next((i for i, (x, y) in enumerate(zip(*lines)) if x[columns] != y[columns]), None)
+        late = sum(x[1] != y[1] for x, y in zip(*lines))
         if first is None and len(lines[0]) != len(lines[1]):
             first = min(map(len, lines))
         same_picture = drawn(logs[0]) == drawn(logs[1])
@@ -431,6 +448,8 @@ def check_runs(game, runner, args, cases, flow):
                 text += f", in {', '.join(found[:8])}{' and more' * (len(found) > 8)}" if found else ", in time only"
                 for state in states:
                     state.unlink()
+        if late and first is None:
+            text += f", {late:,} of them at another moment"
         if waits:
             text += f"; C waits at {sum(waits.values()):,} of them ({', '.join(routine for routine, _ in waits.most_common(4))})"
         return first is None and same_picture, text + ("" if same_picture else "; something else was drawn or saved")
@@ -485,6 +504,7 @@ def main(game, command, argv):
         parser.add_argument("--lines", action="store_true", help="also say which lines of the port none of the runs plays "
                             "(needs gcc and gcov)")
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
+    parser.add_argument("--define", action="append", default=[], metavar="NAME[=VALUE]", help="for the compiler (repeatable)")
     args = parser.parse_args(argv)
     args.work = args.work.resolve()
     for checkout in (game.root.resolve(), KATANA):
@@ -501,7 +521,7 @@ def main(game, command, argv):
     generated = generate(game, program, args.boot, args.work)
     wrapper = wrappers(game, program, flow, args.work)
     counted = args.work / "lines" if command == "check" and args.lines else None
-    runner = compile_all(game, args.cc, generated, wrapper, args.work, counted)
+    runner = compile_all(game, args.cc, generated, wrapper, args.work, counted, args.define)
     print(f"Built {runner} in {time.time() - started:.0f} s", flush=True)
     fine = (check_calls(game, runner, args, cases) if command == "check" else check_rewinds(game, runner, args, cases)
             if command == "rewind" else check_runs(game, runner, args, cases, flow))

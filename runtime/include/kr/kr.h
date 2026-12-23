@@ -66,13 +66,33 @@ extern uint64_t kr_next_event;
 void kr_event(struct kr_ctx *c);
 void kr_event_at(struct kr_ctx *c, uint32_t pc);
 #define KR_CYCLES_PER_CALL 24u
-#define KR_POLL_AT(n, pc) do { kr_cycles += (n); if (kr_cycles >= kr_next_event) { \
+/* A clock that goes by frames: built with -DKR_FRAME_CLOCK, code takes no time at all, and time goes by only while it waits. */
+#ifdef KR_FRAME_CLOCK
+#define KR_PATIENCE (KR_CPU_HZ / 2u)
+extern uint64_t kr_spent;                                    /* what the code would have taken since time last went by */
+void kr_impatient(struct kr_ctx *c, unsigned n, uint32_t pc);
+#define KR_SPEND_AT(n, pc) do { if ((kr_spent += (n)) > KR_PATIENCE) kr_impatient(c, (n), (pc)); } while (0)
+#define KR_LEAP() do { if (kr_next_event > kr_cycles) kr_cycles = kr_next_event; kr_spent = 0; } while (0)
+#else
+#define KR_SPEND_AT(n, pc) ((void)(kr_cycles += (n)))
+#endif
+#define KR_POLL_AT(n, pc) do { KR_SPEND_AT(n, pc); if (kr_cycles >= kr_next_event) { \
     kr_event_at(c, pc); if (c->resume) return; } } while (0)
+/* The back edge of a loop that waits for something else than main memory, which the game's script has named */
+#ifdef KR_FRAME_CLOCK
+#define KR_WAIT_AT(n, pc) do { KR_LEAP(); KR_POLL_AT(0u, pc); } while (0)
+#else
+#define KR_WAIT_AT(n, pc) KR_POLL_AT(n, pc)
+#endif
 /* The back edge of a loop that does nothing but look at main memory again (recomp/sh4/waiting.py): every turn
  * until something is due finds the same, so all of them go by at once. looks says whether it is main memory. */
+#ifdef KR_FRAME_CLOCK
+#define KR_IDLE_AT(looks, n, pc) do { if (looks) KR_LEAP(); KR_POLL_AT(n, pc); } while (0)
+#else
 #define KR_IDLE_AT(looks, n, pc) do { if ((looks) && kr_next_event > kr_cycles) { \
     kr_cycles += (kr_next_event - kr_cycles - 1u) / (n) * (n); } KR_POLL_AT(n, pc); } while (0)
-#define KR_POLL(n) do { kr_cycles += (n); if (kr_cycles >= kr_next_event) { \
+#endif
+#define KR_POLL(n) do { KR_SPEND_AT(n, 0u); if (kr_cycles >= kr_next_event) { \
     kr_event(c); if (c->resume) return; } } while (0)
 
 /* The function a controller script is waiting for the game to enter, or 0 (kr_maple.c). */
@@ -133,7 +153,7 @@ void kr_calls_report(void);
 #define KR_TOUCH_N(device, n) ((void)0)
 #endif
 #define KR_TOUCH(device) KR_TOUCH_N(device, 1)
-#define KR_ENTER(a) do { KR_TRACE_ENTRY(a); kr_cycles += KR_CYCLES_PER_CALL; \
+#define KR_ENTER(a) do { KR_TRACE_ENTRY(a); KR_SPEND_AT(KR_CYCLES_PER_CALL, a); \
     if (kr_cycles >= kr_next_event) { kr_event_at(c, a); if (c->resume) return; } } while (0)
 
 typedef struct kr_fn_entry {
