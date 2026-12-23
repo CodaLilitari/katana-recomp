@@ -188,6 +188,8 @@ void kr_ram_written(uint32_t offset, size_t bytes);
  * runtime writes: its slow-path stores, the tile accelerator's texture path and YUV
  * converter, the sound driver's interface, and a front end's frame read back. */
 void kr_vram_written(uint32_t offset, size_t bytes);
+/* For native code: writes whole words into a texture. Its address is one on the 64-bit path, as textures' are. */
+void kr_vram_put(uint32_t address, const uint32_t *words, unsigned count);
 void kr_sound_ram_written(uint32_t offset, size_t bytes);
 
 uint8_t  kr_read8_slow(kr_ctx *c, uint32_t a);

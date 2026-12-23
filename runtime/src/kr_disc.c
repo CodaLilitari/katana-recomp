@@ -269,6 +269,29 @@ uint32_t kr_disc_read(uint32_t lba, uint32_t count, uint8_t *dst) {
     return done;
 }
 
+size_t kr_disc_read_file(void *file, uint64_t offset, void *to, size_t bytes) {
+    const struct kr_disc_file *f = file;
+    uint8_t *out = to, sector[SECTOR];
+    if (offset >= f->bytes) return 0;
+    if (bytes > f->bytes - offset) bytes = (size_t)(f->bytes - offset);
+    size_t done = 0;
+    while (done < bytes) {
+        uint32_t lba = f->lba + (uint32_t)((offset + done) / SECTOR), skip = (uint32_t)((offset + done) % SECTOR);
+        size_t left = bytes - done, whole = left / SECTOR;
+        if (!skip && whole) {
+            uint32_t got = kr_disc_read(lba, (uint32_t)whole, out + done);
+            done += (size_t)got * SECTOR;
+            if (got != whole) break;
+        } else {                                       /* the first or the last one, of which only a part is wanted */
+            size_t part = SECTOR - skip < left ? SECTOR - skip : left;
+            if (kr_disc_read(lba, 1, sector) != 1) break;
+            memcpy(out + done, sector + skip, part);
+            done += part;
+        }
+    }
+    return done;
+}
+
 /* ---- the GD-ROM calls ---------------------------------------------------------------------- */
 
 enum { NO_ACTIVE = 0, PROCESSING = 1, COMPLETED = 2, FAILED = -1 };

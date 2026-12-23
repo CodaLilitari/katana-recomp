@@ -519,6 +519,12 @@ void kr_files_sectors(kr_ctx *c) {
     c->r[0] = 1;
 }
 
+int kr_files_place(kr_ctx *c, uint32_t file, struct kr_disc_file *place) {
+    if (!is_open(c, file)) return 0;
+    *place = (struct kr_disc_file){r32(c, file + F_FIRST) - FRAME, r32(c, file + F_BYTES)};
+    return 1;
+}
+
 void kr_files_seek(kr_ctx *c) {
     uint32_t file = c->r[4];
     if (!is_open(c, file)) { c->r[0] = (uint32_t)NOT_OPEN; return; }

@@ -234,6 +234,15 @@ uint32_t kr_vram64_to_32(uint32_t off) {
     return ((off & 0x007FFFF8u) >> 1) | ((off & 4u) << 20) | (off & 3u);
 }
 
+void kr_vram_put(uint32_t address, const uint32_t *words, unsigned count) {
+    address &= 0x007FFFFCu;
+    if (!count || count > (0x00800000u - address) / 4u) return;
+    for (unsigned i = 0; i < count; i++) memcpy(kr_vram + kr_vram64_to_32(address + 4u * i), &words[i], 4);
+    uint32_t first = kr_vram64_to_32(address & ~7u), last = kr_vram64_to_32((address + 4u * (count - 1u)) & ~7u);
+    kr_vram_written(first, last - first + 4u);
+    kr_vram_written(first + 0x00400000u, last - first + 4u);
+}
+
 /* Map an address outside main RAM to backing storage, or NULL. */
 static uint8_t *backing(uint32_t a, uint32_t size) {
     if (KR_IN_CACHE_RAM(a)) return kr_cache_ram(a, size);       /* the virtual address, before physical aliasing */

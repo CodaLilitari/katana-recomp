@@ -45,4 +45,10 @@ void check_stack(kr_ctx *c, uint32_t address, kr_fn original);
 /* May the word at this address of main RAM differ after this routine, for a reason known to the game? */
 int check_may_differ(uint32_t routine, uint32_t address);
 
+/* While whole runs are compared (`runs` and `rewind`): a routine is called or has come back, the original or the C. One of a library's
+ * that works in memory of the game's leaves something else there than the C that stands for it, and the game gets that memory back.
+ * Nobody reads what is in it, so it can be cleared here for both. */
+void check_before(kr_ctx *c, uint32_t routine);
+void check_after(kr_ctx *c, uint32_t routine);
+
 #endif

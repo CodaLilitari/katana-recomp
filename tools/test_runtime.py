@@ -52,6 +52,7 @@ SUITES = {
     "host": CORE,
     "state": CORE,
     "disc_image": ("mixer", "state", "sha256"),   # includes kr_disc.c itself, built with libchdr
+    "film": ("film",),                  # includes lib/kr_mpeg.c itself, for its codes
 }
 LIBRARIES = {"files": ("files",), "trace": ("files", "backup"), "backup": ("backup",)}   # from runtime/lib
 PLAY = {"input": ("input",), "sprite": ("sprite",), "texpack": ("texpack",)}   # from runtime/play: no SDL

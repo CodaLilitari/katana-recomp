@@ -112,7 +112,7 @@ uint64_t kr_state_hash(const kr_ctx *c, unsigned flags);
  * in flags it is only of the context, main memory and the operand cache's, and not of any device: for a game on libraries
  * of its own time and one on native ones, which do not use the devices. */
 #define KR_STATE_STACK 0x8000u
-#define KR_STATE_RANGES 64u
+#define KR_STATE_RANGES 128u
 typedef struct { uint32_t from, to; } kr_state_range;
 uint64_t kr_state_hash_live(const kr_ctx *c, const kr_state_range *without, unsigned count, unsigned flags);
 

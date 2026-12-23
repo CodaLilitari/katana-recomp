@@ -54,6 +54,15 @@ __attribute__((weak)) int check_may_differ(uint32_t routine, uint32_t address) {
     return 0;
 }
 
+__attribute__((weak)) void check_before(kr_ctx *c, uint32_t routine) {
+    (void)c;
+    (void)routine;
+}
+__attribute__((weak)) void check_after(kr_ctx *c, uint32_t routine) {
+    (void)c;
+    (void)routine;
+}
+
 static int is_leftover(uint32_t address) {
     for (uint32_t i = 0; check_leftovers[i][1]; i++)
         if (address >= check_leftovers[i][0] && address < check_leftovers[i][1]) return 1;
@@ -818,13 +827,17 @@ void check_enter(kr_ctx *c, check_routine *f) {
         snprintf(address, sizeof address, "%08x", f->address);
         if (strstr(show, address)) show_call(c, f);
     }
+    if (tidy) check_before(c, f->address);
     if (f->unset && where == IN_ORIGINAL) remember_given(c);
     if (tidy && f->unset && f->ours) f->ours(c);
     else if (where == IN_ORIGINAL || where == IN_EVENT || !f->ours || f->mode == OFF) f->original(c);
     else if (where == IN_OURS || f->mode == PLAY) f->ours(c);
     else if (is_well_known(f, c->r[5])) f->original(c);
     else compare(c, f);
-    if (tidy) clear_used_stack(c->r[15]);
+    if (tidy) {
+        clear_used_stack(c->r[15]);
+        check_after(c, f->address);
+    }
 }
 
 static void report(void);

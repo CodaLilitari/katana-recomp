@@ -354,7 +354,8 @@ static int valid_vector(uint32_t address) {
  * there. Behind the fingerprint is then the routine, and the stack pointer it was entered with.
  * KR_WATCH_HASH_LIKE=FILE: leaving out the same where the run did that wrote this file. It is the
  * recompiled game's, with the same entries.
- * KR_WATCH_HASH_WITHOUT=FROM-TO,...: leaving these parts of main memory out, with "matrix" as one
+ * KR_WATCH_HASH_WITHOUT=FROM-TO,...: leaving these parts of main memory out (WORD?FROM-TO: only while
+ * the word at that address is not 0), with "matrix" as one
  * of them the second bank of floats too, with "mac" MACH and MACL, and with "devices" all that is not main memory or the
  * operand cache's.
  * KR_WATCH_HASH_SAVE=NUMBER:FILE: a save state at this one of the entries, where the run ends. */
@@ -364,13 +365,15 @@ static unsigned hash_flags;
 static FILE *hash_file, *hash_like;
 static uint64_t hash_save_at;
 static const char *hash_save_file;
-static kr_state_range hash_without[KR_STATE_RANGES];
+static struct { kr_state_range range; uint32_t word; } hash_without[KR_STATE_RANGES];    /* word 0: always */
 static unsigned hash_ranges;
 
 static int parse_hash(const char *p, const char *without, const char *save, const char *like) {
     if (without) {
         for (;;) {
             kr_state_range r;
+            uint32_t word = 0;
+            const char *question = strpbrk(without, "?,");
             if (!strncmp(without, "matrix", 6)) {
                 without += 6;
                 hash_no_matrix = 1;
@@ -381,12 +384,15 @@ static int parse_hash(const char *p, const char *without, const char *save, cons
                 without += 7;
                 hash_flags = KR_STATE_MEMORY;
             } else {
+                if (question && *question == '?' && (!parse_word(&without, &word) || *without++ != '?' || !kr_is_ram(word) || word & 3u))
+                    return 0;
                 if (hash_ranges == KR_STATE_RANGES || !parse_word(&without, &r.from) || *without++ != '-' ||
                         !parse_word(&without, &r.to) || !kr_is_ram(r.from) || !kr_is_ram(r.to - 1u)) return 0;
                 r.from &= 0x00FFFFFFu;
                 r.to = ((r.to - 1u) & 0x00FFFFFFu) + 1u;
                 if (r.from >= r.to) return 0;
-                hash_without[hash_ranges++] = r;
+                hash_without[hash_ranges].word = word;
+                hash_without[hash_ranges++].range = r;
             }
             if (!*without) break;
             if (*without++ != ',') return 0;
@@ -407,6 +413,13 @@ static int parse_hash(const char *p, const char *without, const char *save, cons
 
 static void write_hash(const kr_ctx *c, uint64_t number) {
     kr_ctx seen = *c;
+    kr_state_range without[KR_STATE_RANGES];
+    unsigned ranges = 0;
+    for (unsigned i = 0; i < hash_ranges; i++) {
+        uint32_t word = hash_without[i].word, value = 1;
+        if (word) memcpy(&value, kr_ram + (word & 0x00FFFFFFu), sizeof value);
+        if (value) without[ranges++] = hash_without[i].range;
+    }
     uint32_t routine = kr_port_depth ? kr_port_outermost : 0u, stack = kr_port_depth ? kr_port_stack : 0u, their_stack;
     if (hash_like) {
         char line[128];
@@ -422,7 +435,7 @@ static void write_hash(const kr_ctx *c, uint64_t number) {
     if (hash_no_matrix) memset(seen.xf, 0, sizeof seen.xf);
     if (hash_no_mac) seen.mach = seen.macl = 0;
     fprintf(hash_file, "%llu %llu %016llx %08x %08x\n", (unsigned long long)number, (unsigned long long)kr_cycles,
-            (unsigned long long)kr_state_hash_live(&seen, hash_without, hash_ranges, hash_flags), routine, routine ? stack : 0u);
+            (unsigned long long)kr_state_hash_live(&seen, without, ranges, hash_flags), routine, routine ? stack : 0u);
     fflush(hash_file);
 }
 
@@ -715,7 +728,7 @@ int main(int argc, char **argv) {
     }
     if (!parse_hash(getenv("KR_WATCH_HASH"), getenv("KR_WATCH_HASH_WITHOUT"), getenv("KR_WATCH_HASH_SAVE"), getenv("KR_WATCH_HASH_LIKE"))) {
         fprintf(stderr, "katana-recomp: invalid KR_WATCH_HASH (expected ADDRESS:FILE, with the address in KR_WATCH) or "
-                        "KR_WATCH_HASH_WITHOUT (up to %u of FROM-TO in main RAM, \"matrix\", \"mac\" and \"devices\", with commas) or "
+                        "KR_WATCH_HASH_WITHOUT (up to %u of FROM-TO or WORD?FROM-TO in main RAM, \"matrix\", \"mac\" and \"devices\", with commas) or "
                         "KR_WATCH_HASH_SAVE (NUMBER:FILE) or KR_WATCH_HASH_LIKE (a FILE that KR_WATCH_HASH wrote)\n",
                 KR_STATE_RANGES);
         return 2;

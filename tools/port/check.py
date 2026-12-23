@@ -380,6 +380,8 @@ def different(files, without, stack=0):
     """what of that which the game can still read differs in two save states, in a few words. While C waits that is no
     register to speak of, and nothing below the stack pointer that it was entered with."""
     a, b = (state_diff.read(file) for file in files)
+    word_at = lambda address: struct.unpack_from("<I", a["ram"][1], int(address, 16) & 0xFFFFFF)[0]
+    without = [w.split("?")[-1] for w in without if "?" not in w or word_at(w.split("?")[0])]
     found = []
     for name, (_, x) in a.items():
         y = b[name][1]
@@ -407,6 +409,7 @@ def check_runs(game, runner, args, cases, flow):
     prints = args.work / "fingerprints"
     prints.mkdir(exist_ok=True)
     without = [f"{low:08x}-{high:08x}" for low, high in game.leftovers + game.library_memory]
+    without += [f"{word:08x}?{low:08x}-{high:08x}" for word, low, high in game.library_memory_while]
     without += ["devices"] * bool(game.library_memory)              # What stands for a library may not need them.
     still_read = flow.wanted(game.frame, flow.results(game.frame))[0][game.frame]
     without += [name for name, registers in (("matrix", MATRIX), ("mac", PRODUCT)) if not still_read & registers]
@@ -437,6 +440,8 @@ def check_runs(game, runner, args, cases, flow):
         late = sum(x[1] != y[1] for x, y in zip(*lines))
         if first is None and len(lines[0]) != len(lines[1]):
             first = min(map(len, lines))
+        if game.library_memory:                                     # C has other ways to a texture than the chip's converter.
+            logs = [re.sub(r" yuv_textures=\d+", "", log) for log in logs]
         same_picture = drawn(logs[0]) == drawn(logs[1])
         waits = collections.Counter(line[3] for line in lines[1] if int(line[3], 16))
         text = f"{len(lines[0]):,} frames, all the same"

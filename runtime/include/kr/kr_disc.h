@@ -11,6 +11,8 @@
 
 #include "kr/kr.h"
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -29,6 +31,10 @@ int kr_disc_find(const char *name, uint32_t *lba, uint32_t *size);
 uint32_t kr_disc_read(uint32_t lba, uint32_t count, uint8_t *dst);
 /* The same into guest memory. Returns 1 if every sector was read. */
 int kr_disc_read_guest(kr_ctx *c, uint32_t lba, uint32_t count, uint32_t buf);
+/* A file as its bytes: up to `bytes` of them from `offset` on, wherever that is. Returns how many there were. `file` points to
+ * a struct kr_disc_file, so this is what kr_film_open (kr_film.h) wants. */
+struct kr_disc_file { uint32_t lba, bytes; };
+size_t kr_disc_read_file(void *file, uint64_t offset, void *to, size_t bytes);
 /* The first sector of the area a game's files are in: the first data track of the
  * high-density area, or of the disc if it has none. Returns 0 if there is no data track. */
 int kr_disc_data_start(uint32_t *lba);

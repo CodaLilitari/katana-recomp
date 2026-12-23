@@ -46,6 +46,9 @@ void kr_files_open_range(kr_ctx *c);      /* R4 first sector (frame address), R5
 void kr_files_close(kr_ctx *c);
 void kr_files_size(kr_ctx *c);            /* R4 file, R5 word out: bytes */
 void kr_files_sectors(kr_ctx *c);         /* R4 file, R5 word out: sectors */
+struct kr_disc_file;                      /* kr_disc.h */
+int kr_files_place(kr_ctx *c, uint32_t file, struct kr_disc_file *place);       /* Not the library's: where an open file is on the
+                                           * disc, for native code that reads it by itself. 0 if it is not open */
 void kr_files_seek(kr_ctx *c);            /* R4 file, R5 sectors, R6 0 start / 1 here / 2 end */
 void kr_files_tell(kr_ctx *c);
 void kr_files_at_end(kr_ctx *c);          /* R4 file, R5 word out */

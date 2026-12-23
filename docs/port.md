@@ -176,6 +176,24 @@ As frame 5,000 begins, in the C or in the original, the routine at `8C0790E0` is
 
 This goes further than one would think. In OpenDemolition a script of a page has each thing that an arena has for itself driven into, shot at and destroyed, one after the other. Those eight runs play three quarters of the port.
 
+## The libraries
+
+A game calls some hundred routines of the libraries that it was linked with, and those are the console: they wait for its devices, and most of their time goes by in that. Once the game itself is C, they are what is left between it and a program that needs no recompiler. A port replaces them the same way, with `PORT` at their addresses, but the C does what a routine was *for*, with [Katana's services](architecture.md): it reads the disc image ([`kr_disc.h`](../runtime/include/kr/kr_disc.h), [`kr_files.h`](files.md)), looks at what the controllers do, starts [voices](aica.md#voices-for-native-code), shows [films](films.md). The original's insides, with a drive to ask and a sound chip to tell, are gone, so a routine by itself often has nothing left to compare. What still has to be the same is the game: at every frame, all of its memory.
+
+**The list.** `library` in the game's script names a table with the columns `address`, `how` and `name`. With `call` a routine is compared call by call like the game's own, which goes for a copy, a logarithm or the heap. With `run` only whole runs can tell. `table` takes both along, and says how many of them are in C.
+
+**What is left out.** `library_memory` are the places in main memory that only the libraries know, and with any of those `runs` leaves the devices out too. `library_memory_while` are such for a while, as long as a word is not 0: what the game gives to a library to work in and takes back. What was left there by the original is not in the C's, and the game may get that memory again and copy it around unread. For that a C file named by `checker` can have `check_before` and `check_after`, which are called around every routine in both runs, and clear it there.
+
+**A clock that goes by frames.** The usual clock counts instructions, and a library's C takes other times than the library. With `KR_FRAME_CLOCK` defined, for the runtime, the generated code and the port alike, code takes no virtual time at all. Time only passes where somebody waits, and then it goes on to the next event at once: a scan line at most, a timer or what a device is done with. So a library and its C take the same time by nature, and two runs can be compared frame by frame. Waiting has to be recognised for that:
+
+- A loop that looks at memory until an interrupt changes it says `IDLE` in C, as before, and the recompiler finds it by itself in the rest.
+- One that asks a routine again and again says `WAIT` in place of `SPEND`. For generated code a list of their addresses does the same (`waiting_loops` in the script, `recompile.py --waits`).
+- A loop that nobody has named would go round for ever at one moment. After as much code as half a second would be, time goes by as it does on the usual clock until something happens, and the log says `impatient at` and its address, once for each.
+
+A build with that clock is another machine: it cannot play online with one that has the usual clock, nor load its save states.
+
+Demolition's are done in this order, each compared before the next: the C library and the heap, files, memory units, controllers, sound, films. Its pictures and the console's own system are left.
+
 ## Online play
 
 Two players compare their whole memory, the dead stack included, so both have to run the same code. A port has a number, made from its sources by `table`, and one of its files hands it to the runtime with `PORT_REVISION`. When two players connect, each says which port it has, and the C runs only if the numbers are equal. If not, or if one build is older than ports, both run the recompiled routines. Nobody is refused, and nobody has to update to play. A port without a number stays off online: `table` refuses to write its files until there is one.
