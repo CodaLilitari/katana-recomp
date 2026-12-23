@@ -32,7 +32,8 @@
 #define HLE_GDROM2 0x8C0010F0u
 #define HLE_SYSTEM 0x8C000800u
 
-int kr_gdrom_call(kr_ctx *c);     /* kr_disc.c */
+int kr_gdrom_call(kr_ctx *c);     /* kr_disc.c, both */
+unsigned kr_gdrom_reads(const kr_ctx *c);
 
 void kr_bios_install(kr_ctx *c) {
     kr_write32(c, VEC_SYSINFO, HLE_SYSINFO);
@@ -96,6 +97,27 @@ static void system_call(kr_ctx *c) {
         exit(0);
     }
     c->r[0] = 0;
+}
+
+/* Which of r4 to r7 a call looks at, a bit for each. A caller may have left anything in the others. */
+unsigned kr_hle_reads(const kr_ctx *c, uint32_t target) {
+    enum { R4 = 1, R5 = 2, R6 = 4, R7 = 8 };
+    uint32_t function = c->r[7];
+    switch (target) {
+    case HLE_SYSINFO: return function == 2 ? R4 | R5 | R7 : R7;
+    case HLE_ROMFONT: return 0;                                     /* r1 says which */
+    case HLE_FLASHROM: return function == 1 || function == 2 ? R4 | R5 | R6 | R7 : function ? R4 | R7 : R4 | R5 | R7;
+    case HLE_GDROM: return kr_gdrom_reads(c);
+    case HLE_GDROM2: return R7;
+    case HLE_SYSTEM: return R4;
+    }
+    return R4 | R5 | R6 | R7;
+}
+
+/* How many bytes one would put where r5 points if it did its work. After one that did not, the caller may still read them. */
+unsigned kr_hle_fills(const kr_ctx *c, uint32_t target) {
+    if (target == HLE_FLASHROM) return c->r[7] == 0 ? 8u : c->r[7] == 1 ? c->r[6] : 0u;
+    return target == HLE_SYSINFO && c->r[7] == 2 ? 704u : 0u;
 }
 
 int kr_hle_call(kr_ctx *c, uint32_t target) {

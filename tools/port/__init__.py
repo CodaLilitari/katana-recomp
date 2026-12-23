@@ -48,7 +48,7 @@ class Game:
     checker: str | None = None                      # C file with what the checker has to know about the game
     cases: Callable[[], dict] = dict                # {name: (cycles, {variable: value})}, the runs a check plays
     frame: int = 0                                  # a routine the game enters about once a frame, for `runs`
-    leftovers: tuple[tuple[int, int], ...] = ()     # main memory that `runs` leaves out: where what the C had in its
+    leftovers: tuple[tuple[int, int], ...] = ()     # main memory that is not compared: where what the C had in its
                                                     # registers may end up (docs/port.md)
     waits: tuple[int, ...] = ()                     # routines in C that go on for many frames or for ever, like a menu and the
                                                     # main loop: `check` cannot compare such a call, so that is up to `runs`

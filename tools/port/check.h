@@ -31,6 +31,7 @@ typedef struct check_routine {
 extern check_routine check_table[];
 extern const uint32_t check_count;
 extern const uint32_t check_frame;    /* the routine that the game enters about once a frame */
+extern const uint32_t check_leftovers[][2];                       /* from, to (Game.leftovers), and at last two zeros */
 
 /* Every routine of the game's own is replaced by one that comes here. */
 void check_enter(kr_ctx *c, check_routine *f);

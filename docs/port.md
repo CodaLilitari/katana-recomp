@@ -95,7 +95,7 @@ add_up(r4, r5) returns r0  // 8C01004C, 28 bytes
 - every call of the boot ROM, with its arguments. The drive's side of it is not in main memory, so it is asked only once, and ours gets the same answers.
 - the cycles taken, and the moments at which interrupts and timer events came. What a handler wrote then is written again at the same moment.
 
-If ours takes other cycles, or an event comes at another moment, `check` prints which routines both entered around the place where their ways part. That is mostly enough to find the mistake.
+If ours takes other cycles, or an event comes at another moment, `check` prints by how much, since which routine was entered or which access to the hardware, and which routines both entered around the place where their ways part. That is mostly enough to find the mistake.
 
 The game goes on from the original's work, so a mistake cannot spread.
 
@@ -121,7 +121,7 @@ Compiled code now and then uses what nobody has set. C cannot do that, so a game
 | `unset` | The game calls a routine without one of its arguments, or a routine reads its own stack before it has written there. The C says what it takes instead: `float size = UNSET(4, 0.0f)`, and `UNSET_ROOM` makes such room zero. Call by call it is given what the original had, and `runs` has the C in both. |
 | `unread` | With some second arguments nobody reads what a routine returns, like the answer of an object that is only told that time goes by, and the original gives back whatever the register holds. |
 | `spare` | Behind a result is a word that the original fills from its stack, as it copies four words where there are only three. |
-| `leftovers` | When an interrupt comes, or the disc library's task runs, the game keeps the registers of whatever was interrupted in main memory. The C has something else in those it does not need, so `runs` leaves these places out: for Demolition the stack that interrupts have for themselves, the word that keeps the other stack's pointer, and that task's floats and last product. |
+| `leftovers` | When an interrupt comes, or the disc library's task runs, the game keeps the registers of whatever was interrupted in main memory. The C has something else in those it does not need, so the comparisons leave these places out: for Demolition the stack that interrupts have for themselves, the word that keeps the other stack's pointer, and that task's floats and last product. |
 
 It takes a look at the original's code before a routine goes into one of these. A mistake of ours can look the same.
 
@@ -136,7 +136,7 @@ PORT_CHECK_CALL="5000 8c0790e0(8c078a20(37),1f4); 5100 8c200300 = [8c20c150] + 5
 PORT_CHECK_CALL="5000 8c200300 = 8c077900(8c20c160,8c0afa20); 5001 [8c200300] ? [[8c200300]]([8c200300],8,32)"
 ```
 
-Before frame 5,000 the routine at `8C0790E0` is called with what another one returns and a number, before frame 5,100 a word is written, and so on. Numbers are hexadecimal, but for the frame's. `[x]` is the word at `x`, and `f` stands before a float. `x ? y` does `y` only if `x` is not 0. The second line looks for an object and, if there is one, calls its method, whose address is the object's first word. The log says what each came to. Everything that follows is the game's own reaction, compared like all the rest. `PORT_CHECK_ONLY` limits that to some routines, and `PORT_CHECK_SHOW` prints what the ones it names are called with, from where and in which frame: that is how one finds the addresses of a run's objects. Such calls are made up, so give them something that could happen. An object without the parts that it always has sends the original into the void as well.
+Before frame 5,000 the routine at `8C0790E0` is called with what another one returns and a number, before frame 5,100 a word is written, and so on. Numbers are hexadecimal, but for the frame's. `[x]` is the word at `x`, and `f` stands before a float. `x ? y` does `y` only if `x` is not 0. The second line looks for an object and, if there is one, calls its method, whose address is the object's first word. The log says what each came to. Everything that follows is the game's own reaction, compared like all the rest. A long list of calls can be in a file, one on each line: `PORT_CHECK_CALL=@FILE`. `PORT_CHECK_ONLY` limits the comparison to some routines, and `PORT_CHECK_SHOW` prints what the ones it names are called with, from where and in which frame: that is how one finds the addresses of a run's objects. Such calls are made up, so give them something that could happen. An object without the parts that it always has sends the original into the void as well.
 
 This goes further than one would think. In OpenDemolition a script of a page has each thing that an arena has for itself driven into, shot at and destroyed, one after the other. Those eight runs play three quarters of the port.
 

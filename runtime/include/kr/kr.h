@@ -78,7 +78,8 @@ void kr_maple_reached(void);
 /* Function-entry trace for diagnosing hangs: build with -DKR_TRACE. */
 #ifdef KR_TRACE
 void kr_trace_check_timeout(void);
-extern uint32_t kr_trace_ring[256];
+extern uint32_t kr_trace_ring[256];          /* the last functions entered, and when */
+extern uint64_t kr_trace_clock[256];
 extern uint32_t kr_trace_pos;
 /* Most entries need only the ring store and a zero bucket check. The
  * slow path compares full addresses, including collisions in the index. */
@@ -109,7 +110,8 @@ int kr_calls_configure(const char *list, const char *limit);
 void kr_calls_enter(uint32_t address, const kr_ctx *c);
 void kr_calls_back(uint32_t function, const kr_ctx *c);
 void kr_calls_report(void);
-#define KR_TRACE_ENTRY(a) do { kr_trace_ring[(kr_trace_pos++) & 255u] = (a); \
+#define KR_TRACE_ENTRY(a) do { kr_trace_clock[kr_trace_pos & 255u] = kr_cycles; \
+    kr_trace_ring[(kr_trace_pos++) & 255u] = (a); \
     if (kr_watch_heads[KR_WATCH_BUCKET(a)]) kr_trace_hit((a), c); \
     if (kr_boundary_on) kr_boundary_enter((a), c); \
     if (kr_calls_on) kr_calls_enter((a), c); \

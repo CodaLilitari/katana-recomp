@@ -53,6 +53,12 @@ __attribute__((weak)) int check_may_differ(uint32_t routine, uint32_t address) {
     return 0;
 }
 
+static int is_leftover(uint32_t address) {
+    for (uint32_t i = 0; check_leftovers[i][1]; i++)
+        if (address >= check_leftovers[i][0] && address < check_leftovers[i][1]) return 1;
+    return 0;
+}
+
 static void differs(const char *what, uint32_t which, uint32_t theirs, uint32_t mine) {
     if (++now->wrong <= 6 && reported++ < 200)
         fprintf(stderr, "port check: %08x %s, call %lu: %s %08x is %08x, ours %08x\n",
@@ -206,27 +212,32 @@ static void compare_words(const char *what, const void *theirs, const void *mine
 
 /* ---- the way through the program ---------------------------------------------------------------------- */
 
-/* Which routines were entered since the last event, to show where ours goes another way than the original. The runtime
- * keeps the last 256. */
+/* Which routines were entered since the last event, and when, to show where ours goes another way than the original or
+ * takes another time. The runtime keeps the last 256. */
 #define TRAIL 160u
-struct trail { uint32_t count, entered[TRAIL]; };
+struct trail { uint32_t count, entered[TRAIL]; uint64_t when[TRAIL]; };
 static uint32_t trail_from;
 
 static void take_trail(struct trail *t) {
     uint32_t count = kr_trace_pos - trail_from;
     t->count = count < TRAIL ? count : TRAIL;
-    for (uint32_t i = 0; i < t->count; i++) t->entered[i] = kr_trace_ring[(trail_from + i) & 255u];
+    for (uint32_t i = 0; i < t->count; i++) {
+        t->entered[i] = kr_trace_ring[(trail_from + i) & 255u];
+        t->when[i] = kr_trace_clock[(trail_from + i) & 255u];
+    }
     if (count > 256u) t->count = 0;
     trail_from = kr_trace_pos;
 }
 
-static void show_way(const char *whose, const struct trail *t, uint32_t from) {
+static void show_way(const char *whose, const struct trail *t, uint32_t from, uint32_t count) {
     fprintf(stderr, "port check:     %s", whose);
-    for (uint32_t i = from; i < from + 8u && i < t->count; i++) fprintf(stderr, " %08x", t->entered[i]);
+    for (uint32_t i = from; i < from + count && i < t->count; i++) fprintf(stderr, " %08x", t->entered[i]);
     fprintf(stderr, "\n");
 }
 
+static int parted;                    /* shown for this call */
 static void show_parting(const struct trail *theirs) {
+    parted = 1;
     struct trail mine;
     take_trail(&mine);
     uint32_t same_way = 0;
@@ -234,10 +245,17 @@ static void show_parting(const struct trail *theirs) {
     if (clock_off.found)
         fprintf(stderr, "port check:     Our clock is %+lld at access %u to the hardware, %08x\n", (long long)clock_off.late,
                 clock_off.access, clock_off.address);
+    uint32_t off = 0;
+    while (off < same_way && theirs->when[off] == mine.when[off]) off++;
+    if (off < same_way) {
+        fprintf(stderr, "port check:     Our clock is %+lld when %08x is entered, the first time since %08x\n",
+                (long long)(mine.when[off] - theirs->when[off]), mine.entered[off], off ? mine.entered[off - 1u] : 0u);
+        show_way("Both entered        ", &mine, off > 24u ? off - 24u : 0, 24u);
+    }
     if (same_way == theirs->count && same_way == mine.count) return;
     uint32_t from = same_way > 3 ? same_way - 3 : 0;
-    show_way("The original entered", theirs, from);
-    show_way("Ours entered        ", &mine, from);
+    show_way("The original entered", theirs, from, 8);
+    show_way("Ours entered        ", &mine, from, 8);
 }
 
 /* ---- interrupts ------------------------------------------------------------------------------------- */
@@ -310,7 +328,7 @@ static void our_event(void) {
     const struct event *e = event_next < event_count ? &events[event_next] : NULL;
     if (!e || kr_cycles != e->from) {
         differs("moment of an interrupt or timer event", event_next, e ? (uint32_t)e->from : 0, (uint32_t)kr_cycles);
-        if (e && now->wrong == 1) show_parting(&e->before);
+        if (e && !parted) show_parting(&e->before);
     }
     trail_from = kr_trace_pos;
     if (e) {
@@ -348,16 +366,20 @@ static uint32_t on_stack(uint32_t address) {            /* how many of them ther
     return words < ON_STACK ? words : ON_STACK;
 }
 
+unsigned kr_hle_reads(const kr_ctx *c, uint32_t target), kr_hle_fills(const kr_ctx *c, uint32_t target);
 int __real_kr_hle_call(kr_ctx *c, uint32_t target);
 int __wrap_kr_hle_call(kr_ctx *c, uint32_t target) {
     if (where == IN_OURS) {
         const struct answer *a = answer_next < answer_count ? &answers[answer_next] : NULL;
         answer_next++;
         int as_asked = a && a->target == target;
+        unsigned reads = kr_hle_reads(c, target);
         for (unsigned i = 0; as_asked && i < 4; i++)
-            as_asked = a->asked[i] == c->r[4 + i] || (on_stack(a->asked[i]) && on_stack(c->r[4 + i]));
+            as_asked = !(reads >> i & 1u) || a->asked[i] == c->r[4 + i] || (on_stack(a->asked[i]) && on_stack(c->r[4 + i]));
         if (!as_asked) {
             differs("calls of the boot ROM, at", answer_next - 1, a ? a->target : 0, target);
+            for (unsigned i = 0; a && a->target == target && i < 4; i++)
+                if (reads >> i & 1u && a->asked[i] != c->r[4 + i]) differs("    there register r", 4 + i, a->asked[i], c->r[4 + i]);
             return 1;
         }
         for (unsigned i = 0; i < 4; i++)
@@ -379,6 +401,7 @@ int __wrap_kr_hle_call(kr_ctx *c, uint32_t target) {
     memcpy(a->asked, &c->r[4], sizeof a->asked);
     for (unsigned i = 0; i < 4; i++)
         memcpy(a->put[i], kr_ram + (a->asked[i] & (RAM_BYTES - 1u)), 4 * on_stack(a->asked[i]));
+    unsigned fills = kr_hle_fills(c, target) / 4u;
     uint64_t start = kr_cycles;
     look_away();
     a->known = __real_kr_hle_call(c, target);
@@ -386,7 +409,7 @@ int __wrap_kr_hle_call(kr_ctx *c, uint32_t target) {
     for (unsigned i = 0; i < 4; i++)
         for (unsigned w = 0; w < on_stack(a->asked[i]); w++) {
             uint32_t v = word_at(kr_ram, (a->asked[i] & (RAM_BYTES - 1u)) + 4 * w);
-            a->puts[i][w] = v != a->put[i][w];
+            a->puts[i][w] = v != a->put[i][w] || (i == 1 && w < fills);         /* also what was there before */
             a->put[i][w] = v;
         }
     a->count = change_count - a->first;
@@ -464,6 +487,7 @@ static void compare(kr_ctx *c, check_routine *f) {
     access_count = access_next = event_count = event_next = change_count = answer_count = answer_next = 0;
     given_count = given_next = 0;
     clock_off.found = 0;
+    parted = 0;
     now = f;
     second = c->r[5];
     spare = f->spare_of && c->r[f->spare_of] ? (c->r[f->spare_of] + f->spare) & (RAM_BYTES - 1u) : 1;
@@ -505,7 +529,7 @@ static void compare(kr_ctx *c, check_routine *f) {
     if (end - start != took && f->other_time++ < 2) {
         fprintf(stderr, "port check: %08x %s, call %lu: takes %llu cycles, ours %llu\n", f->address, f->name, f->calls,
                 (unsigned long long)(end - start), (unsigned long long)took);
-        if (!f->wrong) show_parting(&to_the_end);
+        if (!parted) show_parting(&to_the_end);
     }
     for (unsigned p = 0; p < PAGES; p++) {
         if (!(kr_ram_pages[p] | they_wrote[p])) continue;
@@ -513,8 +537,9 @@ static void compare(kr_ctx *c, check_routine *f) {
         if (!memcmp(kr_ram + p * PAGE, twin + p * PAGE, PAGE)) continue;
         for (uint32_t o = p * PAGE; o < (p + 1u) * PAGE; o += 4) {
             uint32_t a = word_at(kr_ram, o), b = word_at(twin, o);
-            if (!same(a, b) && !(o >= low && o < stack) && o != spare && !check_may_differ(f->address, 0x8C000000u + o))
-                differs("word", 0x8C000000u + o, a, b);
+            uint32_t address = 0x8C000000u + o;
+            if (!same(a, b) && !(o >= low && o < stack) && o != spare && !is_leftover(address) && !check_may_differ(f->address, address))
+                differs("word", address, a, b);
         }
     }
     compare_words("the operand cache's byte", cache_theirs, cache_ours, sizeof kr_ocram);
@@ -548,6 +573,29 @@ static void clear_used_stack(uint32_t pointer) {
  * an f in front is a float. What each comes to is said. */
 static const char *calls;
 static uint32_t frames;
+
+/* PORT_CHECK_CALL=@FILE: there can be more of them than a variable of the environment has room for. */
+static const char *contents_of(const char *path) {
+    FILE *file = fopen(path, "rb");
+    char *text = NULL;
+    size_t size = 0;
+    if (!file) {
+        fprintf(stderr, "port check: cannot read %s\n", path);
+        exit(2);
+    }
+    for (size_t room = 1 << 16, got;; room *= 2) {
+        text = realloc(text, room);
+        if (!text) abort();
+        size += got = fread(text + size, 1, room - size - 1, file);
+        if (size + 1 < room) break;
+    }
+    text[size] = 0;
+    for (char *at = text; *at; at++) {
+        if (*at == '\n') *at = ' ';                 /* a call on each line */
+    }
+    fclose(file);
+    return text;
+}
 
 static uint32_t value(kr_ctx *c, const char **at);
 static void skip(const char **at) { while (**at == ' ') ++*at; }
@@ -674,6 +722,7 @@ __attribute__((constructor)) static void set_up(void) {
     const char *how = getenv("PORT_CHECK"), *only = getenv("PORT_CHECK_ONLY"), *one_in = getenv("PORT_CHECK_EVERY");
     show = getenv("PORT_CHECK_SHOW");
     calls = getenv("PORT_CHECK_CALL");
+    if (calls && *calls == '@') calls = contents_of(calls + 1);
     if (!how) return;
     tidy = strcmp(how, "check") != 0;
     if (one_in && strtoul(one_in, NULL, 0)) every = strtoul(one_in, NULL, 0);

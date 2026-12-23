@@ -79,7 +79,9 @@ def wrappers(game, program, flow, work):
                     f"{sum(1 << n for n in game.unread.get(a, ())):#x}, {', '.join(map(str, game.spare.get(a, (0, 0))))}, 0, 0, 0, 0, 0, 0, 0}},")
     path = work / "wrappers.c"
     write_if_changed(path, "\n".join(lines) + "\ncheck_routine check_table[] = {\n" + "\n".join(rows) +
-                     f"\n}};\nconst uint32_t check_count = {len(rows)};\nconst uint32_t check_frame = 0x{game.frame:08x}u;\n")
+                     f"\n}};\nconst uint32_t check_count = {len(rows)};\nconst uint32_t check_frame = 0x{game.frame:08x}u;\n"
+                     "const uint32_t check_leftovers[][2] = {" +
+                     "".join(f"{{0x{low:08x}u, 0x{high:08x}u}}, " for low, high in game.leftovers) + "{0, 0}};\n")
     return path
 
 

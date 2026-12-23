@@ -963,6 +963,16 @@ static int32_t run_command(kr_ctx *c, uint32_t cmd, uint32_t params, uint32_t st
 }
 
 /* Returns 1 if handled. */
+/* Which of r4 to r7 a call looks at, a bit for each */
+unsigned kr_gdrom_reads(const kr_ctx *c) {
+    if (c->r[6]) return 15u;
+    switch (c->r[7]) {
+    case 2: case 3: case 9: return 12u;               /* neither r4 nor r5 */
+    case 4: case 8: case 10: return 13u;              /* not r5 */
+    }
+    return 15u;
+}
+
 int kr_gdrom_call(kr_ctx *c) {
     if (c->r[6] == 0xFFFFFFFFu) {                     /* miscellaneous group */
         switch (c->r[7]) {

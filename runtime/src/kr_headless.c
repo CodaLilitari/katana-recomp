@@ -281,6 +281,7 @@ static int state_configure(void) {
 
 #ifdef KR_TRACE
 uint32_t kr_trace_ring[256];
+uint64_t kr_trace_clock[256];
 uint32_t kr_trace_pos;
 
 static uint64_t deadline_ms;
