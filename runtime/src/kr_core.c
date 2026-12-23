@@ -602,20 +602,52 @@ void kr_port_event(kr_ctx *c, uint32_t entry) {
 /* Calls generated code from a routine in C. If an interrupt unwinds that code, it goes on from
  * here until it returns to an address that is no code's: ours. */
 #define BACK_IN_C 0x8C000001u
-void kr_port_call(kr_ctx *c, uint32_t target) {
-    uint32_t pr = c->pr;
+static void call_until(kr_ctx *c, uint32_t target, uint32_t back) {
     unsigned here = kr_call_here;
     kr_call_here = kr_call_depth;
-    c->pr = BACK_IN_C;
+    c->pr = back;
     kr_call_once(c, target);
     while (c->resume != 0) {
         kr_safe_point_reached(c);
-        if (c->resume == BACK_IN_C) break;
+        if (c->resume == back) break;
         go_on(c);
     }
     c->resume = 0;
-    c->pr = pr;
     kr_call_here = here;
+}
+void kr_port_call(kr_ctx *c, uint32_t target) {
+    uint32_t pr = c->pr;
+    call_until(c, target, BACK_IN_C);
+    c->pr = pr;
+}
+
+/* In C, where the recompiled code could go on at pc instead: the machine is what it would be at a safe point there. At a
+ * routine's own address it would only be entered. */
+static void save_for(void *user) {
+    void (*save)(kr_ctx *) = kr_port_saver;
+    kr_port_saver = NULL;
+    save(user);
+}
+void kr_port_save_here(kr_ctx *c, uint32_t pc) {
+    if (kr_port_shown + 1u != kr_port_depth || kr_safe_point_held || c->resume) return;
+    if (!lookup_continuation(pc) && !lookup(pc)) {
+        fprintf(stderr, "katana-recomp: state: the port at %08x says that the game could go on at %08x, where nothing begins\n",
+                kr_port_outermost, pc);
+        abort();
+    }
+    kr_port_shown++;
+    c->resume = pc;
+    kr_on_host_stack(save_for, c);
+    c->resume = 0;
+    kr_port_shown--;
+}
+
+/* The address that the original goes on at is code, but the C runs in its place, so nothing else can get there. */
+void kr_port_call_from(kr_ctx *c, uint32_t target, uint32_t back) {
+    unsigned shown = kr_port_shown;
+    if (shown + 1u == kr_port_depth) kr_port_shown++;
+    call_until(c, target, back);
+    kr_port_shown = shown;
 }
 
 void kr_bad_jump(kr_ctx *c, uint32_t from, uint32_t target) {

@@ -90,10 +90,15 @@ void kr_on_host_stack(void (*fn)(void *arg), void *arg);
 #define KR_SAFE_POINT_RULES 2u
 
 /* At a safe point only. A snapshot is the context and every part, with their names; the
- * order parts were registered in does not matter. There is none while a routine in C waits
- * (kr_port_depth): another process could not go on inside it. */
+ * order parts were registered in does not matter. There is none while a routine in C waits that
+ * another process would need to go on: kr_state_can_save says so. */
 size_t kr_state_size(void);
-size_t kr_state_save(const kr_ctx *c, uint8_t *out, size_t size);   /* bytes written; 0 if size is short or C waits */
+static inline int kr_state_can_save(void) { return kr_port_depth == kr_port_shown; }
+size_t kr_state_save(const kr_ctx *c, uint8_t *out, size_t size);   /* bytes written; 0 if size is short or there can be none */
+/* The same where C may wait: calls save(c), for that to use kr_state_save, at once or else at the next place where the C
+ * itself can be done without (CAN_SAVE in kr_port.h). Returns 1 if it has. After 0 ask again at every safe point until
+ * then: the C may return first. */
+int kr_state_save_soon(kr_ctx *c, void (*save)(kr_ctx *c));
 /* 1 if loaded. 0 if it is not a snapshot of the parts registered now (another build or
  * other options) or not of a safe point: then nothing has changed. */
 int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size);

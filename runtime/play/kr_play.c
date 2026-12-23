@@ -1652,6 +1652,22 @@ static int read_state(kr_ctx *c, const char *path) {
     return ok;
 }
 
+/* As soon as there can be a snapshot: not while the game loads, if a port's C does that (kr_state_save_soon) */
+static void save_as_told(kr_ctx *c) {
+    if (!write_state(c, save_path)) {
+        fprintf(stderr, "katana-recomp: state: could not write %s\n", save_path);
+        finish(1);
+    }
+    say("saved", save_path);
+    save_path = NULL;
+}
+static char quick_state[1024];
+static void save_quickly(kr_ctx *c) {
+    save_wanted = 0;
+    SDL_CreateDirectory(state_folder);
+    say(write_state(c, quick_state) ? "saved" : "could not save", quick_state);
+}
+
 /* After a load: the sound queued is from the run left behind, and the pace starts again. A run
  * without sound (--mute, --unthrottled) mixes none, and a state it saved says so: with sound,
  * the mixer now makes up for all of it at once, which puts every voice where it should be and
@@ -1791,8 +1807,7 @@ static void rollback_safe_point(kr_ctx *c) {
 
 static void on_safe_point(kr_ctx *c, void *user) {
     (void)user;
-    char quick[1024];
-    snprintf(quick, sizeof quick, "%s/quick.state", state_folder);
+    snprintf(quick_state, sizeof quick_state, "%s/quick.state", state_folder);
     safe_points++;
     if (slow_ns) SDL_DelayPrecise(slow_ns);
     if (start_state) {
@@ -1804,26 +1819,16 @@ static void on_safe_point(kr_ctx *c, void *user) {
         say("loaded", start_state);
         start_state = NULL;
     }
-    if (save_path && safe_points == save_at) {
-        if (!write_state(c, save_path)) {
-            fprintf(stderr, kr_port_depth ? "katana-recomp: state: no state for %s: a routine of the port's waits there\n" :
-                                            "katana-recomp: state: could not write %s\n", save_path);
-            finish(1);
-        }
-        say("saved", save_path);
-    }
-    if (save_wanted) {
-        save_wanted = 0;
-        SDL_CreateDirectory(state_folder);
-        say(kr_port_depth ? "cannot save here" : write_state(c, quick) ? "saved" : "could not save", quick);
-    }
+    if (save_path && safe_points >= save_at) kr_state_save_soon(c, save_as_told);
+    else if (save_wanted && !kr_state_save_soon(c, save_quickly) && save_wanted++ == 30) notice_for("saves as soon as it can", 3);
     if (load_wanted) {
-        load_wanted = 0;
-        if (read_state(c, quick)) {
+        load_wanted = save_wanted = 0;               /* A save that waits was of what is left behind now. */
+        kr_port_saver = NULL;
+        if (read_state(c, quick_state)) {
             loaded();
-            say("loaded", quick);
+            say("loaded", quick_state);
         } else {
-            say("nothing this build can load in", quick);
+            say("nothing this build can load in", quick_state);
         }
     }
     if (net && rollback) rollback_safe_point(c);

@@ -23,7 +23,7 @@ A game's own routine rewritten in C ([port.md](port.md)) does keep something on 
 
 At a safe point the game's stack is left as it is, and the function given to `kr_safe_points` runs on the host's own one. A [rewind checkpoint](#rewinding) keeps a copy of what is on the game's stack, a few kilobytes, and a rewind puts it back at the same addresses. So the game goes on in the middle of the same calls. On a front end's side nothing changes: its hooks for a frame, a render and a frame read back run on the host's stack too (`kr_on_host_stack`), since a graphics driver may not like another one.
 
-- **A snapshot is refused there.** It can be loaded by another build or another run, where the same functions are at other addresses. `kr_state_save` writes nothing while C waits, and the front ends say so. A snapshot from elsewhere can be loaded at any time: the calls that were going on are left behind.
+- **There is no snapshot there, but soon after.** It can be loaded by another build or another run, where the same functions are at other addresses. `kr_state_save` writes nothing while C waits that is still needed. So front ends use `kr_state_save_soon`, which makes one at the next moment at which the recompiled code could go on alone: when another routine in C is entered, or where the C that waits [says so itself](port.md#saving-the-game-while-c-runs). In a game whose menus and matches have such places that is within a frame or two. Only while it loads something it can take until that is done. A snapshot from elsewhere can be loaded at any time: the calls that were going on are left behind.
 - **Pages that C holds.** Checkpoints copy only pages marked as written, and `EDIT` in `kr_port.h` marks a page when C asks for its address, which may be long before it writes there. So the runtime notes which pages the routines now running were given (`kr_port_held`), and those count as written again after each checkpoint and each rewind.
 - **Which processors.** x86-64 and AArch64, on Linux, macOS and Windows (there only x86-64). Elsewhere, and under the address sanitizer, which keeps notes of its own about every stack, the game runs on the host's stack as before, and frames that go by in C have no safe point. Rollback gets over some of those by going back further.
 
@@ -55,9 +55,9 @@ A snapshot is `KRSTATE1`, a version, the number of parts, then the context (`cpu
 | Variable | Does |
 | --- | --- |
 | `KR_STATE_HASHES=FILE` | a line at every safe point: its number, the virtual cycle, the GAME fingerprint and the HOST one |
-| `KR_STATE_SAVE=N:FILE` | write a snapshot at safe point N |
+| `KR_STATE_SAVE=N:FILE` | write a snapshot at safe point N, or as soon after it as [C that waits](#c-that-waits) lets it |
 | `KR_STATE_LOAD=FILE` | load one at the first safe point, and go on from there |
-| `KR_STATE_TEST=N:M` | save at N, run to M, load, run to M again, and compare every safe point's two fingerprints between the passes; then stop, with status 1 at the first difference |
+| `KR_STATE_TEST=N:M` | save at N, or as soon after it, run to M, load, run to M again, and compare every safe point's two fingerprints between the passes; then stop, with status 1 at the first difference |
 | `KR_STATE_STOP=M` | stop at safe point M |
 | `KR_STATE_REWIND=E:B` | a [rewind checkpoint](#rewinding) at every safe point, and at every Eth one reached for the first time, back B and on again: each safe point gone through again must give the fingerprints it gave the first time (status 1 at the first that does not). At the end it says at how many of them [C waited](#c-that-waits). |
 | `KR_STATE_VERIFY_PAGES=1` | with `KR_STATE_REWIND`, compare every page not marked as written at each checkpoint: a page found changed is a writer that does not mark, and fails the run |
@@ -70,7 +70,7 @@ The number of a safe point is itself part of the state (the runner's HOST block)
 
 ## The play build
 
-[`kr_play.c`](../runtime/play/kr_play.c) takes a safe point every frame and does there what it was asked: F5 saves `FOLDER/quick.state` (`--states`, default `states`), F9 loads it back, `--load-state FILE` loads one at the first safe point and `--save-state N:FILE` writes one at safe point N. A file is written beside its place and renamed over it, so a state is replaced whole or not at all. `KR_STATE_HASHES` works as in the headless runner. F5 and F9 are the window's own keys, so a bindings file cannot take them ([input.md](input.md)).
+[`kr_play.c`](../runtime/play/kr_play.c) takes a safe point every frame and does there what it was asked: F5 saves `FOLDER/quick.state` (`--states`, default `states`), F9 loads it back, `--load-state FILE` loads one at the first safe point and `--save-state N:FILE` writes one at safe point N. If [C waits](#c-that-waits) at that moment, F5 and `--save-state` save as soon as they can, and after half a second the title bar says so. A file is written beside its place and renamed over it, so a state is replaced whole or not at all. `KR_STATE_HASHES` works as in the headless runner. F5 and F9 are the window's own keys, so a bindings file cannot take them ([input.md](input.md)).
 
 What the front end adds to the state:
 

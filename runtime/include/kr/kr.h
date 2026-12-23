@@ -285,6 +285,8 @@ void kr_rte(kr_ctx *c);
 
 extern int kr_port_off;                                   /* nonzero: every call goes to the recompiled routine */
 extern unsigned kr_port_depth;                            /* routines in C that are running, one inside the other, */
+extern unsigned kr_port_shown;                            /* so many of them, from the outermost on, can be done without: the
+                                                           * recompiled ones could go on in their place (CAN_SAVE in kr_port.h) */
 extern uint32_t kr_port_outermost, kr_port_stack;         /* the address of the first of them and where the stack was then, */
 extern unsigned kr_port_waits;                            /* and how many of them something has interrupted */
 extern uint32_t kr_port_entry;                            /* one more each time a first one is entered */
@@ -293,6 +295,9 @@ extern uint32_t kr_port_held[4096];                       /* the last such entry
 void kr_port_event(kr_ctx *c, uint32_t entry);
 void kr_port_event_at(kr_ctx *c, uint32_t pc);
 void kr_port_call(kr_ctx *c, uint32_t target);
+void kr_port_call_from(kr_ctx *c, uint32_t target, uint32_t back);
+void kr_port_save_here(kr_ctx *c, uint32_t pc);
+extern void (*kr_port_saver)(kr_ctx *c);                  /* waits for such a place (kr_state_save_soon in kr_state.h) */
 
 /* A routine in C leaves other values than the recompiled one in registers and stack that nobody
  * reads, and two players compare those too. So a port has a number that says which one it is, made

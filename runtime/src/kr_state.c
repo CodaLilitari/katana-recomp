@@ -35,7 +35,8 @@ static unsigned part_count;
 int kr_safe_point_due;
 unsigned kr_safe_point_held;
 unsigned kr_call_depth, kr_call_here = 1;
-unsigned kr_port_depth, kr_port_waits;
+unsigned kr_port_depth, kr_port_waits, kr_port_shown;
+void (*kr_port_saver)(kr_ctx *c);
 uint32_t kr_port_outermost, kr_port_stack;
 static int unwinding;
 static kr_safe_point_fn safe_fn;
@@ -207,7 +208,7 @@ static uint8_t *put_header(uint8_t *at, const char *name, unsigned flags, uint64
 
 size_t kr_state_save(const kr_ctx *c, uint8_t *out, size_t size) {
     size_t need = kr_state_size();
-    if (size < need || kr_port_depth) return 0;
+    if (size < need || !kr_state_can_save()) return 0;
     uint8_t *at = out;
     memcpy(at, "KRSTATE1", 8);
     put32(at + 8, VERSION);
@@ -226,6 +227,13 @@ size_t kr_state_save(const kr_ctx *c, uint8_t *out, size_t size) {
         at += n;
     }
     return (size_t)(at - out);
+}
+
+int kr_state_save_soon(kr_ctx *c, void (*save)(kr_ctx *c)) {
+    int can = kr_state_can_save();
+    kr_port_saver = can ? NULL : save;
+    if (can) save(c);
+    return can;
 }
 
 /* Read one part's header at *at: its name must be want; returns its bytes and size. */

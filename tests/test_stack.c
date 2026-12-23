@@ -28,10 +28,18 @@ void kr_runtime_init(void);
 #define OTHER_ON  0x8C100310u
 #define NATIVE    0x8C100400u               /* a replacement of a library's function that calls one of the game's */
 #define LOOK      0x8C100480u
+#define UNTIL     0x8C1004C0u               /* generated: only waits, for r4 frames, with r5 cycles a turn, all at once if r6 */
+#define UNTIL_TURN 0x8C1004D0u
 #define FINISH    0x8C100500u
+#define TURNS     0x8C100600u               /* a main loop: calls WAITS and then BETWEEN, ROUNDS times. Generated, */
+#define TURNS_TOP  0x8C100610u              /* where a turn begins, */
+#define TURNS_BACK 0x8C100620u              /* and what follows each call */
+#define TURNS_ON   0x8C100630u
+#define C_TURNS   0x8C200500u               /* and in C */
 #define WAITS     0x8C200000u               /* in C */
 #define INSIDE    0x8C200100u               /* in C */
 #define ASKS      0x8C200200u               /* in C: waits with interrupts off */
+#define C_UNTIL   0x8C200400u               /* in C: as UNTIL */
 
 #define FRAMES    0x8C300000u               /* counted by HANDLER */
 #define AWAKE     0x8C300004u               /* OTHER is */
@@ -248,6 +256,102 @@ wait:
     c->pr = c->r[14];
 }
 
+static void until(kr_ctx *c) {
+    uint32_t pc = c->resume;
+    c->resume = 0;
+    if (pc == UNTIL_TURN) goto turn;
+    CHECK(!pc);
+    KR_ENTER(UNTIL);
+turn:
+    if (kr_read32(c, FRAMES) >= c->r[4]) return;
+    if (c->r[6]) KR_IDLE_AT(kr_is_ram(FRAMES), c->r[5], UNTIL_TURN);
+    else KR_POLL_AT(c->r[5], UNTIL_TURN);
+    goto turn;
+}
+
+void f_8c200400(kr_ctx *c) { (void)c; CHECK(0); }
+PORT(8c200400) {
+    ENTER(0x8c200400u);
+    uint32_t frames = c->r[4], cycles = c->r[5], at_once = c->r[6];
+    while (frames_seen() < frames) {
+        if (at_once) IDLE(cycles);
+        else SPEND(cycles);
+    }
+}
+
+/* The main loop has its counter in r8 and where the results go in r9, and what those were on its stack. */
+static void turns(kr_ctx *c) {
+    uint32_t pc = c->resume;
+    c->resume = 0;
+    switch (pc) {
+    case 0: break;
+    case TURNS_TOP: goto top;
+    case TURNS_BACK: goto back;
+    case TURNS_ON: goto on;
+    default: kr_bad_jump(c, TURNS, pc); return;
+    }
+    KR_ENTER(TURNS);
+    c->r[15] -= 12;
+    kr_write32(c, c->r[15], c->pr);
+    kr_write32(c, c->r[15] + 4u, c->r[8]);
+    kr_write32(c, c->r[15] + 8u, c->r[9]);
+    c->r[8] = 0;
+    c->r[9] = RESULTS;
+top:
+    c->r[4] = 1u + c->r[8] % 3u;
+    c->r[5] = c->r[8] * 1001u;
+    c->pr = TURNS_BACK;
+    kr_call(c, WAITS);
+    if (c->resume) return;
+    if (c->pr != TURNS_BACK) { c->resume = c->pr; return; }
+back:
+    kr_write32(c, c->r[9] + 4u * c->r[8], c->r[0]);
+    c->r[4] = 2;
+    c->r[5] = c->r[8];
+    c->pr = TURNS_ON;
+    kr_call(c, BETWEEN);
+    if (c->resume) return;
+    if (c->pr != TURNS_ON) { c->resume = c->pr; return; }
+on:
+    c->r[0] ^= kr_read32(c, c->r[9] + 4u * c->r[8]);
+    kr_write32(c, c->r[9] + 4u * c->r[8], c->r[0]);
+    if (++c->r[8] < ROUNDS) {
+        KR_POLL_AT(30, TURNS_TOP);
+        goto top;
+    }
+    c->pr = kr_read32(c, c->r[15]);
+    c->r[8] = kr_read32(c, c->r[15] + 4u);
+    c->r[9] = kr_read32(c, c->r[15] + 8u);
+    c->r[15] += 12;
+}
+
+/* In C it is not needed at two places in every turn, and says so. */
+void f_8c200500(kr_ctx *c) { (void)c; CHECK(0); }
+PORT(8c200500) {
+    ENTER(0x8c200500u);
+    FRAME(12);
+    uint32_t before[] = {c->pr, c->r[8], c->r[9]};
+    memcpy(kr_port_edit(c->r[15], 12), before, 12);
+    c->r[9] = RESULTS;
+    for (uint32_t i = 0; i < ROUNDS; i++) {
+        if (i) SPEND(30);
+        c->r[8] = i;
+        CAN_SAVE(TURNS_TOP);
+        c->r[4] = 1u + i % 3u;
+        c->r[5] = i * 1001u;
+        c->pr = TURNS_BACK;
+        *EDIT(uint32_t, RESULTS + 4u * i) = c->r[0] = waits(c, 1u + i % 3u, i * 1001u);
+        c->r[4] = 2;
+        c->r[5] = i;
+        CALL_FROM(BETWEEN, TURNS_ON);
+        CHECK(c->pr == TURNS_ON);
+        *EDIT(uint32_t, RESULTS + 4u * i) ^= c->r[0];
+    }
+    c->r[0] = *VIEW(uint32_t, RESULTS + 4u * (ROUNDS - 1u));
+    c->r[8] = before[1];
+    c->r[9] = before[2];
+}
+
 static void native(kr_ctx *c) { c->r[0] = kr_lib_call(c, INSIDE, 3, 7, 0, 0); }
 static void finish(kr_ctx *c) { c->pr = 0; }
 
@@ -274,13 +378,14 @@ static void look(kr_ctx *c) {
 }
 
 const kr_fn_entry kr_fn_table[] = {
-    {HANDLER, handler}, {GAME, game}, {BETWEEN, between}, {NATIVE, native}, {LOOK, look}, {FINISH, finish},
-    {WAITS, port_8c200000}, {INSIDE, port_8c200100}, {ASKS, port_8c200200}
+    {HANDLER, handler}, {GAME, game}, {BETWEEN, between}, {NATIVE, native}, {LOOK, look}, {UNTIL, until},
+    {FINISH, finish}, {TURNS, turns},
+    {WAITS, port_8c200000}, {INSIDE, port_8c200100}, {ASKS, port_8c200200}, {C_UNTIL, port_8c200400}, {C_TURNS, port_8c200500}
 };
 const uint32_t kr_fn_count = sizeof kr_fn_table / sizeof kr_fn_table[0];
 const kr_fn_entry kr_continuation_table[] = {
     {GAME_BACK, game}, {GAME_LOOP, game}, {GAME_WAIT, game}, {BETWEEN_WAIT, between}, {BETWEEN_BACK, between},
-    {OTHER, other}, {OTHER_ON, other}
+    {OTHER, other}, {OTHER_ON, other}, {UNTIL_TURN, until}, {TURNS_TOP, turns}, {TURNS_BACK, turns}, {TURNS_ON, turns}
 };
 const uint32_t kr_continuation_count = sizeof kr_continuation_table / sizeof kr_continuation_table[0];
 
@@ -308,6 +413,12 @@ static void come_out(const kr_ctx *c, outcome *o) {
     o->game = kr_state_hash(c, KR_STATE_GAME);
     memcpy(o->results, VIEW(uint32_t, RESULTS), sizeof o->results);
     o->others = *VIEW(uint32_t, OTHERS);
+}
+
+static void run_turns(kr_ctx *c, uint32_t address, outcome *o) {
+    kr_run(c, address);
+    if (c->pr == FINISH) finish(c);         /* where generated code goes that has been unwound */
+    come_out(c, o);
 }
 
 static struct {
@@ -392,6 +503,36 @@ static void snapshots(kr_ctx *c, void *user) {
           kr_state_hash(c, KR_STATE_HOST) == was.host[was.at]);
 }
 
+/* A snapshot that is wanted from one safe point on: it is made there, or in the C, or as that is entered. */
+static struct { uint8_t *bytes; size_t size; unsigned now, from, at, in_c, on_entry, in_generated, in_other; uint32_t resume; } soon;
+
+static void save_soon(kr_ctx *c) {
+    soon.size = kr_state_size();
+    CHECK(kr_port_depth == kr_port_shown && !kr_port_saver);
+    CHECK((soon.bytes = malloc(soon.size)) && kr_state_save(c, soon.bytes, soon.size) == soon.size);
+    soon.at = soon.now;
+    soon.resume = c->resume;
+    soon.in_c += soon.resume == TURNS_TOP;
+    soon.on_entry += soon.resume == WAITS || soon.resume == INSIDE;
+    soon.in_generated += soon.resume == BETWEEN_WAIT;
+    soon.in_other += soon.resume == OTHER || soon.resume == OTHER_ON;
+}
+static void want_snapshot(kr_ctx *c, void *user) {
+    (void)user;
+    if (++soon.now < soon.from || soon.bytes) return;
+    int can = kr_state_can_save();
+    CHECK(kr_state_save_soon(c, save_soon) == can && (soon.bytes != NULL) == can);
+}
+/* Loads it at the first safe point, or where two routines in C wait. */
+static void load_snapshot(kr_ctx *c, void *user) {
+    unsigned *deep = user;
+    if (soon.bytes && kr_port_depth >= *deep) {
+        CHECK(kr_state_load(c, soon.bytes, soon.size) && c->resume == soon.resume && kr_state_can_save());
+        free(soon.bytes);
+        soon.bytes = NULL;
+    }
+}
+
 static uintptr_t distance(uintptr_t a, uintptr_t b) { return a < b ? b - a : a - b; }
 
 /* ---- the cases ----------------------------------------------------------------------------------------- */
@@ -408,6 +549,22 @@ int main(void) {
     CHECK(start_size == without_stack);     /* builds with and without it can load each other's */
     start = malloc(start_size);
     CHECK(start && kr_state_save(c, start, start_size) == start_size);
+
+    /* A loop that only waits passes all the turns until something is due at once, to the same cycle, another task and all. */
+    for (uint32_t cycles = 1; cycles < 40; cycles += 1u + cycles / 3u) {
+        uint64_t took[4];
+        for (unsigned i = 0; i < 4; i++) {
+            begin(c);
+            c->r[4] = 7;
+            c->r[5] = cycles;
+            c->r[6] = i % 2u;
+            kr_call(c, i < 2 ? UNTIL : C_UNTIL);
+            CHECK(*VIEW(uint32_t, FRAMES) == 7 && *VIEW(uint32_t, OTHERS));
+            took[i] = kr_cycles;
+        }
+        CHECK(took[1] == took[0] && took[2] == took[0] && took[3] == took[0]);
+    }
+    puts("Waiting takes as long at once as turn by turn");
 
     /* What it comes to without safe points, on this stack and on its own */
     outcome plain, o;
@@ -489,6 +646,50 @@ int main(void) {
     CHECK(snapshot.loaded > snapshot.at && snapshot.refused > 20);
     free(snapshot.bytes);
     puts("No snapshot while C waits, and one loaded then leaves it behind");
+
+    /* A main loop in C comes to the same as the generated one. From any safe point on there can be a snapshot soon, and
+     * where that is loaded the generated loop goes on, to the same end. */
+    memset(&was, 0, sizeof was);
+    begin(c);
+    run_turns(c, TURNS, &plain);
+    begin(c);
+    kr_safe_points(only_look, NULL);
+    run_turns(c, C_TURNS, &o);
+    kr_safe_points(NULL, NULL);
+    CHECK(!memcmp(&o, &plain, sizeof o));
+    last = was.seen;
+    unsigned at_once = 0, never = 0;
+    for (unsigned from = 1; from <= 2u * last; from += from < last ? 1u : 5u) {
+        int in_c = from <= last;                /* or the generated loop, whose first call is of C */
+        soon.from = in_c ? from : from - last;
+        soon.now = 0;
+        begin(c);
+        kr_safe_points(want_snapshot, NULL);
+        run_turns(c, in_c ? C_TURNS : TURNS, &o);
+        kr_safe_points(NULL, NULL);
+        kr_port_saver = NULL;
+        CHECK(!memcmp(&o, &plain, sizeof o) && soon.now == last);
+        never += !soon.bytes;
+        if (!soon.bytes) continue;
+        at_once += soon.at == soon.from;
+        for (unsigned deep = 1; deep < 3; deep++) {
+            uint8_t *copy = malloc(soon.size);
+            CHECK(copy);
+            memcpy(copy, soon.bytes, soon.size);
+            begin(c);
+            kr_safe_points(load_snapshot, &deep);
+            run_turns(c, C_TURNS, &o);
+            kr_safe_points(NULL, NULL);
+            CHECK(!soon.bytes);
+            soon.bytes = copy;
+            CHECK(!memcmp(&o, &plain, sizeof o));
+        }
+        free(soon.bytes);
+        soon.bytes = NULL;
+    }
+    printf("Snapshots in a main loop in C: %u between its turns, %u in generated code, %u in another task, %u at the entry of C\n",
+           soon.in_c, soon.in_generated, soon.in_other, soon.on_entry);
+    CHECK(soon.in_c >= 5 && soon.on_entry >= 2 && soon.in_generated >= 10 && soon.in_other >= 2 && at_once >= 10 && never < last / 3u);
 
     /* Nothing goes back into native code that waits for the game. */
     memset(&was, 0, sizeof was);

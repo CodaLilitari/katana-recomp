@@ -40,10 +40,10 @@ static kr_ctx ctx;
 /* ---- save states (docs/state.md) --------------------------------------------------------------
  * KR_STATE_HASHES=FILE   a line at every safe point: its number, the virtual cycle, and two
  *                        fingerprints: of what the game can observe, and of the host's part
- * KR_STATE_SAVE=N:FILE   write a snapshot at safe point N
+ * KR_STATE_SAVE=N:FILE   write a snapshot at safe point N, or as soon as there can be one (kr_state_save_soon)
  * KR_STATE_LOAD=FILE     load one at the first safe point and go on from there
- * KR_STATE_TEST=N:M      save at N, run to M, load, run to M again, and compare every safe
- *                        point's fingerprints between the two passes; then stop
+ * KR_STATE_TEST=N:M      save at N (or as soon as), run to M, load, run to M again, and compare
+ *                        every safe point's fingerprints between the two passes; then stop
  * KR_STATE_STOP=M        stop at safe point M
  * KR_STATE_REWIND=E:B    a rewind checkpoint at every safe point, and at every Eth one reached
  *                        for the first time, back B safe points and on again: each safe
@@ -60,6 +60,7 @@ static struct {
     const char *save_file, *load_file;
     uint8_t *snapshot;               /* KR_STATE_TEST's */
     size_t snapshot_size;
+    uint64_t snapshot_at, snapshot_is[2];   /* the last safe point before it, and its own fingerprints */
     uint64_t (*first)[2];            /* the first pass's fingerprints, from test_from to test_to */
     int pass;                        /* 0 before test_from, then 1, then 2 */
     uint64_t rewind_every, rewind_back;
@@ -95,12 +96,25 @@ static int state_write(kr_ctx *c, const char *path) {
     return ok;
 }
 
-/* Where a snapshot was wanted and there can be none */
-static void state_c_waits(void) {
-    if (!kr_port_depth) return;
-    fprintf(stderr, "katana-recomp: state: no snapshot at safe point %llu: the port's routine at %08X waits there\n",
-            (unsigned long long)state.at, kr_port_outermost);
-    exit(1);
+static void state_save(kr_ctx *c) {
+    if (!state_write(c, state.save_file)) {
+        fprintf(stderr, "katana-recomp: state: could not write %s\n", state.save_file);
+        exit(1);
+    }
+    fprintf(stderr, "katana-recomp: state: saved %s at safe point %llu, cycle %llu (%llu bytes)\n",
+            state.save_file, (unsigned long long)state.at, (unsigned long long)kr_cycles, (unsigned long long)kr_state_size());
+    state.save_file = NULL;
+}
+
+static void state_keep(kr_ctx *c) {
+    state.snapshot_size = kr_state_size();
+    state.snapshot = malloc(state.snapshot_size);
+    if (!state.snapshot || kr_state_save(c, state.snapshot, state.snapshot_size) != state.snapshot_size)
+        state_stop("test: could not make a snapshot", 1);
+    state.snapshot_at = state.at;
+    state.snapshot_is[0] = kr_state_hash(c, KR_STATE_GAME);
+    state.snapshot_is[1] = kr_state_hash(c, KR_STATE_HOST);
+    state.pass = 1;
 }
 
 static int state_read(kr_ctx *c, const char *path) {
@@ -166,33 +180,18 @@ static void state_safe_point(kr_ctx *c, void *user) {
                 (unsigned long long)kr_cycles, (unsigned long long)game, (unsigned long long)host);
         fflush(state.hashes);
     }
-    if (state.save_file && state.at == state.save_at) {
-        state_c_waits();
-        if (!state_write(c, state.save_file)) {
-            fprintf(stderr, "katana-recomp: state: could not write %s\n", state.save_file);
-            exit(1);
-        }
-        fprintf(stderr, "katana-recomp: state: saved %s at safe point %llu, cycle %llu (%llu bytes)\n",
-                state.save_file, (unsigned long long)state.at, (unsigned long long)kr_cycles, (unsigned long long)kr_state_size());
-    }
+    if (state.save_file && state.at >= state.save_at) kr_state_save_soon(c, state_save);
     if (state.test_to) {
-        if (state.pass == 0 && state.at == state.test_from) {
-            state_c_waits();
-            state.snapshot_size = kr_state_size();
-            state.snapshot = malloc(state.snapshot_size);
-            if (!state.snapshot || kr_state_save(c, state.snapshot, state.snapshot_size) != state.snapshot_size)
-                state_stop("test: could not make a snapshot", 1);
-            state.pass = 1;
-        }
-        if (state.pass && state.at >= state.test_from && state.at <= state.test_to) {
+        if (state.pass == 0 && state.at >= state.test_from) kr_state_save_soon(c, state_keep);
+        if (state.at >= state.test_from && state.at <= state.test_to) {
             uint64_t *slot = state.first[state.at - state.test_from];
-            if (state.pass == 1) {
+            if (state.pass <= 1) {
                 slot[0] = game;
                 slot[1] = host;
             } else if (slot[0] != game || slot[1] != host) {
                 char why[160];
                 snprintf(why, sizeof why, "test: safe point %llu differs after loading the snapshot of %llu (%s)",
-                         (unsigned long long)state.at, (unsigned long long)state.test_from,
+                         (unsigned long long)state.at, (unsigned long long)state.snapshot_at,
                          slot[0] != game ? "what the game observes" : "the host's part only");
                 state_stop(why, 1);
             }
@@ -201,14 +200,15 @@ static void state_safe_point(kr_ctx *c, void *user) {
             if (state.pass == 2) {
                 char why[160];
                 snprintf(why, sizeof why, "test: safe points %llu to %llu the same after loading the snapshot of %llu",
-                         (unsigned long long)state.test_from, (unsigned long long)state.test_to,
-                         (unsigned long long)state.test_from);
+                         (unsigned long long)state.snapshot_at, (unsigned long long)state.test_to,
+                         (unsigned long long)state.snapshot_at);
                 state_stop(why, 0);
             }
+            if (!state.pass) state_stop("test: there could not be a snapshot all the while: a routine of the port's waited", 1);
             if (!kr_state_load(c, state.snapshot, state.snapshot_size))
                 state_stop("test: could not load the snapshot", 1);
-            if (state.at != state.test_from || kr_state_hash(c, KR_STATE_GAME) != state.first[0][0] ||
-                    kr_state_hash(c, KR_STATE_HOST) != state.first[0][1])
+            if (state.at != state.snapshot_at || kr_state_hash(c, KR_STATE_GAME) != state.snapshot_is[0] ||
+                    kr_state_hash(c, KR_STATE_HOST) != state.snapshot_is[1])
                 state_stop("test: the loaded state is not the one saved", 1);
             state.pass = 2;
         }
@@ -477,7 +477,7 @@ void kr_trace_hit(uint32_t address, const kr_ctx *c) {
             write_hash(c, watches[i].count);
             if (hash_save_file && watches[i].count == hash_save_at) {
                 kr_ctx seen = *c;
-                kr_port_depth = 0;              /* to look at, not to go on from: the run ends here */
+                kr_port_depth = kr_port_shown = 0;      /* to look at, not to go on from: the run ends here */
                 if (!state_write(&seen, hash_save_file)) state_stop("could not write the watched function's state", 1);
                 state_stop("saved at the watched function", 0);
             }

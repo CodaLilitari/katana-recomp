@@ -275,17 +275,22 @@ def check_states(run, exe, boot, tmp, env):
     for line in first + second:
         if seen.setdefault(line[0], line) != line:
             return f"safe point {line[0]} came out two ways: {seen[line[0]]} and {line}"
-    # Where a routine in C waits as frames go by (the scene's loop written as one) nothing can be saved, and what was
-    # saved elsewhere is loaded over it: the run is then the one it was saved in.
+    # Where a routine in C waits as frames go by (the scene's loop written as one) and does not say where it could be saved,
+    # it is not, and what was saved elsewhere is loaded over it: the run is then the one it was saved in.
     data = (tmp / "states/quick.state").read_bytes()
     status, log, over = play("in-c", staged="8:+F5,9:-F5,14:+F9,15:-F9", AFTERGLOW_IN_C="1")
     if status or [n for n, *_ in over] != [*range(1, 15), *range(21, 40)] or over[14:] != second[11:] or \
-            data != (tmp / "states/quick.state").read_bytes() or \
-            "state: cannot save here states/quick.state at safe point 9" not in log:
+            data != (tmp / "states/quick.state").read_bytes() or "state: saved" in log:
         return f"F5 and F9 while C waits: status {status}, safe points {[n for n, *_ in over]}\n{log}"
-    status, log, _ = play("in-c-save", "--save-state", "10:in-c.state", AFTERGLOW_IN_C="1")
-    if status != 1 or (tmp / "in-c.state").exists() or "no state for in-c.state: a routine of the port's waits there" not in log:
-        return f"--save-state while C waits: status {status}\n{log}"
+    # If it says so, it is saved there, between two safe points, and the generated loop goes on from that.
+    status, log, in_c = play("in-c-save", "--save-state", "10:in-c.state", staged="20:+F5,21:-F5", AFTERGLOW_IN_C="2")
+    if status or [n for n, *_ in in_c] != list(range(1, 40)) or \
+            not all(f"state: saved {text}" in log for text in ("in-c.state at safe point 10", "states/quick.state at safe point 21")):
+        return f"saving while C waits: status {status}, safe points {[n for n, *_ in in_c]}\n{log}"
+    status, log, after = play("after-c", "--load-state", "in-c.state")
+    if status or [n for n, *_ in after] != list(range(10, 40)) or \
+            [cycles for _, cycles, *_ in after[1:]] != [cycles for _, cycles, *_ in in_c[10:]]:
+        return f"--load-state of what C has saved: status {status}, safe points {[n for n, *_ in after]}\n{log}"
     # A run without sound saves two seconds in, and one with sound (to SDL's dummy device) goes on
     # from there: what the first did not mix is mixed at once and not handed over.
     status, log, _ = play("silent", "--save-state", "120:silent.state", "--frames", "121")

@@ -33,7 +33,9 @@ The recompiled routine stays in the build. It is what a check compares with, and
 | `kr_read32(c, address)` and its like | Hardware registers |
 | `ENTER(address)` | At the start of a function that stands for one of the game's routines |
 | `SPEND(cycles)` | Where the game's loop jumps back |
+| `IDLE(cycles)` | The same in a loop that only looks at main memory again until an interrupt changes it: all the turns until then at once |
 | `CALL(address)` | A routine that is not in C. Its arguments go into `c` first. |
+| `CAN_SAVE(address)`, `CALL_FROM(address, after)` | In a routine that runs for a long time: a place where [the game can be saved](#saving-the-game-while-c-runs), and a call during which it can |
 | `FRAME(bytes)` | After `ENTER`: takes as much stack as the original does, where that [matters](#what-the-c-has-to-respect) |
 | `WITH_ROOM(at, bytes) { ... }` | Room on the game's stack, for such a routine to write to: `at` is its address |
 | `UNSET(4, 0.0f)`, `UNSET_ROOM(at, bytes)` | After `ENTER`: a float argument that the game forgets to give, or room on its stack that the original reads though it has not written it, and what the C [takes instead](#what-the-original-leaves-to-chance) |
@@ -49,7 +51,23 @@ The recompiled routine stays in the build. It is what a check compares with, and
 - **Nothing may be kept anywhere but in the game's memory and in local variables.** A `static` variable or allocated memory is not part of a checkpoint, and after a rewind it would hold what has not happened yet.
 - **Only one of the game's tasks can be in C at a time.** If a task in C is interrupted and another one runs, that one is on top of it on the same stack until it gives the CPU back.
 
-A save state is refused while C waits.
+### Saving the game while C runs
+
+A save state is for another process as well, and that one could not go on in the middle of a C function. So there is none while C waits. It is made a moment later: whoever wants one asks for it with `kr_state_save_soon`, and gets it as the next routine in C is entered from recompiled code. There everything is still in the game's registers and memory.
+
+That is not enough for a routine that runs as long as the game does. With the main loop in C there would never be such a moment. So that routine says where it is not needed itself:
+
+```c
+for (;;) {
+    c->r[8] = MATCH_OVER;                           /* as the original has them here */
+    c->r[14] = 0;
+    CAN_SAVE(0x8C05108Eu);
+    CALL_FROM(0x8C02B746u, 0x8C051092u);
+```
+
+At `CAN_SAVE` the C has nothing in its variables that still matters, and has given the registers and the stack what the original has at that address. Whoever loads such a state goes on there **in the original**, which calls all the rest of the port as it always did. `CALL_FROM` says the same of a whole call: for as long as it takes, the return address on the game's stack is the one in the original. A main loop calls its menus that way, and the game can be saved in them.
+
+What has to be there is in the original's code: which registers it still reads after that point, and what it takes from its stack when it returns. `KR_STATE_TEST=N:M` of the [headless runner](state.md#the-headless-runner) shows whether it is right: it saves, plays on, loads that, and compares every frame that both have played. With the main loop of Demolition in C, 4,000 frames of a match came out the same after a load, every register and every word of memory.
 
 **Floats.** Keep the order of the operations. The SH-4 rounds as the game told it to, Demolition's towards zero, and `a * b * c` in another order gives another number. A float becomes a whole number through `kr_ftrc_f`, which has an answer for every float.
 
@@ -150,6 +168,6 @@ Two players compare their whole memory, the dead stack included, so both have to
 
 - [`tests/test_port.c`](../tests/test_port.c), in `tools/test_runtime.py`: time, interrupts at an entry and in a loop, another task in between, calls from C into code that unwinds, room on the stack, the registers it gives back, and the pages that get marked
 - [`tests/test_port.py`](../tests/test_port.py): the tools on a made-up game of five routines assembled in the test. On Linux it also builds that game with a port, which has to pass, and then with seven mistakes that have to be found. Others ask the boot ROM about the drive, wait while frames go by, and leave [something to chance](#what-the-original-leaves-to-chance), and one is made to do what it never does by itself.
-- [`tests/test_stack.c`](../tests/test_stack.c): C that waits while frames go by, one routine in another, with generated code and another task in between, and a run that goes back into all of that again and again
+- [`tests/test_stack.c`](../tests/test_stack.c): C that waits while frames go by, one routine in another, with generated code and another task in between, a run that goes back into all of that again and again, and a main loop in C that is saved in every way it can be, where the generated one goes on to the same end
 - `tools/test_net.c`: agreeing on the port, with a build from before ports on either side
 - `tools/test_play.py`: rollback sessions in which every frame ends in the middle of a routine in C, and with frames that have no safe point

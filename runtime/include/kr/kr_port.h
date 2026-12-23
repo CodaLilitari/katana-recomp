@@ -71,6 +71,17 @@ static inline void kr_port_idle(kr_ctx *c, unsigned cycles) {
 /* Calls a routine of the game by its address, in C or not. Arguments and results are in `c`. */
 #define CALL(address) kr_port_call(c, (address))
 
+/* A snapshot (kr_state.h) is for another process as well, and none could go on in the middle of a C function. So while one
+ * waits there is no snapshot, only at its beginning. For a routine that runs as long as the game does, its main loop say,
+ * that would be never. Such a one can say where it is not needed: where its C variables hold nothing that still matters,
+ * and the game's registers and stack have what the recompiled routine would find there. That one could go on in its place.
+ * CAN_SAVE(0x8c051092): here, and it would go on at that address, where a loop of it begins or a call returns to.
+ * CALL_FROM(address, 0x8c050c78): CALL, and the same for as long as that takes. The second address is the one that
+ * the original calls it from, or rather goes on at afterwards, and is in c->pr from here on, as it is there.
+ * Both only do something if the C that waits further out can be done without too. */
+#define CAN_SAVE(pc) do { if (kr_port_saver) kr_port_save_here(c, (pc)); } while (0)
+#define CALL_FROM(address, pc) kr_port_call_from(c, (address), (pc))
+
 /* FRAME(24) after ENTER takes as much of the game's stack as the game's routine does, until the C function returns. That
  * matters only if something below it is called whose time depends on where its own stack is, as that of a copy does which
  * is faster between two aligned places. The reader prints the number. */
@@ -100,7 +111,7 @@ static inline void kr_port_clear(uint32_t at, uint32_t bytes) { memset(kr_port_e
 
 /* PORT(8c123456) { ... } stands at that address in the game. `c` holds the arguments in r4 to r7 and
  * fr4 to fr11, and takes the result in r0 or fr0: the braces hand them to the C function and back.
- * The registers for products come back as they were: a recompiled caller may count on that, and what
+ * The registers for products and the return address come back as they were: a recompiled caller may count on that, and what
  * the C calls may not know it. */
 #define PORT(address) \
     void f_##address(kr_ctx *c); \
@@ -111,12 +122,14 @@ static inline void kr_port_clear(uint32_t at, uint32_t bytes) { memset(kr_port_e
             f_##address(c); \
             return; \
         } \
-        uint32_t macl = c->macl, mach = c->mach; \
+        uint32_t macl = c->macl, mach = c->mach, pr = c->pr; \
         if (!kr_port_depth++) kr_port_outermost = 0x##address##u, kr_port_stack = c->r[15], kr_port_entry++; \
+        CAN_SAVE(0x##address##u); \
         port_body_##address(c); \
         kr_port_depth--; \
         c->macl = macl; \
         c->mach = mach; \
+        c->pr = pr; \
     } \
     static void port_body_##address(kr_ctx *c)
 

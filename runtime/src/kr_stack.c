@@ -203,7 +203,7 @@ static void run_errand(void (*fn)(void *arg), void *arg) {
 struct kept {
     uint8_t *bytes, *at;
     uint32_t *held;
-    unsigned depth, waits, calls, here;
+    unsigned depth, shown, waits, calls, here;
     uint32_t outermost, stack;
 };
 
@@ -216,7 +216,7 @@ static void *room_for(size_t size) {
 
 static void keep(void *user, uint8_t *out) {
     (void)user;
-    struct kept k = {.at = game_at, .depth = kr_port_depth, .waits = kr_port_waits, .calls = kr_call_depth,
+    struct kept k = {.at = game_at, .depth = kr_port_depth, .shown = kr_port_shown, .waits = kr_port_waits, .calls = kr_call_depth,
                      .here = kr_call_here, .outermost = kr_port_outermost, .stack = kr_port_stack};
     size_t size = (size_t)(top - k.at);
     k.bytes = room_for(size);
@@ -243,6 +243,7 @@ static void back(void *user, const uint8_t *in) {
     memcpy(k.at, k.bytes, (size_t)(top - k.at));
     game_at = k.at;
     kr_port_depth = k.depth;
+    kr_port_shown = k.shown;
     kr_port_waits = k.waits;
     kr_port_outermost = k.outermost;
     kr_port_stack = k.stack;
@@ -265,7 +266,7 @@ static void drop(void *user, const uint8_t *in) {
 }
 
 /* A snapshot can be loaded by another process, where the same functions are at other addresses. So there is none
- * while C waits (kr_state_save), and if C waits where one is loaded, that is left behind. */
+ * while C waits that is still needed (kr_state_save), and if C waits where one is loaded, that is left behind. */
 static size_t no_size(void *user) { (void)user; return 0; }
 static void no_save(void *user, uint8_t *out) { (void)user; (void)out; }
 static int loaded(void *user, const uint8_t *in, size_t size, int apply) {
@@ -274,7 +275,7 @@ static int loaded(void *user, const uint8_t *in, size_t size, int apply) {
     (void)size;
     if (apply && kr_port_depth) {
         begins_again = 1;
-        kr_port_depth = kr_port_waits = 0;
+        kr_port_depth = kr_port_shown = kr_port_waits = 0;
     }
     return 1;
 }

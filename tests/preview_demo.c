@@ -295,13 +295,18 @@ static void read_back(kr_ctx *c, const char *path) {
 static unsigned menu_from, menu_to;
 
 /* The loop as a routine of a port, in C: frames end in the middle of it, and how far it is stands nowhere but on its
- * stack. It writes that down now and then, for a fingerprint. AFTERGLOW_IN_C=1 */
-static void draw_again_in_c(kr_ctx *c) {
+ * stack. It writes that down now and then, for a fingerprint. AFTERGLOW_IN_C=1. With 2 it can be saved: the generated loop
+ * has its count in r8. */
+static void draw_again_in_c(kr_ctx *c, int can_save) {
     kr_port_depth++;
     kr_port_outermost = 0x8C010200u;
     kr_port_stack = c->r[15];
     for (unsigned turn = 1;; turn++) {
         SPEND(1024);
+        if (can_save) {
+            c->r[8] = turn;
+            CAN_SAVE(AGAIN);
+        }
         if (turn % 3256u) continue;
         kr_write32(c, 0x005F8014u, 1);
         kr_write32(c, 0x8C200008u, turn);
@@ -372,7 +377,7 @@ static void start(kr_ctx *c) {
      * pack's image read in the background shows in a later one. Written as generated code
      * is, its count in a register and its poll at the back edge, so that a safe point can
      * be made there and a save state go on from it. */
-    if (getenv("AFTERGLOW_IN_C")) draw_again_in_c(c);
+    if (getenv("AFTERGLOW_IN_C")) draw_again_in_c(c, atoi(getenv("AFTERGLOW_IN_C")) == 2);
     c->r[8] = 1;
     KR_POLL_AT(1024, AGAIN);
 again:
