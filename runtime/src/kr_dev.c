@@ -106,6 +106,7 @@ uint32_t kr_vram64_to_32(uint32_t off);
 #define SB_C2DST 0x005F6808u
 #define SB_LMMODE0 0x005F6884u
 #define SB_LMMODE1 0x005F6888u
+#define SB_SBREV 0x005F689Cu
 #define SB_ISTNRM 0x005F6900u
 #define SB_ISTEXT 0x005F6904u
 #define SB_ISTERR 0x005F6908u
@@ -772,6 +773,9 @@ static void maple_dma(kr_ctx *c) {
 
 static int in_tmu(uint32_t a) { return a >= 0xFFD80000u && a < 0xFFD80030u; }
 
+static uint32_t bus_revision = KR_PRODUCTION_BUS;
+void kr_dev_set_bus_revision(uint32_t revision) { bus_revision = revision; }
+
 /* Returns 1 and sets *v if the read is handled here; 0 falls through to plain storage. */
 int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
     (void)c;
@@ -818,6 +822,9 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
     case PVR_TA_LIST_INIT:
     case PVR_TA_LIST_CONT:                           /* System Architecture p. 366 */
         *v = reg(p) & 0x7FFFFFFFu;                   /* initialisation completes at once */
+        return 1;
+    case SB_SBREV:                                   /* read-only */
+        *v = bus_revision;
         return 1;
     case SB_ISTNRM:
         kr_cycles += 50;

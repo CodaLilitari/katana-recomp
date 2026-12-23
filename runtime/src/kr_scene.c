@@ -178,10 +178,10 @@ static const char *read_regions(kr_recorder *r, const uint8_t *vram, size_t byte
     size_t offset = region_base & 0x00ffffffu;
     unsigned type2 = (param_cfg >> 21) & 1u;
     unsigned slots = 4 + type2;
-    size_t stride = (1 + slots) * 4;
+    size_t stride = (1 + slots) * 4, n = 0;
     int evidence = 0;
     if (offset & 3u) return "region_alignment";
-    for (size_t n = 0; n < MAX_REGIONS; ++n, offset += stride) {
+    for (size_t read = 0; read < MAX_REGIONS; ++read, offset += stride) {
         if (!vram || offset > bytes || bytes - offset < stride) return "region_bounds";
         const uint8_t *row = vram + offset;
         uint32_t h = read_le32(row);
@@ -192,17 +192,22 @@ static const char *read_regions(kr_recorder *r, const uint8_t *vram, size_t byte
         tile->clear_z = !(h & (1u << 30));
         tile->flush = !(h & (1u << 28));
         tile->presort = type2 ? ((h >> 29) & 1u) : (isp_feed & 1u);
+        int last = (h & (1u << 31)) != 0, lists = 0;
         for (unsigned i = 0; i < LISTS; ++i) {
             uint32_t p = i < slots ? read_le32(row + 4 * (1 + i)) : EMPTY_PTR;
             tile->segment[i] = KR_NO_SEGMENT;
             if (!(p & EMPTY_PTR)) {
                 if (p & 3u) return "list_alignment";
-                evidence = 1;
+                lists++;
             }
             r->pointers[n][i] = p;
         }
-        if (h & (1u << 31)) {
-            *count = n + 1;
+        evidence |= lists != 0;
+        /* On the production chip Kamui puts an entry before all others that has no list and leaves the tile on the chip. Nothing
+         * comes of it, and the next entry is that tile's first pass. */
+        if (lists || tile->flush || last) ++n;
+        if (last) {
+            *count = n;
             return evidence ? NULL : "no_evidence";
         }
     }

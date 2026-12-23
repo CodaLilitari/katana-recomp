@@ -20,6 +20,14 @@ A controller is plugged into port B, C or D in any of three ways:
 
 A Maple reset keeps what the front end plugged in. `tests/test_maple.c` (`test_ports`) checks each port's replies, that one port's state never shows on another, that sub-units of a plugged-in port stay silent, and every way of plugging in. [Controller peripheral: condition data](https://dreamcast.wiki/Controller_peripheral)
 
+### The fourth controller
+
+Katana's peripheral library asks port D only if the system bus says that it is revision 2 or newer (`SB_SBREV`, `0x005F689C`; in Demolition the test is in `0x8C0378B8`). Until 23 December 2026 the runtime answered 0 there. So a fourth controller was plugged in and would have replied, but no game ever asked it. Now the register reads `0x0B`, as on the console's last chip ([System Architecture, p. 15](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=15)).
+
+Kamui reads the same register to know which faults of the graphics chip it has to work around. For the last chip it sets `SPAN_SORT_CFG` to `0x101` and begins the region array with an entry that has no lists and leaves its tile on the chip. The [preview](preview.md) and the player leave that entry out. A game keeps some of this in memory, so its fingerprints are other ones than before.
+
+A front end can say something else to a game before the run, with `kr_dev_set_bus_revision`. The player does so in one case, a match of two online, because one of them may have an older build. Three or four players all need a build with the newer answer ([online.md](online.md#how-it-works)).
+
 ## Memory units
 
 A memory unit sits in expansion socket 1 or 2 of a controller and is kept in a file: a 128 KiB image, its 256 blocks of 512 bytes in order. The file is read when the unit is plugged in, and each block goes to it as soon as the game finishes writing that block. A missing file is created, formatted. A file of any other size is left alone, and the socket stays empty. The image is an input like the disc: the same file and the same presses make the same run. If a block cannot be written to the file, that is reported once and the game still sees it written.

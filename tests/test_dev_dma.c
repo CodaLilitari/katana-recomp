@@ -5,6 +5,7 @@
 #include "kr/kr.h"
 #include "kr/kr_maple.h"
 #include "kr/kr_texture.h"
+#include "kr_host.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -214,6 +215,16 @@ static void test_maple_list(kr_ctx *c) {
     remove("dma-unit.bin");
 }
 
+/* The production console's system bus, unless a front end says something else. The game cannot change it. */
+static void test_bus_revision(kr_ctx *c) {
+    assert(kr_read32(c, 0xA05F689Cu) == 0x0Bu);
+    kr_write32(c, 0xA05F689Cu, 1u);
+    assert(kr_read32(c, 0xA05F689Cu) == KR_PRODUCTION_BUS);
+    kr_dev_set_bus_revision(0);
+    assert(kr_read32(c, 0xA05F689Cu) == 0);
+    kr_dev_set_bus_revision(KR_PRODUCTION_BUS);
+}
+
 int main(void) {
     kr_ctx c = {0};
     kr_runtime_init();
@@ -224,6 +235,7 @@ int main(void) {
     test_port_without_dma(&c);
     test_sound_response_line(&c);
     test_maple_list(&c);
+    test_bus_revision(&c);
     puts("Channel-2 DMA, YUV conversion and Maple list tests passed");
     return 0;
 }

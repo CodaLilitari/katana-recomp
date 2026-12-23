@@ -134,6 +134,29 @@ static void multipass(void) {
     kr_recorder_free(r);
 }
 
+/* Kamui puts an entry before all others that has no list and leaves the tile on the chip. The next one is the tile's first pass. */
+static void entry_of_nothing(void) {
+    kr_recorder *r = kr_recorder_create();
+    CHECK(r);
+    kr_scene_begin(r, 0, 0x200000, 0x10013, 0x100102);
+    submit(r, 11);
+    uint8_t row[72];
+    tile(row, 0x1000004c, EMPTY);
+    tile(row + 24, 0x1000004c, 0x2004c0);
+    tile(row + 48, 0xe000004cu, 0x2004c0);
+    for (unsigned i = 0; i < 3; ++i) put(row + 24 * i + 20, EMPTY);
+    const kr_scene *s = kr_scene_select(r, row, sizeof row, 0, TYPE2, 0, 0, NULL);
+    CHECK(s && s->region_count == 2);
+    CHECK(s->regions[0].segment[0] == 0 && !s->regions[0].flush && s->regions[0].clear_z);
+    CHECK(s->regions[1].segment[0] == 0 && s->regions[1].flush && !s->regions[1].clear_z);
+    put(row, 0x0000004c);                       /* One that is written out is a tile with nothing but the background. */
+    s = kr_scene_select(r, row, sizeof row, 0, TYPE2, 0, 0, NULL);
+    CHECK(s && s->region_count == 3 && s->regions[0].flush && s->regions[0].segment[0] == KR_NO_SEGMENT);
+    put(row, 0x1000004c | LAST);                /* and the last entry is never left out */
+    fails(r, row, sizeof row, 0, TYPE2, "no_evidence");
+    kr_recorder_free(r);
+}
+
 static void region_bounds(void) {
     kr_recorder *r = kr_recorder_create();
     CHECK(r);
@@ -481,6 +504,7 @@ static void holds(void) {
 int main(void) {
     double_buffer();
     multipass();
+    entry_of_nothing();
     region_bounds();
     ambiguity();
     reuse();

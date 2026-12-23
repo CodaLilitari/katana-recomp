@@ -50,4 +50,11 @@ void kr_host_watch_vram(uint32_t lo, uint32_t hi);
  * the 32-bit path. Calls frame_read for each named range it touches. */
 void kr_host_vram_read(uint32_t offset, uint32_t size);
 
+/* Which revision of the system bus the game finds (0x005F689C). It is the production console's
+ * unless a front end says something else before the run. Katana's peripheral library asks the
+ * fourth controller only from revision 2 on, and Kamui sees by it which faults of the graphics
+ * chip it has to work around (docs/maple.md#the-fourth-controller). */
+#define KR_PRODUCTION_BUS 0x0Bu
+void kr_dev_set_bus_revision(uint32_t revision);
+
 #endif
