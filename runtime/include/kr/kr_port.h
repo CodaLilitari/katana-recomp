@@ -60,6 +60,13 @@ static inline void kr_port_spend(kr_ctx *c, unsigned cycles, uint32_t entry) {
     kr_cycles += cycles;
     if (kr_cycles >= kr_next_event) kr_port_event(c, entry);
 }
+/* In place of SPEND in a loop that only looks at main memory again until an interrupt changes it: it takes as long as
+ * all the turns until something is due, at once. */
+#define IDLE(cycles) kr_port_idle(c, (cycles))
+static inline void kr_port_idle(kr_ctx *c, unsigned cycles) {
+    if (kr_next_event > kr_cycles) kr_cycles += (kr_next_event - kr_cycles - 1u) / cycles * cycles;
+    kr_port_spend(c, cycles, 0);
+}
 
 /* Calls a routine of the game by its address, in C or not. Arguments and results are in `c`. */
 #define CALL(address) kr_port_call(c, (address))

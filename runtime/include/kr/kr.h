@@ -68,6 +68,10 @@ void kr_event_at(struct kr_ctx *c, uint32_t pc);
 #define KR_CYCLES_PER_CALL 24u
 #define KR_POLL_AT(n, pc) do { kr_cycles += (n); if (kr_cycles >= kr_next_event) { \
     kr_event_at(c, pc); if (c->resume) return; } } while (0)
+/* The back edge of a loop that does nothing but look at main memory again (recomp/sh4/waiting.py): every turn
+ * until something is due finds the same, so all of them go by at once. looks says whether it is main memory. */
+#define KR_IDLE_AT(looks, n, pc) do { if ((looks) && kr_next_event > kr_cycles) { \
+    kr_cycles += (kr_next_event - kr_cycles - 1u) / (n) * (n); } KR_POLL_AT(n, pc); } while (0)
 #define KR_POLL(n) do { kr_cycles += (n); if (kr_cycles >= kr_next_event) { \
     kr_event(c); if (c->resume) return; } } while (0)
 

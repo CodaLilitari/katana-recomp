@@ -32,6 +32,12 @@ Demolition, one player driving in the Desert arena, in the cloud workspace (Xeon
 
 What is left is mostly the game's own code, whose registers live in memory (`kr_ctx`). Keeping them in local variables between calls would be the next big step, and a much bigger one.
 
+## 22 December 2026: loops that only wait
+
+A game waits for the next frame by looking at a counter over and over until an interrupt has changed it. In virtual time that is hundreds of thousands of turns, and each of them was played. Where a loop does nothing but look at main memory ([`waiting.py`](../recomp/sh4/waiting.py) decides that when the code is generated), the clock now goes on to the last turn before something is due at once (`KR_IDLE_AT`). The interrupt comes in the same turn and at the same cycle as before, and everything after it is the same. A routine [in C](port.md) says the same with `IDLE`.
+
+It helps where a game has little to do. **In a match of Demolition it saved nothing that could be measured:** what goes round there is the graphics library, which looks for a free buffer by calling routines, some 12,000 times a frame.
+
 ## A smooth line
 
 Cheaper frames were not the whole of it. On Andrei's PC (i9-12900K, RTX 5070 Ti) a frame played again went from 2.8 to 3.3 ms before to 2.0 to 2.7 ms after, less than the half it was here, and a match with both players steering all the time still stalled for up to 58 ms at 100 to 130 ms each way. Nine frames, the most the window allows, should have taken 25.

@@ -68,6 +68,39 @@ class EntryBlocks(unittest.TestCase):
             self.assertIn("kr_write8(c, c->r[5], (uint8_t)c->r[1]);", source)   # words only
             self.assertIn("kr_write32(c, c->r[15] - 4u, c->r[8]);", source)      # the stack is in main RAM
 
+    def test_a_loop_that_only_waits_passes_its_time_at_once(self):
+        load, load_r1, test, equal = 0x6122, 0x6112, 0x2118, 0x3130     # mov.l @r2,r1; mov.l @r1,r1; tst r1,r1; cmp/eq r3,r1
+        rts, nop, bra = 0x000B, 0x0009, 0xA000
+
+        def back(kind, turns):                                          # bt, bf or bra so many instructions back
+            return (kind | -turns - 2 & (0xFFF if kind == bra else 0xFF))
+        bt, bf = 0x8900, 0x8B00
+
+        def literal(at, *words):                                        # mov.l @(..,pc),r1 at 0x1000, and what it loads
+            code = [0xD100 | (len(words) + 1 - 2) // 2, *words]
+            self.assertEqual(len(code) % 2, 0)
+            return self._source(*code, at & 0xFFFF, at >> 16)
+        for source, looks, cost in (
+                (self._source(load, test, back(bt, 2), rts, nop), "kr_is_ram(c->r[2])", 3),
+                (self._source(0x5123, test, back(bt, 2), rts, nop), "kr_is_ram(c->r[2] + 12u)", 3),
+                (self._source(load, equal, 0x8B01, back(bra, 3), nop, rts, nop), "kr_is_ram(c->r[2])", 5),      # bf: a way out
+                (literal(0x8C001800, load_r1, test, back(bt, 3), rts, nop), "1", 4),
+                (self._source(back(bra, 0), nop), "1", 2)):                                                     # for ever
+            with self.subTest(source=source):
+                self.assertIn(f"KR_IDLE_AT({looks}, {cost}u, 0x00001000u); goto L_00001000;", source)
+                self.assertNotIn("KR_POLL_AT", source)
+        for source in (self._source(0x4110, back(bf, 1), rts, nop),                                             # dt r1
+                       self._source(load, 0x7301, test, back(bt, 3), rts, nop),                                 # add #1,r3
+                       self._source(load, 0x2412, test, back(bt, 3), rts, nop),                                 # mov.l r1,@r4
+                       self._source(0x6126, test, back(bt, 2), rts, nop),                                       # mov.l @r2+,r1
+                       self._source(load, load_r1, test, back(bt, 3), rts, nop),                                # it points elsewhere
+                       self._source(test, 0x8D00 | -3 & 0xFF, load, rts, nop),                                  # bt/s: the load is for the next turn
+                       self._source(0x8900, load, test, back(bt, 2), rts, nop),                                 # bt into the middle
+                       literal(0xA05F6900, load_r1, test, back(bt, 3), rts, nop)):                              # hardware
+            with self.subTest(source=source):
+                self.assertIn("KR_POLL_AT", source)
+                self.assertNotIn("KR_IDLE_AT", source)
+
     def test_reserved_entry_emits_a_trap_instead_of_an_undefined_label(self):
         binary = Binary(b"\x00\x00", 0x1000)
         analysis = discover(binary, [binary.base], scan_pointers=False, scan_gaps=False)
@@ -276,9 +309,9 @@ class BackwardLoopEmit(unittest.TestCase):
     @staticmethod
     def _analysis(opcode):
         base = 0x3200
-        # nop; branch back to base; nop; rts; nop. The first nop after the
+        # add #1,r3; branch back to base; nop; rts; nop. The first nop after the
         # branch is its delay slot where the architecture requires one.
-        binary = Binary(struct.pack("<5H", 0x0009, opcode, 0x0009, 0x000B, 0x0009), base)
+        binary = Binary(struct.pack("<5H", 0x7301, opcode, 0x0009, 0x000B, 0x0009), base)
         instrs = {base + 2 * i for i in range(5)}
         fn = Function(entry=base, origin="entry", instrs=instrs)
         analysis = Analysis(binary=binary, functions={base: fn}, code=set(instrs), data={}, vbr=[])

@@ -12,7 +12,8 @@ has to grow for it.
 
 Control flow:
   * branches inside a function become `goto` to labels; a branch backwards is a loop
-    back edge and passes virtual time (KR_POLL_AT), which is also where interrupts land;
+    back edge and passes virtual time (KR_POLL_AT), which is also where interrupts land.
+    A loop that only waits for one passes all of the time at once (KR_IDLE_AT, waiting.py);
   * delayed branches evaluate their condition or target first, then the delay slot;
   * calls (bsr, jsr, bsrf) set PR and call the target's C function directly when it is
     known, otherwise through `kr_call` and the dispatch table;
@@ -32,6 +33,7 @@ from typing import Iterable
 from .analysis import Analysis, _resolve_reg, written_literals
 from .files import check_outputs
 from .isa import Instr
+from .waiting import only_looks
 
 R = "c->r[{}]".format
 SZ = "(c->fpscr & KR_FPSCR_SZ)"
@@ -196,10 +198,16 @@ class FunctionEmitter:
 
     def _goto(self, target: int, src: int | None = None, slot: bool = True) -> str:
         """Jump to target. A jump back inside the function is a loop back edge: it passes
-        virtual time for the loop's length and is a safe point for interrupts."""
+        virtual time for the loop's length and is a safe point for interrupts. If the loop does
+        nothing but wait for one, the time until something is due passes at once."""
         if target in self.fn.instrs:
             if src is not None and target <= src:
-                return f"KR_POLL_AT({self._loop_cost(target, src, slot)}u, {_u32(target)}); goto L_{target:08x};"
+                cost = self._loop_cost(target, src, slot)
+                places = only_looks(self.b, self.fn.instrs, self.labels, self.mutable, target, src)
+                if places is not None:
+                    looks = " && ".join(f"kr_is_ram({place})" for place in places) or "1"
+                    return f"KR_IDLE_AT({looks}, {cost}u, {_u32(target)}); goto L_{target:08x};"
+                return f"KR_POLL_AT({cost}u, {_u32(target)}); goto L_{target:08x};"
             return f"goto L_{target:08x};"
         if target in self.known:
             return f"{self._callee(target)}(c); return;"
