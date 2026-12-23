@@ -22,6 +22,7 @@ uint32_t *kr_holly_ptr(uint32_t phys) { return &holly[(phys - 0x005F6800u) >> 2]
 uint8_t *kr_vram_ptr(void) { return vram; }
 uint32_t kr_vram64_to_32(uint32_t off) { return off; }
 uint8_t *kr_ram;
+int kr_port_off;
 uint32_t kr_get_sr(const kr_ctx *c) {
     return c->sr | c->t | (c->s << 1) | (c->m << 9) | (c->q << 8);
 }

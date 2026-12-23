@@ -405,6 +405,22 @@ def different(files, without, stack=0):
     return found
 
 
+def pictures(prints, case):
+    """what there is to say of the pictures of two runs, and whether they are the same (KR_PICTURES): what was sent for each, all that
+    holds for it, its palettes, and now and then all textures"""
+    ours, theirs = ([line.split() for line in (prints / f"{case}-{how}-pictures.txt").read_text().splitlines()]
+                    for how in ("play", "original"))
+    text, fine = f"; {len(ours):,} pictures", len(ours) == len(theirs)
+    if not fine:
+        text += f" and not {len(theirs):,}"
+    for column, what in ((2, "what was sent"), (3, "how it looks"), (4, "its palettes"), (5, "the textures"), (6, "why it cannot be drawn")):
+        differ = [x[0] for x, y in zip(ours, theirs) if x[column:column + 1] != y[column:column + 1]]
+        if differ:
+            text += f", {len(differ):,} of them different in {what}, from number {int(differ[0]):,} on"
+            fine = False
+    return text + ", all the same" * fine, fine
+
+
 def check_runs(game, runner, args, cases, flow):
     prints = args.work / "fingerprints"
     prints.mkdir(exist_ok=True)
@@ -427,6 +443,9 @@ def check_runs(game, runner, args, cases, flow):
                 settings["KR_WATCH_HASH_LIKE"] = str(prints / f"{case}-play.txt")
             if stop:
                 settings["KR_WATCH_HASH_SAVE"] = f"{stop}:{state}"
+            elif game.textures:
+                settings.update(KR_PICTURES=str(prints / f"{case}-{how}-pictures.txt"),
+                                KR_PICTURES_TEXTURES="{:x}-{:x}".format(*game.textures))
             logs.append(play(game, runner, args, case, settings)[1])
             lines.append([line.split() for line in file.read_text().splitlines()])
             states.append(state)
@@ -457,7 +476,9 @@ def check_runs(game, runner, args, cases, flow):
             text += f", {late:,} of them at another moment"
         if waits:
             text += f"; C waits at {sum(waits.values()):,} of them ({', '.join(routine for routine, _ in waits.most_common(4))})"
-        return first is None and same_picture, text + ("" if same_picture else "; something else was drawn or saved")
+        said, same_pictures = pictures(prints, case) if game.textures else ("", True)
+        return (first is None and same_picture and same_pictures,
+                text + ("" if same_picture else "; something else was drawn or saved") + said)
 
     fine = True
     for case, (same, text) in side_by_side(one, cases):

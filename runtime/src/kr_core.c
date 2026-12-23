@@ -234,13 +234,29 @@ uint32_t kr_vram64_to_32(uint32_t off) {
     return ((off & 0x007FFFF8u) >> 1) | ((off & 4u) << 20) | (off & 3u);
 }
 
+static void texture_written(uint32_t address, uint32_t count) {
+    uint32_t first = kr_vram64_to_32(address & ~7u), last = kr_vram64_to_32((address + 4u * (count - 1u)) & ~7u);
+    kr_vram_written(first, last - first + 4u);
+    kr_vram_written(first + 0x00400000u, last - first + 4u);
+}
+
 void kr_vram_put(uint32_t address, const uint32_t *words, unsigned count) {
     address &= 0x007FFFFCu;
     if (!count || count > (0x00800000u - address) / 4u) return;
     for (unsigned i = 0; i < count; i++) memcpy(kr_vram + kr_vram64_to_32(address + 4u * i), &words[i], 4);
-    uint32_t first = kr_vram64_to_32(address & ~7u), last = kr_vram64_to_32((address + 4u * (count - 1u)) & ~7u);
-    kr_vram_written(first, last - first + 4u);
-    kr_vram_written(first + 0x00400000u, last - first + 4u);
+    texture_written(address, count);
+}
+
+void kr_vram_move(uint32_t to, uint32_t from, uint32_t bytes) {
+    uint32_t count = bytes / 4u;
+    to &= 0x007FFFFCu;
+    from &= 0x007FFFFCu;
+    if (!count || to == from || count > (0x00800000u - (to > from ? to : from)) / 4u) return;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t at = 4u * (to < from ? i : count - 1u - i);
+        memcpy(kr_vram + kr_vram64_to_32(to + at), kr_vram + kr_vram64_to_32(from + at), 4);
+    }
+    texture_written(to, count);
 }
 
 /* Map an address outside main RAM to backing storage, or NULL. */

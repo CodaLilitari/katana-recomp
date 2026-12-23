@@ -16,6 +16,12 @@ void kr_recorder_free(kr_recorder *r);
 void kr_scene_begin(kr_recorder *r, int continuation, uint32_t ol, uint32_t glob,
                     uint32_t alloc);
 
+/* For native code (kr/kr_picture.h), which has neither object lists nor a region array: the next pass of a picture, or
+ * without a continuation the first one of another, which replaces the one with the same key. Each pass covers the whole
+ * grid, the first of them on cleared depths. kr_scene_select finds it by KR_SCENE_KEY | key in place of a region array. */
+#define KR_SCENE_KEY 0x80000000u
+void kr_scene_pass(kr_recorder *r, int continuation, uint32_t key, unsigned columns, unsigned rows, int presorted);
+
 /* Submit one complete parameter (8 or 16 host words) and its latched list.
  * Pass NULL to invalidate the recording on an interrupted split packet. */
 void kr_scene_submit(kr_recorder *r, const uint32_t *data, unsigned count, unsigned list);

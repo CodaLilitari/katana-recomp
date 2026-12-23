@@ -27,6 +27,9 @@ typedef struct {
     /* The tile accelerator was initialised (TA_LIST_INIT) or continued (TA_LIST_CONT)
      * with these latched TA_OL_BASE, TA_GLOB_TILE_CLIP and TA_ALLOC_CTRL values. */
     void (*ta_begin)(int continuation, uint32_t ol_base, uint32_t glob_tile_clip, uint32_t alloc_ctrl);
+    /* The same for native code's pictures (kr/kr_picture.h), which have no lists in video memory: kr_scene_pass has the
+     * arguments (kr_scene.h). */
+    void (*picture_pass)(int continuation, uint32_t key, unsigned columns, unsigned rows, int presorted);
     /* One complete tile-accelerator parameter: 8 or 16 host words and the latched list
      * (0 opaque ... 4 punch-through). data is NULL when a parameter or list was cut
      * short by a reset. The words are valid only during the call. */
@@ -49,6 +52,12 @@ void kr_host_watch_vram(uint32_t lo, uint32_t hi);
 /* For the runtime's reads: the game reads size bytes of video memory at this offset on
  * the 32-bit path. Calls frame_read for each named range it touches. */
 void kr_host_vram_read(uint32_t offset, uint32_t size);
+
+/* For kr_picture.c: the next pass of a picture, or the first of another; one of the renderer's settings, by its offset
+ * among the PowerVR2's registers, where they are kept; and that the picture whose key is there is drawn now. */
+void kr_dev_picture_pass(int continuation, uint32_t key, unsigned columns, unsigned rows, int presorted);
+void kr_dev_picture_set(uint32_t offset, uint32_t value);
+void kr_dev_render(void);
 
 /* Which revision of the system bus the game finds (0x005F689C). It is the production console's
  * unless a front end says something else before the run. Katana's peripheral library asks the

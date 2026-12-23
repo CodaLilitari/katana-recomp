@@ -50,5 +50,6 @@ int check_may_differ(uint32_t routine, uint32_t address);
  * Nobody reads what is in it, so it can be cleared here for both. */
 void check_before(kr_ctx *c, uint32_t routine);
 void check_after(kr_ctx *c, uint32_t routine);
+extern int kr_capture_no_textures;    /* A game sets this for as long as a texture is another one, as those of a film are. */
 
 #endif

@@ -19,6 +19,7 @@
  */
 #include "kr/kr.h"
 #include "kr/kr_aica.h"
+#include "kr/kr_console.h"
 #include "kr/kr_maple.h"
 #include "kr/kr_state.h"
 #include "kr/kr_texture.h"
@@ -263,9 +264,34 @@ static void sync_sound_irq(void) {
     }
 }
 
+/* What native code is told instead (kr/kr_console.h) */
+int kr_events_off;
+static void (*native)(kr_ctx *c, unsigned what);
+static uint32_t native_stack, to_tell;
+void kr_events_to(void (*routine)(kr_ctx *c, unsigned what), uint32_t stack) {
+    native = routine;
+    native_stack = stack;
+}
+static int is_native(void) { return native && !kr_port_off && !kr_events_off; }
+
+static void tell_native(kr_ctx *c) {
+    kr_ctx before = *c;
+    uint32_t what = to_tell;
+    to_tell = 0;
+    if (native_stack) c->r[15] = native_stack;
+    in_irq++;
+    kr_safe_point_held++;
+    native(c, what);
+    kr_safe_point_held--;
+    in_irq--;
+    *c = before;
+}
+
+enum { GRAPHICS_LEVEL = 6 };                        /* the highest level at which that chip interrupts anybody */
 static void deliver(kr_ctx *c, uint32_t pc) {
     if (in_irq || (c->sr & KR_SR_BL)) return;
     uint32_t imask = (c->sr & KR_SR_IMASK) >> 4;
+    while (to_tell && imask < GRAPHICS_LEVEL) tell_native(c);
     int lvl = holly_level();
     if (lvl && (uint32_t)lvl > imask) {
         take_interrupt(c, lvl == 6 ? 0x320u : lvl == 4 ? 0x360u : 0x3A0u, pc);
@@ -298,13 +324,15 @@ void kr_event_at(kr_ctx *c, uint32_t pc) {
         next_vblank_in += CYCLES_PER_FRAME;
         if (host && host->vblank) kr_on_host_stack(host_vblank, c);     /* host input for this frame, then pacing */
         kr_safe_point_due = 1;                       /* the first chance after this, if wanted */
-        kr_holly_raise(IST_VBLANK_IN);
+        if (is_native()) to_tell |= KR_AT_BLANK;
+        else kr_holly_raise(IST_VBLANK_IN);
         if ((reg(SB_MDEN) & 1u) && (reg(SB_MDTSEL) & 1u)) maple_dma(c);   /* vblank-triggered Maple */
     }
     if (kr_cycles >= next_vblank_out) { next_vblank_out += CYCLES_PER_FRAME; kr_holly_raise(IST_VBLANK_OUT); }
     if (render_done_at && kr_cycles >= render_done_at) {
         render_done_at = 0;
-        kr_holly_raise(IST_RENDER_VIDEO); kr_holly_raise(IST_RENDER_ISP); kr_holly_raise(IST_RENDER_TSP);
+        if (is_native()) to_tell |= KR_PICTURE_DRAWN;
+        else kr_holly_raise(IST_RENDER_VIDEO), kr_holly_raise(IST_RENDER_ISP), kr_holly_raise(IST_RENDER_TSP);
     }
     uint64_t next = next_vblank_in < next_vblank_out ? next_vblank_in : next_vblank_out;
     if (render_done_at && render_done_at < next) next = render_done_at;
@@ -797,6 +825,8 @@ static void maple_dma(kr_ctx *c) {
 
 static int in_tmu(uint32_t a) { return a >= 0xFFD80000u && a < 0xFFD80030u; }
 
+uint32_t kr_clock(void) { return RTC_START + (uint32_t)(kr_cycles / KR_CPU_HZ); }
+
 static uint32_t bus_revision = KR_PRODUCTION_BUS;
 void kr_dev_set_bus_revision(uint32_t revision) { bus_revision = revision; }
 
@@ -824,7 +854,7 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
         return 0;
     }
     if ((size == 2 || size == 4) && (p == RTC_HIGH || p == RTC_LOW)) {
-        uint32_t seconds = RTC_START + (uint32_t)(kr_cycles / KR_CPU_HZ);
+        uint32_t seconds = kr_clock();
         *v = p == RTC_HIGH ? seconds >> 16 : seconds & 0xFFFFu;
         return 1;                                      /* 16-bit registers, zero-extended on 32-bit reads */
     }
@@ -866,6 +896,40 @@ int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v) {
     return 0;
 }
 
+/* Two settings that a renderer keeps for itself, since they are not 0 until somebody says so */
+static void tell_renderers(uint32_t p, uint32_t v) {
+    if (host && host->pvr_write) host->pvr_write(p, v);
+#ifdef KR_TRACE
+    if (kr_capture) kr_capture_write(p, v);
+#endif
+}
+
+void kr_dev_render(void) {
+    COUNT_EVENT(render_requests);
+#ifdef KR_TRACE
+    if (kr_capture) kr_capture_render(render_requests, ta.skip || ta.open);
+#endif
+    if (host && host->render) kr_on_host_stack(host_render, &(int){ta.skip || ta.open});
+    render_done_at = kr_cycles + CYCLES_PER_FRAME / 4;
+    if (render_done_at < kr_next_event) kr_next_event = render_done_at;
+}
+
+/* ---- pictures without the chip (kr_picture.c) -------------------------------------------------------- */
+
+void kr_dev_picture_pass(int continuation, uint32_t key, unsigned columns, unsigned rows, int presorted) {
+    kr_ta_reset();
+#ifdef KR_TRACE
+    if (kr_capture) kr_scene_pass(kr_capture, continuation, key, columns, rows, presorted);
+#endif
+    if (host && host->picture_pass) host->picture_pass(continuation, key, columns, rows, presorted);
+}
+
+void kr_dev_picture_set(uint32_t offset, uint32_t value) {
+    uint32_t p = 0x005F8000u + offset;
+    set_reg(p, value);
+    if (p == 0x005F811Cu || p == 0x005F8080u) tell_renderers(p, value);
+}
+
 /* Returns 1 if the write is fully handled here, 0 to fall through to plain storage. */
 int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
 #ifdef KR_TRACE
@@ -887,10 +951,7 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
     if (p >= 0x00800000u && p < 0x00A00000u &&
         kr_aica_write(p - 0x00800000u, size, v)) return 1;
     if (size != 4) return 0;
-    if (host && host->pvr_write && (p == 0x005F811Cu || p == 0x005F8080u)) host->pvr_write(p, v);
-#ifdef KR_TRACE
-    if (kr_capture && (p == 0x005F811Cu || p == 0x005F8080u)) kr_capture_write(p, v);
-#endif
+    if (p == 0x005F811Cu || p == 0x005F8080u) tell_renderers(p, v);
     switch (p) {
     case TA_YUV_TEX_BASE:
         set_reg(p, v & 0x00FFFFF8u);
@@ -914,13 +975,7 @@ int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v) {
         if ((v & 1u) && (reg(SB_MDEN) & 1u)) maple_dma(c);
         return 1;
     case PVR_STARTRENDER:
-        COUNT_EVENT(render_requests);
-#ifdef KR_TRACE
-        if (kr_capture) kr_capture_render(render_requests, ta.skip || ta.open);
-#endif
-        if (host && host->render) kr_on_host_stack(host_render, &(int){ta.skip || ta.open});
-        render_done_at = kr_cycles + CYCLES_PER_FRAME / 4;
-        if (render_done_at < kr_next_event) kr_next_event = render_done_at;
+        kr_dev_render();
         return 1;
     case PVR_TA_LIST_INIT:
     case PVR_TA_LIST_CONT:
@@ -956,6 +1011,7 @@ void kr_dev_register_state(void) {
     kr_state_block("vblank-in", &next_vblank_in, sizeof next_vblank_in, KR_STATE_GAME);
     kr_state_block("vblank-out", &next_vblank_out, sizeof next_vblank_out, KR_STATE_GAME);
     kr_state_block("render-done", &render_done_at, sizeof render_done_at, KR_STATE_GAME);
+    if (native) kr_state_block("native-events", &to_tell, sizeof to_tell, KR_STATE_GAME);
     kr_state_block("timer-last", &tmu_last, sizeof tmu_last, KR_STATE_GAME);
     kr_state_block("timer-fraction", tmu_frac, sizeof tmu_frac, KR_STATE_GAME);
     kr_state_block("ta", &ta, sizeof ta, KR_STATE_GAME);

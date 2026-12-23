@@ -378,6 +378,10 @@ void kr_gl_ta_begin(int continuation, uint32_t ol_base, uint32_t glob_tile_clip,
     if (g.recorder) kr_scene_begin(g.recorder, continuation, ol_base, glob_tile_clip, alloc_ctrl);
 }
 
+void kr_gl_picture_pass(int continuation, uint32_t key, unsigned columns, unsigned rows, int presorted) {
+    if (g.recorder) kr_scene_pass(g.recorder, continuation, key, columns, rows, presorted);
+}
+
 void kr_gl_ta_parameter(const uint32_t *data, unsigned count, unsigned list) {
     if (g.recorder) kr_scene_submit(g.recorder, data, count, list);
 }

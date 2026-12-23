@@ -28,6 +28,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "check.h"
+#include "kr/kr_console.h"
 #include "kr/kr_port.h"
 #include "kr/kr_state.h"
 
@@ -673,7 +674,23 @@ static void clear_used_stack(uint32_t pointer) {
  * address too (0 is not called), x + y a sum, x = y writes a word, x ? y does y only if x is not 0, and an argument with
  * an f in front is a float. What each comes to is said. */
 static const char *calls;
-static uint32_t frames;
+static uint32_t frames, called_until;               /* frames that have begun, and those whose calls have been made */
+static uint8_t *has_calls;                          /* whether a frame has any, for all up to the last that does */
+static uint32_t last_with_calls;
+static int is_calling;
+
+static void find_calls(void) {
+    for (int turn = 0; turn < 2; turn++) {
+        for (const char *at = calls; at && *at;) {
+            uint32_t when = (uint32_t)strtoul(at, NULL, 10);
+            if (when > last_with_calls) last_with_calls = when;
+            if (has_calls) has_calls[when] = 1;
+            at = strchr(at, ';');
+            if (at) at += strspn(at, "; ");
+        }
+        if (!turn && !(has_calls = calloc(last_with_calls + 1u, 1))) abort();
+    }
+}
 
 /* PORT_CHECK_CALL=@FILE: there can be more of them than a variable of the environment has room for. */
 static const char *contents_of(const char *path) {
@@ -758,17 +775,17 @@ static uint32_t outcome(kr_ctx *c, const char **at) {
     }
     return is;
 }
-static void make_calls(kr_ctx *c) {
+static void make_calls(kr_ctx *c, uint32_t frame) {
     for (const char *at = calls; at && *at;) {
         char *end;
         unsigned long when = strtoul(at, &end, 10);
         const char *next = strchr(at, ';');
-        if (when == frames) {
+        if (when == frame) {
             kr_ctx before = *c;
             at = end;
             c->r[15] -= 64;                         /* The game may have something below its stack pointer. */
             uint32_t is = outcome(c, &at);
-            fprintf(stderr, "port check: frame %u: %.*s: %08x\n", frames, next ? (int)(next - end) : (int)strlen(end), end, is);
+            fprintf(stderr, "port check: frame %u: %.*s: %08x\n", frame, next ? (int)(next - end) : (int)strlen(end), end, is);
             uint32_t sr = kr_get_sr(c);
             *c = before;
             if (kr_get_sr(c) != sr) kr_set_sr(c, kr_get_sr(&before));
@@ -782,8 +799,15 @@ static void make_calls(kr_ctx *c) {
  * which does not come through here. So the headless runner watches it (KR_WATCH), and the linker sends that here first. */
 static void new_frame(kr_ctx *c) {
     frames++;
-    if (calls) make_calls(c);
+    if (!has_calls || where != GAME) return;
+    is_calling = 1;                                 /* and for those that began while something was compared */
+    while (called_until < frames)
+        if (++called_until <= last_with_calls && has_calls[called_until]) make_calls(c, called_until);
+    is_calling = 0;
 }
+/* While something is compared nothing can be called in between, as the C would not know of it. So nothing is compared that may
+ * last until a frame with calls begins, but for what these call themselves. */
+static int is_waited_for(void) { return has_calls && !is_calling && frames < last_with_calls && has_calls[frames + 1u]; }
 void __real_kr_trace_hit(uint32_t address, const kr_ctx *c);
 void __wrap_kr_trace_hit(uint32_t address, kr_ctx *c);
 void __wrap_kr_trace_hit(uint32_t address, kr_ctx *c) {
@@ -821,7 +845,7 @@ void check_enter(kr_ctx *c, check_routine *f) {
         memset(kr_ram_pages, 1, PAGES);
     }
     f->calls++;
-    if (!tidy && where == GAME && f->address == check_frame) new_frame(c);
+    if (!tidy && (where == GAME || where == IN_ORIGINAL) && f->address == check_frame) new_frame(c);
     if (show) {
         char address[16];
         snprintf(address, sizeof address, "%08x", f->address);
@@ -832,7 +856,7 @@ void check_enter(kr_ctx *c, check_routine *f) {
     if (tidy && f->unset && f->ours) f->ours(c);
     else if (where == IN_ORIGINAL || where == IN_EVENT || !f->ours || f->mode == OFF) f->original(c);
     else if (where == IN_OURS || f->mode == PLAY) f->ours(c);
-    else if (is_well_known(f, c->r[5])) f->original(c);
+    else if (is_waited_for() || is_well_known(f, c->r[5])) f->original(c);
     else compare(c, f);
     if (tidy) {
         clear_used_stack(c->r[15]);
@@ -846,6 +870,7 @@ __attribute__((constructor)) static void set_up(void) {
     show = getenv("PORT_CHECK_SHOW");
     calls = getenv("PORT_CHECK_CALL");
     if (calls && *calls == '@') calls = contents_of(calls + 1);
+    if (calls && *calls) find_calls();
     if (!how) return;
     tidy = strcmp(how, "check") != 0;
     if (tidy) watch_frames();
@@ -856,11 +881,14 @@ __attribute__((constructor)) static void set_up(void) {
     before_event = calloc(1, RAM_BYTES);
     if (!twin || !before_event || atexit(report)) exit(1);
     kr_state_block("port-check-frames", &frames, sizeof frames, KR_STATE_REWIND_ONLY);     /* for calls by frame */
+    kr_state_block("port-check-calls", &called_until, sizeof called_until, KR_STATE_REWIND_ONLY);
     for (uint32_t i = 0; i < check_count; i++) {
         char address[16];
         snprintf(address, sizeof address, "%08x", check_table[i].address);
-        if (!check_table[i].ours || (only && *only && !strstr(only, address))) continue;
-        check_table[i].mode = !tidy ? check_table[i].waits ? OFF : CHECK : !strcmp(how, "play") ? PLAY : OFF;
+        if (check_table[i].ours && (!only || !*only || strstr(only, address)))
+            check_table[i].mode = !tidy ? check_table[i].waits ? OFF : CHECK : !strcmp(how, "play") ? PLAY : OFF;
+        /* C only hears of events if all of it plays that is for whole runs. Otherwise they are the original library's. */
+        if (check_table[i].ours && check_table[i].waits && check_table[i].mode != PLAY) kr_events_off = 1;
     }
 }
 

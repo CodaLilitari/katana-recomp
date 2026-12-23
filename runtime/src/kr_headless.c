@@ -746,6 +746,11 @@ int main(int argc, char **argv) {
                         "or KR_PREVIEW_RGB (0 or 1, needs a request)\n");
         return 2;
     }
+    const char *shown = getenv("KR_PICTURES_SHOW");
+    if (!kr_capture_pictures(getenv("KR_PICTURES"), getenv("KR_PICTURES_TEXTURES"), shown ? (uint32_t)strtoul(shown, NULL, 10) : 0)) {
+        fprintf(stderr, "katana-recomp: invalid KR_PICTURES (a file that can be written) or KR_PICTURES_TEXTURES (FROM-TO in video memory)\n");
+        return 2;
+    }
     if (!kr_capture_configure(requests, count, (int)rgb)) {
         fprintf(stderr, "katana-recomp: cannot allocate preview recorder\n");
         return 1;

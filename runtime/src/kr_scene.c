@@ -143,6 +143,44 @@ void kr_scene_begin(kr_recorder *r, int continuation, uint32_t ol, uint32_t glob
     if (ol > (8u << 20)) rec->invalid = "list_bounds";
 }
 
+/* Such a recording has the key where others have the first list's blocks, whether it is sorted where those have the second
+ * list's, and no list that takes any room. */
+void kr_scene_pass(kr_recorder *r, int continuation, uint32_t key, unsigned columns, unsigned rows, int presorted) {
+    if (!r) return;
+    reserve(r, continuation, key);
+    recording *rec = &r->history[0];
+    kr_scene *s = &rec->view;
+    if (rec->invalid || (continuation && !s->segment_count)) return;
+    if (s->segment_count == KR_MAX_SEGMENTS) {
+        rec->invalid = "segment_limit";
+        return;
+    }
+    unsigned index = s->segment_count++;
+    s->segments[index].parameters = rec->buffer->data + rec->count;
+    rec->layouts[index] = (layout){.cols = columns, .rows = rows, .base = {key, presorted != 0}};
+    if (s->width < columns * 32) s->width = columns * 32;
+    if (s->height < rows * 32) s->height = rows * 32;
+}
+
+static int has_key(const recording *rec, uint32_t key) {
+    const layout *l = &rec->layouts[0];
+    return rec->view.segment_count && l->base[0] == key && !(l->step[0] | l->step[1] | l->step[2] | l->step[3] | l->step[4]);
+}
+
+static size_t regions_of_passes(kr_region *regions, const recording *rec) {
+    const kr_scene *s = &rec->view;
+    size_t n = 0;
+    for (unsigned y = 0; y < s->height / 32; ++y)
+        for (unsigned x = 0; x < s->width / 32; ++x)
+            for (unsigned pass = 0; pass < s->segment_count && n < MAX_REGIONS; ++pass) {
+                kr_region *tile = &regions[n++];
+                *tile = (kr_region){.x = x, .y = y, .clear_z = !pass, .flush = pass + 1 == s->segment_count,
+                                    .presort = rec->layouts[pass].base[1]};
+                memset(tile->segment, (int)pass, sizeof tile->segment);
+            }
+    return n;
+}
+
 void kr_scene_submit(kr_recorder *r, const uint32_t *data, unsigned count, unsigned list) {
     if (!r) return;
     recording *rec = &r->history[0];
@@ -249,24 +287,40 @@ static const kr_scene *reject(const char **error, const char *reason) {
     return NULL;
 }
 
+/* The recording that the region array fits, in r->regions as many entries as it has. NULL if there is none, and why. */
+static recording *find_by_regions(kr_recorder *r, size_t count, const char **why) {
+    recording *selected = NULL;
+    *why = "no_match";
+    for (unsigned i = 0; i < HISTORY && r->history[i].view.segment_count; ++i) {
+        recording *rec = &r->history[i];
+        enum fit result = match(r, rec, count, !selected);
+        if (result == DIFFERENT) continue;
+        if (result == AMBIGUOUS || selected) {
+            *why = selected && result != AMBIGUOUS ? "ambiguous_scene" : "ambiguous_segment";
+            return NULL;
+        }
+        selected = rec;
+    }
+    return selected;
+}
+
 const kr_scene *kr_scene_select(kr_recorder *r, const uint8_t *vram, size_t bytes,
                                 uint32_t region_base, uint32_t param_cfg,
                                 uint32_t isp_feed, int incomplete, const char **error) {
     if (!r || !r->history[0].view.segment_count) return reject(error, "no_scene");
     size_t count = 0;
-    const char *bad = read_regions(r, vram, bytes, region_base, param_cfg, isp_feed, &count);
-    if (bad) return reject(error, bad);
-
     recording *selected = NULL;
-    for (unsigned i = 0; i < HISTORY && r->history[i].view.segment_count; ++i) {
-        recording *rec = &r->history[i];
-        enum fit result = match(r, rec, count, !selected);
-        if (result == DIFFERENT) continue;
-        if (result == AMBIGUOUS) return reject(error, "ambiguous_segment");
-        if (selected) return reject(error, "ambiguous_scene");
-        selected = rec;
+    const char *why = "no_match";
+    if (region_base & KR_SCENE_KEY) {
+        for (unsigned i = 0; i < HISTORY && !selected; ++i)
+            if (has_key(&r->history[i], region_base & ~KR_SCENE_KEY)) selected = &r->history[i];
+        if (selected) count = regions_of_passes(r->regions, selected);
+    } else {
+        const char *bad = read_regions(r, vram, bytes, region_base, param_cfg, isp_feed, &count);
+        if (bad) return reject(error, bad);
+        selected = find_by_regions(r, count, &why);
     }
-    if (!selected) return reject(error, "no_match");
+    if (!selected) return reject(error, why);
     /* Taking a preview must not poison a newer submission that can still
      * finish while a different buffer is being rendered. */
     if (incomplete && selected == &r->history[0]) return reject(error, "invalid_parameter");

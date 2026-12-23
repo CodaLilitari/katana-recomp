@@ -8,6 +8,14 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
+**This is the branch `native`: services for a game's libraries in C (Red, 23 December).** `main` can replace a game's own code. Here a port can replace the libraries as well ([port.md](port.md#the-libraries)), and OpenDemolition's branch of the same name does, all 179 routines of them. Paused at Andrei's word on 23 December, in the evening.
+
+- **New services:** voices ([`kr_voice.h`](../runtime/include/kr/kr_voice.h)), films ([films.md](films.md)), pictures ([`kr_picture.h`](../runtime/include/kr/kr_picture.h)), and the console itself, which tells native code of each blank and each finished picture without an interrupt ([`kr_console.h`](../runtime/include/kr/kr_console.h)). What each promises is in its header.
+- **How pictures get to the renderers:** `kr_picture_pass` and `kr_picture_send` fill a scene that is kept by the picture's number and not by an address in video memory (`kr_scene_pass`). `kr_picture_draw` puts what holds for the picture into the registers that the renderers read, and asks for it to be drawn. So both renderers work as before, and there is no region array any more.
+- **`KR_FRAME_CLOCK`** is a clock on which code takes no time, for comparing libraries that take other times. It is for the headless runner so far. A player with it cannot play with one that has the usual clock.
+- **Not tried yet:** the player with any of it (`kr_play.c` and `kr_gl.c` have the new hook, and compile), rewinding with pictures under way, Windows, macOS.
+- **Without tests of their own:** `kr_picture.c`, the events in `kr_dev.c`, the scenes by number in `kr_scene.c`, `kr_vram_move`, and `KR_PICTURES`. So far only OpenDemolition's runs show that they are right. Tests for them come before any of this goes to `main`.
+
 **Three and four players (Red, 23 December).** Demolition's matches for up to four never worked here, with one screen or online, because of three things that only show with more than two:
 
 - **No game ever asked for the fourth controller.** The system bus said that it was revision 0, and there Katana's peripheral library leaves port D out. It says `0x0B` now ([maple.md](maple.md#the-fourth-controller)). Kamui reads the same register and sets up its rendering a little differently, so **every game gets other fingerprints**. References have to be made anew, OpenDemolition's are, and OpenMKGold's will be other ones as soon as it takes this version.

@@ -190,6 +190,8 @@ void kr_ram_written(uint32_t offset, size_t bytes);
 void kr_vram_written(uint32_t offset, size_t bytes);
 /* For native code: writes whole words into a texture. Its address is one on the 64-bit path, as textures' are. */
 void kr_vram_put(uint32_t address, const uint32_t *words, unsigned count);
+/* and moves one to another place, which may overlap the old one */
+void kr_vram_move(uint32_t to, uint32_t from, uint32_t bytes);
 void kr_sound_ram_written(uint32_t offset, size_t bytes);
 
 uint8_t  kr_read8_slow(kr_ctx *c, uint32_t a);

@@ -56,6 +56,8 @@ class Game:
     library_memory: tuple[tuple[int, int], ...] = ()    # main memory that only the libraries know: `runs` leaves it out, and the devices
     library_memory_while: tuple[tuple[int, int, int], ...] = ()     # (word, from, to): the same as long as that word is not 0, for
                                                     # what the game gives to one of them for a while
+    textures: tuple[int, int] | None = None         # (from, to): where in video memory (64-bit path) the game has them, if the library
+                                                    # that draws is in C: then `runs` looks at every picture as well
     checker: str | None = None                      # C file with what the checker has to know about the game
     cases: Callable[[], dict] = dict                # {name: (cycles, {variable: value})}, the runs a check plays
     frame: int = 0                                  # a routine the game enters about once a frame, for `runs`

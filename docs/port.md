@@ -178,7 +178,7 @@ This goes further than one would think. In OpenDemolition a script of a page has
 
 ## The libraries
 
-A game calls some hundred routines of the libraries that it was linked with, and those are the console: they wait for its devices, and most of their time goes by in that. Once the game itself is C, they are what is left between it and a program that needs no recompiler. A port replaces them the same way, with `PORT` at their addresses, but the C does what a routine was *for*, with [Katana's services](architecture.md): it reads the disc image ([`kr_disc.h`](../runtime/include/kr/kr_disc.h), [`kr_files.h`](files.md)), looks at what the controllers do, starts [voices](aica.md#voices-for-native-code), shows [films](films.md). The original's insides, with a drive to ask and a sound chip to tell, are gone, so a routine by itself often has nothing left to compare. What still has to be the same is the game: at every frame, all of its memory.
+A game calls some hundred routines of the libraries that it was linked with, and those are the console: they wait for its devices, and most of their time goes by in that. Once the game itself is C, they are what is left between it and a program that needs no recompiler. A port replaces them the same way, with `PORT` at their addresses, but the C does what a routine was *for*, with [Katana's services](architecture.md): it reads the disc image ([`kr_disc.h`](../runtime/include/kr/kr_disc.h), [`kr_files.h`](files.md)), looks at what the controllers do, starts [voices](aica.md#voices-for-native-code), shows [films](films.md), sends [pictures](../runtime/include/kr/kr_picture.h), and hears of [each vertical blank](../runtime/include/kr/kr_console.h) without an interrupt. The original's insides, with a drive to ask and a sound chip to tell, are gone, so a routine by itself often has nothing left to compare. What still has to be the same is the game: at every frame, all of its memory.
 
 **The list.** `library` in the game's script names a table with the columns `address`, `how` and `name`. With `call` a routine is compared call by call like the game's own, which goes for a copy, a logarithm or the heap. With `run` only whole runs can tell. `table` takes both along, and says how many of them are in C.
 
@@ -192,7 +192,9 @@ A game calls some hundred routines of the libraries that it was linked with, and
 
 A build with that clock is another machine: it cannot play online with one that has the usual clock, nor load its save states.
 
-Demolition's are done in this order, each compared before the next: the C library and the heap, files, memory units, controllers, sound, films. Its pictures and the console's own system are left.
+**Pictures.** What a graphics library puts into video memory for the chip is its own business, and a C one leaves most of it out. So its pictures are compared as they are when they are asked for: what was sent, what holds for the whole picture, the palettes, and now and then all textures. With `textures` in the script, which says where in video memory those are, `runs` does that for every picture of a run ([`KR_PICTURES`](headless.md#repeat-a-guest-time-checkpoint)). They need not be asked for at the same moment, only in the same order. If a texture is another one by design, as a film's is that another decoder made, the script's `checker` sets `kr_capture_no_textures` for as long as that goes on, and clears the texture in both runs afterwards.
+
+Demolition's are done in this order, each compared before the next: the C library and the heap, files, memory units, controllers, sound, films, and last its pictures and the console's own system.
 
 ## Online play
 

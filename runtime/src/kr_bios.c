@@ -11,7 +11,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
-#include "kr/kr.h"
+#include "kr/kr_console.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,13 +89,15 @@ static void flashrom(kr_ctx *c) {
     c->r[0] = (uint32_t)-1;
 }
 
+_Noreturn void kr_leave(void) {
+    fprintf(stderr, "katana-recomp: the program asked to return to the system menu or reset\n");
+    if (getenv("KR_ABORT_ON_MENU")) abort();           /* request a headless trace for diagnosis */
+    exit(0);
+}
+
 static void system_call(kr_ctx *c) {
     log_call("system", c);
-    if (c->r[4] == 1 || c->r[4] == (uint32_t)-1 || c->r[4] == (uint32_t)-3) {
-        fprintf(stderr, "katana-recomp: the program asked to return to the system menu or reset\n");
-        if (getenv("KR_ABORT_ON_MENU")) abort();       /* request a headless trace for diagnosis */
-        exit(0);
-    }
+    if (c->r[4] == 1 || c->r[4] == (uint32_t)-1 || c->r[4] == (uint32_t)-3) kr_leave();
     c->r[0] = 0;
 }
 

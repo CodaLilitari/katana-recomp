@@ -36,6 +36,7 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale);
 
 /* Tile-accelerator input, forwarded from the runtime's host hooks. */
 void kr_gl_ta_begin(int continuation, uint32_t ol_base, uint32_t glob_tile_clip, uint32_t alloc_ctrl);
+void kr_gl_picture_pass(int continuation, uint32_t key, unsigned columns, unsigned rows, int presorted);
 void kr_gl_ta_parameter(const uint32_t *data, unsigned count, unsigned list);
 void kr_gl_pvr_write(uint32_t address, uint32_t value);
 
