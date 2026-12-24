@@ -8,6 +8,10 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
+**The branch [`native`](https://github.com/CodaLilitari/katana-recomp/tree/native) has what a port needs to replace a game's libraries as well (Red, 23 December):** voices, films, pictures and the console's own events for native code, and a clock that goes by frames to compare whole runs by. OpenDemolition's branch of the same name uses all of it. [Its handoff](https://github.com/CodaLilitari/katana-recomp/blob/native/docs/handoff.md) says what is there and what is not tried yet.
+
+**`check` missed most frames once a main loop was in C**, so the calls of `PORT_CHECK_CALL` came at the wrong moments, on objects that were not there. That looked like a crash and a million differences in OpenDemolition's port and was neither. It counts every frame now (f638637). Results of runs with such calls from before that say nothing.
+
 **Three and four players (Red, 23 December).** Demolition's matches for up to four never worked here, with one screen or online, because of three things that only show with more than two:
 
 - **No game ever asked for the fourth controller.** The system bus said that it was revision 0, and there Katana's peripheral library leaves port D out. It says `0x0B` now ([maple.md](maple.md#the-fourth-controller)). Kamui reads the same register and sets up its rendering a little differently, so **every game gets other fingerprints**. References have to be made anew, OpenDemolition's are, and OpenMKGold's will be other ones as soon as it takes this version.
