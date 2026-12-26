@@ -1,7 +1,7 @@
 """The port tools (tools/port) on a made-up game: a few SH-4 routines assembled here. Run: python -m unittest discover tests"""
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import dataclasses
 import gzip
 import hashlib
@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
@@ -196,6 +197,49 @@ class MadeUpGame(unittest.TestCase):
     def text(self, routine):
         p = self.program()
         return read.Reader(p, flow.Flow(p, self.cache)).lift(routine)
+
+
+class TestUnits(MadeUpGame):
+    def compare(self, original, ours):
+        options = argparse.Namespace(only="8c010000")
+        out = io.StringIO()
+        with mock.patch.object(check, "play", side_effect=[original, ours]) as run, redirect_stdout(out):
+            fine = check.check_units(self.game, "runner", options, ["save"])
+        self.assertEqual(run.call_args_list, [
+            mock.call(self.game, "runner", options, "save", {"PORT_CHECK": how, "PORT_CHECK_ONLY": options.only}, units=True)
+            for how in ("original", "play")])
+        return fine, out.getvalue()
+
+    def test_saved_and_declined(self):
+        self.assertEqual(self.compare({"a": b"one", "b": b"two"}, {"b": b"two", "a": b"one"}),
+                         (True, "save: 2 files, 6 bytes, all the same\n"))
+        self.assertEqual(self.compare({"a": b"x"}, {"a": b"x"}), (True, "save: 1 file, 1 byte, all the same\n"))
+        self.assertEqual(self.compare({}, {}), (True, "save: neither left a file\n"))
+
+    def test_missing_extra_short_or_changed(self):
+        fine, text = self.compare({"a": b"", "b": b"abc", "c": b"abc"}, {"b": b"ab", "c": b"axc", "d": b""})
+        self.assertFalse(fine)
+        for detail in ("a missing in C", "b differs at offset 0x2", "c differs at offset 0x1", "d only in C"):
+            self.assertIn(detail, text)
+
+    def test_rejects_runs_without_units(self):
+        for more in ([], ["--cases", "short"]):
+            with self.assertRaises(SystemExit) as error, redirect_stderr(io.StringIO()):
+                self.run_tool("units", self.boot, self.folder, "--work", self.cache, *more)
+            self.assertEqual(error.exception.code, 2)
+
+
+class TestPlayerClock(unittest.TestCase):
+    def test_only_wait_addresses_matter(self):
+        import play
+        with tempfile.TemporaryDirectory() as tmp:
+            one, two = Path(tmp) / "one", Path(tmp) / "two"
+            one.write_text("1234 5678  # a comment\n1234\n", encoding="utf-8")
+            two.write_bytes(b"# a different comment\r\n00005678\r\n00001234\r\n")
+            self.assertEqual(play.wait_revision([one]), play.wait_revision([two, one]))
+            self.assertEqual(play.wait_revision([one]), play.wait_revision([two]))
+            two.write_text("1234\n", encoding="utf-8")
+            self.assertNotEqual(play.wait_revision([one]), play.wait_revision([two]))
 
 
 class TestProgram(MadeUpGame):

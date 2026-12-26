@@ -44,6 +44,12 @@ const struct kr_film_picture *kr_film_next(kr_film *film);
 /* The next samples, `count` for each channel; returns how many there were. A film with one channel gives the same twice. */
 unsigned kr_film_sound(kr_film *film, int16_t *left, int16_t *right, unsigned count);
 
+/* For a caller that can rewind. Keep the two positions in the game's state, starting at zero.
+ * A picture stays good until the next film operation. Each stream continues from the last
+ * position asked for in that stream. The read callback must be able to read the file again. */
+const struct kr_film_picture *kr_film_picture_at(kr_film *film, uint32_t number);
+unsigned kr_film_sound_at(kr_film *film, uint32_t sample, int16_t *left, int16_t *right, unsigned count);
+
 #ifdef __cplusplus
 }
 #endif

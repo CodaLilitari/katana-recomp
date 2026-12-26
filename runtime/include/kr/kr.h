@@ -68,7 +68,9 @@ void kr_event_at(struct kr_ctx *c, uint32_t pc);
 #define KR_CYCLES_PER_CALL 24u
 /* A clock that goes by frames: built with -DKR_FRAME_CLOCK, code takes no time at all, and time goes by only while it waits. */
 #ifdef KR_FRAME_CLOCK
+#ifndef KR_PATIENCE
 #define KR_PATIENCE (KR_CPU_HZ / 2u)
+#endif
 extern uint64_t kr_spent;                                    /* what the code would have taken since time last went by */
 void kr_impatient(struct kr_ctx *c, unsigned n, uint32_t pc);
 #define KR_SPEND_AT(n, pc) do { if ((kr_spent += (n)) > KR_PATIENCE) kr_impatient(c, (n), (pc)); } while (0)

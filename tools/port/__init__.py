@@ -9,6 +9,7 @@ A game's repository has a small script that describes the game to these tools an
     map BOOT                    write the list of the game's routines: addresses, sizes and names
     check BOOT DISC --work D    run the game with every C routine checked against the original, call by call
     runs BOOT DISC --work D     play each run with the C and without, and compare every frame
+    units BOOT DISC --work D    compare the files left by the two runs on their memory units
     rewind BOOT DISC --work D   play each run with the C, going back and on again all the time, as online play does
 
 BOOT is the game's boot executable and DISC its disc. The tools only read them. What they make from the game's code goes
@@ -26,7 +27,7 @@ import sys
 
 KATANA = Path(__file__).resolve().parents[2]
 COMMANDS = {"table": "table", "coverage": "table", "map": "table", "read": "read", "list": "read", "check": "check",
-            "runs": "check", "rewind": "check"}
+            "runs": "check", "units": "check", "rewind": "check"}
 
 
 @dataclasses.dataclass(frozen=True)

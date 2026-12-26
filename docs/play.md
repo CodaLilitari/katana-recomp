@@ -20,6 +20,8 @@ PATH_TO/kr_play ../dc-work/boot/1ST_READ.BIN --disc ../dc-work/tracks
 - **Windows from Linux:** `--cc x86_64-w64-mingw32-gcc --sdl DIR` with the unpacked `mingw` archive cross-compiles the same program.
 - The build is optimised (`-O2`) and has no tracing. On two cores Demolition's 30 MB of generated C takes a little over a minute.
 
+For a port on the [frame clock](port.md), pass `--define KR_FRAME_CLOCK` and the game's list of waiting loops with `--waits PATH`. The latter can be repeated. Use the same `KR_PATIENCE` as the port checks. A change to the clock, its limit or the set of waiting addresses changes the player's online identity. Comments, line endings and the order of the addresses do not affect it.
+
 `--scale N` multiplies the internal resolution (default 2, so 1280 × 960 for a 640 × 480 game). `--msaa 0|2|4|8` enables multisample anti-aliasing on an offscreen renderbuffer resolved cleanly to the frame texture (default 0, off). `--wide` widens the horizontal render frustum to 16:9 (854 × 480 times `--scale`, i.e. 1708 × 960 at scale 2) around the centred 4:3 coordinate space so 3D scenes fill widescreen while 2D HUD and menus remain unstretched; neither option affects game state, save states or online hashes. `--fullscreen` starts full screen. `--no-port` runs the recompiled routines where the game has [its own code in C](port.md).
 
 | Input | Controller |

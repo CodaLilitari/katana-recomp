@@ -20,6 +20,7 @@ warn about, and a warning should stop a developer, not a player.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -73,6 +74,13 @@ def c_string(text):
     return '"' + "".join(out) + '"'
 
 
+def wait_revision(paths):
+    """Only the set of loop addresses matters for matching the frame clock online."""
+    from recompile import read_waits
+    words = "".join(f"{pc:08x}\n" for pc in sorted(read_waits(paths)))
+    return hashlib.sha256(words.encode("ascii")).hexdigest()[:16]
+
+
 def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     windows = os.name == "nt" or "mingw" in cc.name.lower()
     cflags, libs, dll = sdl_flags(args, windows)
@@ -86,12 +94,16 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
            "--out", gen, "--base", hex(args.base), "--per-file", str(args.per_file)]
     for table in args.overrides:
         cmd.extend(["--overrides", table])
+    for waits in args.waits:
+        cmd.extend(["--waits", waits])
     run(cmd, 90)
 
     # The same floating-point and aliasing rules as the headless build, without tracing.
     flags = ["-std=c11", args.opt, "-ffp-contract=off", "-fno-strict-aliasing",
              "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src", "-I", ROOT / "runtime/play",
              "-I", gen, *cflags, *CHD_FLAGS, *(f"-D{define}" for define in args.define)]
+    if args.waits:
+        flags.append(f"-DKR_WAIT_REVISION=0x{wait_revision(args.waits)}ULL")
     flags.append("-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE")
     # The program's name and the disc it plays, for its window and its messages.
     names = work / "play_names.c"
@@ -147,6 +159,8 @@ def main(argv=None):
     parser.add_argument("--per-file", type=positive, default=300, help="functions per generated C file")
     parser.add_argument("--overrides", type=input_file, action="append", default=[],
                         help="native replacement CSV for recompile.py (repeatable)")
+    parser.add_argument("--waits", type=input_file, action="append", default=[],
+                        help="loop addresses for recompile.py with --define KR_FRAME_CLOCK (repeatable)")
     parser.add_argument("--native", type=input_file, action="append", default=[], metavar="FILE.c",
                         help="a game's own C file of native replacements, compiled with the runtime (repeatable)")
     parser.add_argument("--sdl", type=Path,

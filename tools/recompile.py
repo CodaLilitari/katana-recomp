@@ -23,6 +23,15 @@ from recomp.sh4.files import read_image  # noqa: E402
 from recomp.sh4.emit import emit_all  # noqa: E402
 
 
+def read_waits(paths):
+    """The player and the recompiler must agree even if the list has comments or repeated addresses."""
+    waits = set()
+    for name in paths:
+        with open(name, encoding="utf-8") as f:
+            waits.update(int(word, 16) for line in f for word in line.split("#")[0].split())
+    return waits
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("binary")
@@ -50,11 +59,8 @@ def main() -> int:
                 address = int(row["address"], 16)
                 if overrides.setdefault(address, row["function"]) != row["function"]:
                     p.error(f"{address:08x} is given two replacements")
-    waits = set()
-    for name in args.waits:
-        with open(name, encoding="utf-8") as f:
-            waits.update(int(word, 16) for line in f for word in line.split("#")[0].split())
     try:
+        waits = read_waits(args.waits)
         paths = emit_all(an, args.out, overrides, per_file=args.per_file,
                          protected_inputs=(args.binary, *args.overrides, *args.waits), waits=waits)
     except (OSError, ValueError) as exc:

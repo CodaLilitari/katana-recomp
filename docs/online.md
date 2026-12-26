@@ -18,7 +18,9 @@ Two to four players, each on their own machine, play a game's multiplayer modes 
 
 **Three or four** come one after the other. Whoever is early gets no WELCOME yet but WAITING, once a second, and the window says for how many it waits. Someone who leaves again makes room for another. The game begins for all when the last one is in.
 
-**What the runtime does** has a number as well, `KR_NET_MACHINE`, which goes up with every change of it that a game can see. HELLO and WELCOME end with it. With three or four players everyone needs the same one, and a guest whose build has another or none is refused. Two players can still have builds of different age: whoever has the newer one does as the older one did. There has been one such change, on 23 December 2026, which gave games [the fourth controller](maple.md#the-fourth-controller).
+**What the runtime does** has a number as well, `KR_NET_MACHINE`. HELLO and WELCOME end with it. With three or four players everyone needs the same one. Two players on the instruction clock can use versions 1 and 2 together. The newer one can do as the older one did, before [the fourth controller](maple.md#the-fourth-controller).
+
+The frame clock uses number 3. A player cannot switch clocks during the handshake. [`code_identity`](../runtime/play/kr_play.c) also includes a tag for that clock, its patience limit and a revision of the waiting loops. Even a host from before that change can refuse a different clock on the identity alone, including in a two-player game.
 
 **Optional resources.** An enhanced game can call `kr_overlay_register_net_features` at startup with a rules revision and a local probe. Each bit should describe a single verified resource version. Resource presence must stay out of the build identity so players with different installs can play together. Before polling, the player calls `kr_net_offer` with the probe result. Byte 7 of KRNP HELLO carries a guest's offer. Once the last player is in, the host works out what everybody has and returns that in byte 7 of every WELCOME, including retries. The guest rejects unsupported bits. `kr_overlay_net_features()` returns the same mask during simulation and rollback. A missing probe and classic mode select zero. The relay forwards the existing packets unchanged.
 
@@ -56,6 +58,12 @@ Lockstep makes every frame wait for the latest reading: on a line slower than th
 - **Trying it on paper.** [`tools/model_rollback.py`](../tools/model_rollback.py) plays two machines by these rules on a made-up clock. Give it a line, a delay and what a frame costs, and it says how smooth the match would be; [speed.md](speed.md#a-smooth-line) has what it found.
 
 When it ends, a run says how many rollbacks it made, how many frames it played again (and at most at once), how many frames waited for the others, what a checkpoint, a rewind and a frame played again took on average, and the longest stall while a machine caught up. How many pictures came late is in the line that [every run](play.md#how-a-run-went) has. Many of them by more than half a frame, in a match that is not loading, is a picture that hesitates: raise the host's `--input-delay`, which takes a frame off every rollback for each frame of delay.
+
+### Captures during rollback
+
+`--shot N=FILE.ppm` counts render requests. A request can update part of a buffer that an earlier request started. Discarding a prediction drops any unsaved image made by the discarded requests. While a capture is outstanding, the player also draws the preceding requests when replaying, so the untouched part of the buffer belongs to the corrected game. After the last image is final, replay goes back to doing only the work the game can observe.
+
+For a timing measurement leave out both `--shot` and `KR_STATE_HASHES`. Rebuilding captures costs GPU time. The player flushes the state file at each confirmed safe point, so a disk stall can delay the next frame. Use the same controller input in a separate run to compare state and images.
 
 ## Is this PC quick enough?
 

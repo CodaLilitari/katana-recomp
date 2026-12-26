@@ -98,6 +98,7 @@ They are in [`tools/port`](../tools/port). A game has a small script that descri
 | `coverage` | How much of the game is C |
 | `check BOOT DISC --work D` | Compares every routine in C with the original, call by call |
 | `runs BOOT DISC --work D` | Plays each run with the C and without, and compares every frame |
+| `units BOOT DISC --work D` | Compares the files that the two runs leave on their memory units |
 | `rewind BOOT DISC --work D` | Plays each run with the C, and once more going back eight frames at every ninth and on again |
 
 If a table of the game's native code already replaces a routine, the port cannot have it. There is one exception. OpenDemolition's Online menu stands in front of the game's main menu, adds a line and calls the original for the rest. That original can be in C as well: the script names it under `behind`, the native code calls `port_8c069020`, and the port's table leaves it out. `check` compares it like all others.
@@ -140,6 +141,8 @@ What each run came to is kept in the work folder, for as long as the program sta
 If a frame ends while a routine in C waits, the original has in registers and on its stack what the C has in local variables. So both leave out the registers then, and the stack from where that routine was entered. `runs` says at how many frames that was so, and in which routines. This is also how the ones are compared that go on for many frames or never return, like a menu or the main loop. `check` cannot: a call has to end before it can be compared. The game's script names them under `waits`, `check` plays the original, and compares what that calls. Nor can it compare a call during which another of the game's tasks gets the CPU, as one of Demolition's does while a film plays or a memory unit is written. It counts those separately, as left to `runs`.
 
 What the runs are is up to the game's script (`cases`): for each its length in cycles and the headless runner's variables, mostly what is on the controllers. `KR_MAPLE_MEMORY` is not a folder there. An empty word stands for new memory units, and the name of another run for what that one leaves on its own, so one run can load what another has saved. A pair of that name and a function changes it first: the function gets `{file: bytes}` and gives back what the run shall find, such as a damaged save, a unit without room, or two of them. What is on them in the end has to be the same too.
+
+Use `units` when a replacement saves in fewer frames. It selects just the runs with `KR_MAPLE_MEMORY`, or accepts a list of those runs with `--cases`. Each side gets a private directory with the same initial files, using the original to prepare any earlier save. The check compares filenames and every final byte. It reports missing files, extra files and the first differing offset in each changed file. If both leave no file it says so. This check says nothing about intermediate frames. The ordinary `runs` comparison still includes those frames.
 
 Both of these runs clear the stack a routine has used when it returns. What the C leaves there is not what the recompiled routine leaves, and a later routine can bring it back to light: a name in a buffer of 32 bytes has something behind its end that nobody ever set or reads.
 
@@ -188,7 +191,7 @@ A game calls some hundred routines of the libraries that it was linked with, and
 
 - A loop that looks at memory until an interrupt changes it says `IDLE` in C, as before, and the recompiler finds it by itself in the rest.
 - One that asks a routine again and again says `WAIT` in place of `SPEND`. For generated code a list of their addresses does the same (`waiting_loops` in the script, `recompile.py --waits`).
-- A loop that nobody has named would go round for ever at one moment. After as much code as half a second would be, time goes by as it does on the usual clock until something happens, and the log says `impatient at` and its address, once for each.
+- A loop nobody has named could otherwise run forever at the same instant. After half a second's worth of work the usual clock takes over until the next event. The log reports `impatient at` once per address. Look at that loop first. If it waits for a device, name the wait. If finite work exceeds the limit, a game can set the number of cycles with `--define KR_PATIENCE=KR_CPU_HZ` for one second. This leaves the fallback in place. Give the player and the checker the same clock settings.
 
 A build with that clock is another machine: it cannot play online with one that has the usual clock, nor load its save states.
 

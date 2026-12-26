@@ -66,8 +66,13 @@ int kr_net_same_port(const kr_net *n);
  * together if all have the same. With two, both do as the older one does: kr_net_machine is the lower of the two numbers once
  * the session is ready, and 1 for a build that has none.
  * 2, since 23 December 2026: the game finds the production console's system bus, and with that a fourth controller, and a
- * frame that was drawn in parts is read back whole. */
+ * frame that was drawn in parts is read back whole.
+ * 3 uses the frame clock. It has its own game identity even with two players (kr_play.c). */
+#ifdef KR_FRAME_CLOCK
+#define KR_NET_MACHINE 3u
+#else
 #define KR_NET_MACHINE 2u
+#endif
 unsigned kr_net_machine(const kr_net *n);
 
 /* Whether every player has joined. Whoever comes before the last one waits, and until then a guest may not know the number

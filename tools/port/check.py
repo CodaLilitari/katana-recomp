@@ -3,6 +3,7 @@
 check   runs the game and compares every routine that is in C with the recompiled one, call by call (check.c).
 runs    plays each run twice, once recompiled and once with the C in its place, and compares all that the game can read
         at every frame, and what was drawn.
+units   compares just what the two leave on their memory units. By default plays all runs with units.
 rewind  plays each run with the C, and once more going back eight frames at every ninth and on again, as online play does:
         also into the middle of C that waits.
 
@@ -487,6 +488,38 @@ def check_runs(game, runner, args, cases, flow):
     return fine
 
 
+def check_units(game, runner, args, cases):
+    """Compare final files even when a replacement completes a save in a different number of frames.
+    Both runs start with the same units from the original, in separate temporary folders (play)."""
+    def one(case):
+        original, ours = (play(game, runner, args, case, {"PORT_CHECK": how, "PORT_CHECK_ONLY": args.only}, units=True)
+                          for how in ("original", "play"))
+        if not original and not ours:
+            return True, "neither left a file"
+        differences = []
+        for name in sorted(original.keys() | ours.keys()):
+            if name not in ours:
+                differences.append(f"{name} missing in C")
+            elif name not in original:
+                differences.append(f"{name} only in C")
+            elif original[name] != ours[name]:
+                a, b = original[name], ours[name]
+                at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+                differences.append(f"{name} differs at offset {at:#x} ({len(a):,} and {len(b):,} bytes)")
+        if differences:
+            return False, "; ".join(differences)
+        count = len(ours)
+        size = sum(map(len, ours.values()))
+        return True, (f"{count} file{'s' if count != 1 else ''}, {size:,} byte{'s' if size != 1 else ''}, "
+                      "all the same")
+
+    fine = True
+    for case, (same, text) in side_by_side(one, cases):
+        fine = fine and same
+        print(f"{case}: {text}", flush=True)
+    return fine
+
+
 def check_rewinds(game, runner, args, cases):
     saves = [case for case in cases if MEMORY in game.cases()[case][1]]
     if saves:                                                       # What is on a unit stays there when a run goes back.
@@ -540,6 +573,13 @@ def main(game, command, argv):
     cases = [c for c in args.cases.split(",") if c] or list(known)
     if set(cases) - set(known):
         parser.error(f"no such run: {', '.join(sorted(set(cases) - set(known)))}")
+    if command == "units":
+        with_units = [case for case in cases if MEMORY in known[case][1]]
+        if args.cases and cases != with_units:
+            parser.error(f"no memory units in: {', '.join(case for case in cases if case not in with_units)}")
+        if not with_units:
+            parser.error("no runs with memory units")
+        cases = with_units
     args.work.mkdir(parents=True, exist_ok=True)
     started = time.time()
     program = Program(game, args.boot, args.work)
@@ -549,6 +589,8 @@ def main(game, command, argv):
     counted = args.work / "lines" if command == "check" and args.lines else None
     runner = compile_all(game, args.cc, generated, wrapper, args.work, counted, args.define)
     print(f"Built {runner} in {time.time() - started:.0f} s", flush=True)
-    fine = (check_calls(game, runner, args, cases) if command == "check" else check_rewinds(game, runner, args, cases)
-            if command == "rewind" else check_runs(game, runner, args, cases, flow))
+    if command == "runs":
+        fine = check_runs(game, runner, args, cases, flow)
+    else:
+        fine = {"check": check_calls, "rewind": check_rewinds, "units": check_units}[command](game, runner, args, cases)
     return 0 if fine else 1

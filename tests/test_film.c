@@ -481,8 +481,10 @@ static void make_film(int stereo) {
     add(end, sizeof end);
 }
 
+static unsigned reads;
 static size_t from_memory(void *user, uint64_t offset, void *to, size_t bytes) {
     CHECK(user == file && offset <= file_bytes);
+    reads++;
     if (bytes > file_bytes - offset) bytes = (size_t)(file_bytes - offset);
     if (bytes > 1 && !any(3)) bytes = 1 + any((unsigned)bytes);                 /* sometimes less than one asks for */
     memcpy(to, file + offset, bytes);
@@ -519,6 +521,49 @@ static void test_film(int stereo) {
         over = (count == PICTURES) + (samples == SAMPLES);
     }
     CHECK(!kr_film_next(f));
+    kr_film_close(f);
+}
+
+static void expect_picture(const struct kr_film_picture *p, unsigned number) {
+    uint8_t pixels[WHOLE];
+    CHECK(p && number < PICTURES);
+    keep(p, pixels);
+    CHECK(!memcmp(pixels, made[number], WHOLE));
+}
+
+/* A rewind moves the game back. Neither a decoder nor an address in it belongs in the saved state. */
+static void test_rewind(int stereo) {
+    make_film(stereo);
+    kr_film *f = kr_film_open(from_memory, file);
+    CHECK(f);
+    for (unsigned i = 0; i < 15; i++) expect_picture(kr_film_picture_at(f, i), i);
+    int16_t left[1000], right[1000], a[1000], b[1000];
+    CHECK(kr_film_sound_at(f, 16000, left, right, 1000) == 1000);  /* across the ring's end */
+    unsigned before = reads;
+    expect_picture(kr_film_picture_at(f, 10), 10);
+    expect_picture(kr_film_next(f), 11);
+    CHECK(kr_film_sound_at(f, 16000, a, b, 900) == 900);
+    CHECK(kr_film_sound(f, a + 900, b + 900, 100) == 100);
+    CHECK(!memcmp(left, a, sizeof a) && !memcmp(right, b, sizeof b));
+    CHECK(reads == before);
+    CHECK(kr_film_sound_at(f, 16900, a, b, 1000) == 1000);       /* remembered, then new */
+    for (unsigned i = 0; i < 1000; i++) {
+        CHECK(abs(a[i] - heard[stereo][0][16900 + i]) <= 1);
+        CHECK(abs(b[i] - heard[stereo][1][16900 + i]) <= 1);
+    }
+    expect_picture(kr_film_picture_at(f, 0), 0);                /* too old, read the file again */
+    CHECK(reads > before && kr_film_sound(f, a, b, 1) == 1);
+    CHECK(abs(a[0] - heard[stereo][0][17900]) <= 1 && abs(b[0] - heard[stereo][1][17900]) <= 1);
+    CHECK(kr_film_sound_at(f, 0, a, b, 1) == 1);
+    CHECK(abs(a[0] - heard[stereo][0][0]) <= 1 && abs(b[0] - heard[stereo][1][0]) <= 1);
+    expect_picture(kr_film_next(f), 1);                         /* the other position is still right */
+    expect_picture(kr_film_picture_at(f, PICTURES - 1), PICTURES - 1);
+    CHECK(!kr_film_next(f));
+    CHECK(kr_film_sound_at(f, SAMPLES - 7, a, b, 1000) == 7);
+    CHECK(!kr_film_sound(f, a, b, 1));
+    CHECK(!kr_film_sound_at(f, UINT32_MAX, a, b, 1));
+    CHECK(kr_film_sound_at(f, 16000, a, b, 1000) == 1000);
+    CHECK(!memcmp(left, a, sizeof a) && !memcmp(right, b, sizeof b));
     kr_film_close(f);
 }
 
@@ -563,6 +608,7 @@ int main(void) {
     test_video();
     test_sound();
     for (int stereo = 0; stereo < 2; stereo++) test_film(stereo);
+    for (int stereo = 0; stereo < 2; stereo++) test_rewind(stereo);
     test_nonsense();
     puts("Film tests passed");
     return 0;
