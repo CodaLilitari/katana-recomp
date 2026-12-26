@@ -2,6 +2,18 @@
 
 For the next contributor. Read [AGENTS.md](../AGENTS.md) first; its rules apply. The design is in [architecture.md](architecture.md). Kimi worked on startup on 10 December. Coda reviewed and retested the changes on 12 December. Red rebuilt and rechecked everything on 14 December and added the play front end.
 
+## Native scene inputs, 26 December
+
+A player that already builds a `kr_scene` can call
+[`kr_gl_render_scene`](../runtime/play/kr_gl.h) with the texture memory,
+palette and state it uses for `kr_rasterize`. For decoded video use
+`kr_gl_render_argb` with top-down ARGB8888 pixels. Present either result
+through `kr_gl_present`. Define `KR_GL_SCENE_ONLY` for a host that owns its
+own scene, frame history and state. The existing recorder path remains
+available in the standard build. The SDL texture streaming helpers now live in
+[`kr_pack_io.h`](../runtime/play/kr_pack_io.h) for use in one player translation
+unit. OpenMKGold's standalone player exercises both inputs.
+
 ## Why this repository exists
 
 Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) on 9 December 2026 to port Star Wars: Demolition's Dreamcast version to PC. He wants a real port, not "a glorified emulation". The two public Dreamcast recompilers, bwalsh321/dc-recomp and sp00nznet/dcrecomp, are GPL-2.0, and both keep a model of the Dreamcast's graphics and sound chips under the recompiled code. So we agreed on a different design, recorded in architecture.md: recompile the game's own code and replace the SDK libraries natively. Most Katana games share those libraries, so the generic part lives here and each game gets its own repository on top. Same licence arrangement as OpenOutwars: Apache-2.0 plus the AI Attribution Addendum.

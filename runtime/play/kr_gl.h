@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "kr_texpack.h"
+#include "kr_raster.h"
 
 typedef struct {
     uint64_t frames, failed;            /* render requests drawn, and requests with no usable scene */
@@ -34,6 +35,7 @@ void kr_gl_configure(unsigned msaa, int wide);
  * reason on failure. */
 int kr_gl_init(void *(*load)(const char *name), unsigned scale);
 
+#ifndef KR_GL_SCENE_ONLY
 /* Tile-accelerator input, forwarded from the runtime's host hooks. */
 void kr_gl_ta_begin(int continuation, uint32_t ol_base, uint32_t glob_tile_clip, uint32_t alloc_ctrl);
 void kr_gl_ta_parameter(const uint32_t *data, unsigned count, unsigned list);
@@ -45,6 +47,17 @@ void kr_gl_render(int incomplete);
 /* The same render for what the game can see of it (a frame kept for reading back), with
  * nothing drawn: for frames played again unseen after a rollback. */
 void kr_gl_render_quietly(int incomplete);
+#endif
+
+/* Draw a scene with the same inputs as kr_rasterize. Memory belongs to
+ * the caller and stays valid through the call. Texture sources must include
+ * both 4 MiB banks and the 1024-entry palette. No recorder is needed.
+ * Build with KR_GL_SCENE_ONLY to omit device input, saves and readback. */
+int kr_gl_render_scene(const kr_scene *scene, const kr_raster_state *state);
+
+/* Display a top-down opaque ARGB8888 frame on the same internal target.
+ * The image fits the original grid, with black borders where necessary. */
+int kr_gl_render_argb(const uint32_t *argb, unsigned width, unsigned height);
 
 /* Copy the internal frame to the window (the default framebuffer), keeping its shape. */
 void kr_gl_present(int window_width, int window_height);
@@ -53,11 +66,13 @@ void kr_gl_present(int window_width, int window_height);
 void kr_gl_size(unsigned *width, unsigned *height);
 int kr_gl_read_rgb(uint8_t *rgb);
 
+#ifndef KR_GL_SCENE_ONLY
 /* The kr_host frame_read hook: the game is about to read video memory from lo to hi, where a
  * render was drawn. Writes the frame drawn there, at the tile grid's size and in the frame
  * buffer's write format, as the console's renderer would have: drawn again by the CPU's
  * reference renderer, so that it is the same on every machine and at every scale. */
 void kr_gl_frame_read(uint32_t lo, uint32_t hi);
+#endif
 
 /* Diagnostic: while set, every render request lists on standard error the polygons that
  * cover internal-frame pixel (x, y) at scale 1, in drawing order, with their state

@@ -33,15 +33,17 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr_gl.h"
-#include "kr_host.h"
 
+#ifndef KR_GL_SCENE_ONLY
+#include "kr_host.h"
 #include "kr/kr.h"
 #include "kr/kr_state.h"
+#include "kr_scene.h"
+#endif
 #include "kr/kr_texture.h"
 #include "kr_geometry.h"
 #include "kr_material.h"
 #include "kr_raster.h"
-#include "kr_scene.h"
 #include "kr_sprite.h"
 #include "kr_texpack.h"
 
@@ -53,9 +55,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef KR_GL_SCENE_ONLY
 /* storage owned by the runtime core */
 uint32_t *kr_holly_ptr(uint32_t phys);
 uint8_t *kr_vram_ptr(void);
+#endif
 
 /* ---- OpenGL entry points ------------------------------------------------------------------------
  * Everything is resolved through the loader, including the OpenGL 1.1 calls, so the
@@ -249,6 +253,7 @@ typedef struct {
     int sorted, background, depth_only, clear_depth;
 } batch;
 
+#ifndef KR_GL_SCENE_ONLY
 /* A frame the game may read back: where it went and in what format, and what drew it: a
  * digest of the lists and every register the reference renderer reads. It holds no pointer,
  * so that it is part of a save state. */
@@ -264,6 +269,7 @@ typedef struct {
     uint32_t fog_table[128];
     uint32_t palette[1024];
 } kept_frame;
+#endif
 
 typedef struct {
     uint64_t key, hash, checked;             /* checked: frame number + 1 of the last hash */
@@ -287,7 +293,6 @@ static struct {
     float pad_x;                             /* horizontal margin on each side in grid pixels */
     unsigned requested_msaa, samples;        /* multisample anti-aliasing sample count (0 = off) */
     int wide;                                /* 16:9 unstretched wide view */
-    kr_recorder *recorder;
     uint32_t alpha_ref, half_offset;
 
     GLuint program, vao, vbo, fbo, color, depth, fog_table, white;
@@ -317,10 +322,14 @@ static struct {
 
     kr_gl_stats stats;
 
+#ifndef KR_GL_SCENE_ONLY
+    kr_recorder *recorder;
     kept_frame kept[4];                      /* frames the game may read back from video memory */
     uint64_t kept_age;
     struct { uint32_t *argb; unsigned width, height; } read_back[2];   /* the last two it did, top down */
     unsigned read_backs;
+#endif
+    GLuint upload;
     int probing;
     double probe_x, probe_y;
 
@@ -332,7 +341,9 @@ static struct {
     int ov_has_backup;
 } g;
 
+#ifndef KR_GL_SCENE_ONLY
 static uint32_t reg(uint32_t offset) { return *kr_holly_ptr(0x005F8000u + offset); }
+#endif
 
 const kr_gl_stats *kr_gl_statistics(void) { return &g.stats; }
 
@@ -346,6 +357,7 @@ void kr_gl_size(unsigned *width, unsigned *height) {
     *height = g.height;
 }
 
+#ifndef KR_GL_SCENE_ONLY
 /* ---- tile-accelerator input ------------------------------------------------------------------- */
 
 void kr_gl_ta_begin(int continuation, uint32_t ol_base, uint32_t glob_tile_clip, uint32_t alloc_ctrl) {
@@ -361,6 +373,7 @@ void kr_gl_pvr_write(uint32_t address, uint32_t value) {
     if (address == 0x005F811Cu) g.alpha_ref = value & 255u;
     if (address == 0x005F8080u) g.half_offset = value & 7u;
 }
+#endif
 
 /* ---- set-up ----------------------------------------------------------------------------------------- */
 
@@ -547,6 +560,7 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
                     g.samplers[m][f][s][t] = id;
                 }
 
+#ifndef KR_GL_SCENE_ONLY
     g.recorder = kr_recorder_create();
     if (!g.recorder) {
         fprintf(stderr, "katana-recomp: out of memory for the scene recorder\n");
@@ -563,6 +577,7 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     /* What a frame read back is drawn from: what the game sees, so GAME, as are the lists. */
     kr_state_block("renderer-kept-frames", g.kept, sizeof g.kept, KR_STATE_GAME);
     kr_state_block("renderer-kept-age", &g.kept_age, sizeof g.kept_age, KR_STATE_GAME);
+#endif
     g.ready = 1;
     fprintf(stderr, "katana-recomp: OpenGL %s on %s, %u x %u%s%s, %s %gx\n", (const char *)gl.GetString(GL_VERSION),
             (const char *)gl.GetString(GL_RENDERER), g.width, g.height,
@@ -637,10 +652,15 @@ static int decode(uint32_t tsp, uint32_t tcw, unsigned w, unsigned h) {
 /* Is the texture in g.texels a copy of a frame the game read back? Such a copy is whatever was
  * on screen at that moment: no use in a pack, which would match it only at that moment. */
 static int frame_copy(unsigned w, unsigned h) {
+#ifdef KR_GL_SCENE_ONLY
+    (void)w;
+    (void)h;
+#else
     for (unsigned i = 0; i < 2u; i++)
         if (g.read_back[i].argb && kr_texpack_frame_copy(g.read_back[i].argb, g.read_back[i].width,
                                                          g.read_back[i].height, g.texels, w, h))
             return 1;
+#endif
     return 0;
 }
 
@@ -739,7 +759,9 @@ static texture *lookup(uint32_t tsp, uint32_t tcw) {
     return t;
 }
 
+#ifndef KR_GL_SCENE_ONLY
 static void keep_frame(const kr_scene *scene);
+#endif
 
 /* ---- triangles ------------------------------------------------------------------------------------- */
 
@@ -1147,6 +1169,7 @@ static void fail(const char *why) {
     g.stats.last_error = why;
 }
 
+#ifndef KR_GL_SCENE_ONLY
 static void render(int incomplete, int seen);
 void kr_gl_render(int incomplete) { render(incomplete, 1); }
 void kr_gl_render_quietly(int incomplete) { render(incomplete, 0); }
@@ -1163,14 +1186,46 @@ static void render(int incomplete, int seen) {
      * depend on the GPU, and a frame played again unseen (a rollback) keeps it too. */
     keep_frame(scene);
     if (!seen) return;
-    if ((scene->width != g.grid_width || scene->height != g.grid_height) &&
-        !resize(scene->width, scene->height)) { fail("frame_size"); return; }
+    uint32_t cull = reg(0x78) & 0x7fffffffu, depth = reg(0x88) & 0xfffffff0u;
+    uint32_t clip_x = reg(0x68), clip_y = reg(0x6C), tag = reg(0x8C);
+    kr_triangle plane;
+    kr_raster_state state = {
+        .sampler = {.texture = {vram, 8u << 20, kr_holly_ptr(0x005F9000u), 1024, reg(0xE4), reg(0x108)},
+                    .half_offset = g.half_offset, .fog_ram = reg(0xB0), .fog_vert = reg(0xB4),
+                    .fog_density = reg(0xB8), .clamp_max = reg(0xBC), .clamp_min = reg(0xC0)},
+        .cull = (cull & 0x7f800000u) == 0x7f800000u ? 0 : kr_bits_f(cull),
+        .background_q = (depth & 0x7f800000u) == 0x7f800000u ? 0 : kr_bits_f(depth),
+        .background = 0xff000000u, .alpha_ref = g.alpha_ref,
+        .xmin = clip_x & 2047u, .xmax = (clip_x >> 16) & 2047u,
+        .ymin = clip_y & 1023u, .ymax = (clip_y >> 16) & 1023u
+    };
+    if (tag && kr_decode_background(vram, 8u << 20, reg(0x20), tag, &plane)) state.plane = &plane;
+    for (unsigned i = 0; i < 128; i++) state.sampler.fog_table[i] = reg(0x200 + 4 * i);
+    kr_gl_render_scene(scene, &state);
+}
+#endif
 
-    g.source = (kr_texture_source){vram, 8u << 20, kr_holly_ptr(0x005F9000u), 1024, reg(0xE4), reg(0x108)};
-    uint32_t cull_bits = reg(0x78) & 0x7FFFFFFFu, depth_bits = reg(0x88) & 0xFFFFFFF0u;
-    g.cull = (cull_bits & 0x7F800000u) == 0x7F800000u ? 0 : kr_bits_f(cull_bits);
-    double background_q = (depth_bits & 0x7F800000u) == 0x7F800000u ? 0 : kr_bits_f(depth_bits);
-    if (!(background_q >= 0)) background_q = 0;
+int kr_gl_render_scene(const kr_scene *scene, const kr_raster_state *state) {
+    if (!g.ready) return 0;
+    if (!scene || !state || !scene->regions || !scene->region_count || scene->segment_count > KR_MAX_SEGMENTS ||
+        !scene->width || !scene->height || scene->width > 1280 || scene->height > 480) {
+        fail("invalid_scene");
+        return 0;
+    }
+    const kr_sampler *sampler = &state->sampler;
+    if (!sampler->texture.vram || sampler->texture.vram_size < (8u << 20) ||
+        !sampler->texture.palette || sampler->texture.palette_entries < 1024) {
+        fail("texture_source");
+        return 0;
+    }
+    if ((scene->width != g.grid_width || scene->height != g.grid_height) &&
+        !resize(scene->width, scene->height)) { fail("frame_size"); return 0; }
+
+    g.source = sampler->texture;
+    g.cull = state->cull;
+    g.alpha_ref = state->alpha_ref;
+    g.half_offset = sampler->half_offset;
+    double background_q = state->background_q >= 0 ? state->background_q : 0;
 
     /* Decode every segment once, chaining triangles by segment and list. */
     g.count = g.vertex_count = g.batch_count = 0;
@@ -1179,7 +1234,7 @@ static void render(int incomplete, int seen) {
     for (unsigned i = 0; i < scene->segment_count; i++) {
         kr_geometry_stats stats;
         g.segment = i;
-        if (!kr_decode_segment(&scene->segments[i], collect, NULL, &stats)) { fail("decode"); return; }
+        if (!kr_decode_segment(&scene->segments[i], collect, NULL, &stats)) { fail("decode"); return 0; }
         g.stats.unsupported += stats.modifiers + stats.dual;
     }
 
@@ -1206,16 +1261,13 @@ static void render(int incomplete, int seen) {
                 pass[k].votes[list][r->segment[list]]++;
     }
 
-    kr_triangle plane;
-    uint32_t tag = reg(0x8C);
-    int have_plane = tag && kr_decode_background(vram, 8u << 20, reg(0x20), tag, &plane) &&
-                     add_background(&plane, scene->width, scene->height);
+    if (state->plane) add_background(state->plane, scene->width, scene->height);
 
     static const unsigned order[3] = {0, 4, 2};
     for (unsigned k = 0; k < passes; k++) {
         if (k && 2 * pass[k].clear_z > pass[k].tiles) {
             batch *b = new_batch();
-            if (!b) { fail("allocation"); return; }
+            if (!b) { fail("allocation"); return 0; }
             b->clear_depth = 1;
         }
         int sorted = 2 * pass[k].presort <= pass[k].tiles;
@@ -1225,8 +1277,8 @@ static void render(int incomplete, int seen) {
                 if (pass[k].votes[list][s] > most) { most = pass[k].votes[list][s]; best = s; }
             if (best == KR_NO_SEGMENT) continue;
             int sort_this = list == 2 && sorted;
-            if (!add_list(best, list, sort_this, 0)) { fail("allocation"); return; }
-            if (sort_this && k + 1 < passes && !add_list(best, list, 1, 1)) { fail("allocation"); return; }
+            if (!add_list(best, list, sort_this, 0)) { fail("allocation"); return 0; }
+            if (sort_this && k + 1 < passes && !add_list(best, list, 1, 1)) { fail("allocation"); return 0; }
         }
     }
 
@@ -1238,7 +1290,9 @@ static void render(int incomplete, int seen) {
     gl.Disable(GL_CULL_FACE);
     gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     gl.DepthMask(GL_TRUE);
-    gl.ClearColor(0, 0, 0, 1);
+    uint32_t bg = state->background;
+    gl.ClearColor((float)((bg >> 16) & 255u) / 255, (float)((bg >> 8) & 255u) / 255,
+                  (float)(bg & 255u) / 255, (float)(bg >> 24) / 255);
     gl.ClearDepth(background_q / (1.0 + background_q));
     gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -1251,17 +1305,17 @@ static void render(int incomplete, int seen) {
     gl.Uniform4f(g.u_view, 2.0f / (float)g.view_width, 2.0f / (float)g.grid_height,
                  (g.half_offset & 1u) ? 0.0f : 0.5f, g.pad_x);
     gl.Uniform1f(g.u_alpha_ref, (float)g.alpha_ref);
-    rgb(g.u_fog_ram, reg(0xB0));
-    rgb(g.u_fog_vert, reg(0xB4));
-    uint32_t density = reg(0xB8);
+    rgb(g.u_fog_ram, sampler->fog_ram);
+    rgb(g.u_fog_vert, sampler->fog_vert);
+    uint32_t density = sampler->fog_density;
     int exponent = (int)(density & 255u);
     if (exponent >= 128) exponent -= 256;
     gl.Uniform1f(g.u_fog_density, (float)ldexp((double)((density >> 8) & 255u), exponent - 7));
-    argb(g.u_clamp_max, reg(0xBC));
-    argb(g.u_clamp_min, reg(0xC0));
+    argb(g.u_clamp_max, sampler->clamp_max);
+    argb(g.u_clamp_min, sampler->clamp_min);
     uint8_t table[256];
     for (unsigned i = 0; i < 128; i++) {
-        uint32_t entry = reg(0x200 + 4 * i);
+        uint32_t entry = sampler->fog_table[i];
         table[2 * i] = (uint8_t)(entry >> 8);
         table[2 * i + 1] = (uint8_t)entry;
     }
@@ -1275,11 +1329,9 @@ static void render(int incomplete, int seen) {
     gl.Enable(GL_BLEND);
     gl.Enable(GL_DEPTH_TEST);
     gl.Enable(GL_SCISSOR_TEST);
-    uint32_t clip_x = reg(0x68), clip_y = reg(0x6C);
-    unsigned x0 = clip_x & 2047u, x1 = (clip_x >> 16) & 2047u, y0 = clip_y & 1023u, y1 = (clip_y >> 16) & 1023u;
+    unsigned x0 = state->xmin, x1 = state->xmax, y0 = state->ymin, y1 = state->ymax;
     if (x1 > g.grid_width - 1) x1 = g.grid_width - 1;
     if (y1 > g.grid_height - 1) y1 = g.grid_height - 1;
-    (void)have_plane;
     for (unsigned i = 0; i < g.batch_count; i++) draw(&g.batches[i], x0, y0, x1, y1);
 
     gl.Disable(GL_SCISSOR_TEST);
@@ -1295,8 +1347,10 @@ static void render(int incomplete, int seen) {
     }
     g.stats.triangles += g.count;
     g.stats.frames++;
+    return 1;
 }
 
+#ifndef KR_GL_SCENE_ONLY
 /* ---- frames the game reads back ------------------------------------------------------------------- */
 
 /* Bytes per pixel of the frame buffer's write formats (FB_W_CTRL's pack mode). */
@@ -1433,6 +1487,7 @@ void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
     g.read_back[slot_back].width = k->width;
     g.read_back[slot_back].height = k->height;
 }
+#endif
 
 void kr_gl_present(int window_width, int window_height) {
     if (!g.ready || window_width <= 0 || window_height <= 0) return;
@@ -1674,6 +1729,32 @@ void kr_gl_overlay_rect(float x, float y, float w, float h, uint32_t rgba) {
 
 void kr_gl_overlay_blit(unsigned tex_id, float x, float y, float w, float h, uint32_t tint_rgba) {
     kr_gl_overlay_blit_uv(tex_id, x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, tint_rgba);
+}
+
+int kr_gl_render_argb(const uint32_t *argb, unsigned width, unsigned height) {
+    if (!g.ready || !argb || !width || !height || width > 16384 || height > 16384 ||
+        !ov_ensure_pipeline()) return 0;
+    if (!g.upload) gl.GenTextures(1, &g.upload);
+    if (!g.upload) return 0;
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, g.upload);
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0,
+                  GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, argb);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl.ClearColor(0, 0, 0, 1);
+    gl.Clear(GL_COLOR_BUFFER_BIT);
+    float w = (float)g.grid_width, h = (float)g.grid_height;
+    float scale = fminf(w / (float)width, h / (float)height);
+    float dw = (float)width * scale, dh = (float)height * scale;
+    kr_gl_overlay_blit(g.upload, (w - dw) / 2, (h - dh) / 2, dw, dh, 0xffffffffu);
+    return 1;
 }
 
 void kr_gl_window_to_virtual(int win_w, int win_h, float mx, float my, float *vx, float *vy) {
