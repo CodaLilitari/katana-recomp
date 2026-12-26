@@ -1745,6 +1745,13 @@ static void go_back(kr_ctx *c, uint64_t to) {
         fprintf(stderr, "katana-recomp: frame %llu is no longer kept to go back to\n", (unsigned long long)to);
         finish(1);
     }
+    /* A corrected run can reach a render request later, or never reach it at all. Do not
+     * hand on the picture from the prediction just discarded. The request count rewinds too. */
+    for (unsigned i = 0; i < shot_count; i++) {
+        if (!shots[i].rgb || shots[i].request <= requests) continue;
+        free(shots[i].rgb);
+        shots[i].rgb = NULL;
+    }
     rollback_stats.rewind_ns += SDL_GetTicksNS() - took;
     if (!again) rollback_stats.again_since = took;      /* else further back, still catching up */
     again = 1;
@@ -1989,8 +1996,14 @@ static void on_render(int incomplete) {
     int shooting = 0;
     for (unsigned i = 0; i < shot_count; i++)
         if (shots[i].request == requests && !shots[i].done) shooting = 1;
-    if (again && !shooting) {                   /* played again unseen: only what the game can see of it */
-        kr_gl_render_quietly(incomplete);
+    if (again && !shooting) {
+        /* A capture can depend on earlier draws to the same buffer, for example the upper
+         * half of a split screen. Rebuild it on the GPU while a capture is outstanding.
+         * Ordinary rollback only needs the part of a render that the game can read back. */
+        if (shots_done < shot_count) {
+            kr_gl_probe(-1, -1);
+            kr_gl_render(incomplete);
+        } else kr_gl_render_quietly(incomplete);
         return;
     }
     /* --probe lists the polygons under one pixel for the frames being saved. */

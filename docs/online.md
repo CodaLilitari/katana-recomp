@@ -57,6 +57,12 @@ Lockstep makes every frame wait for the latest reading: on a line slower than th
 
 When it ends, a run says how many rollbacks it made, how many frames it played again (and at most at once), how many frames waited for the others, what a checkpoint, a rewind and a frame played again took on average, and the longest stall while a machine caught up. How many pictures came late is in the line that [every run](play.md#how-a-run-went) has. Many of them by more than half a frame, in a match that is not loading, is a picture that hesitates: raise the host's `--input-delay`, which takes a frame off every rollback for each frame of delay.
 
+### Captures during rollback
+
+`--shot N=FILE.ppm` counts render requests. A request can update part of a buffer that an earlier request started. Discarding a prediction drops any unsaved image made by the discarded requests. While a capture is outstanding, the player also draws the preceding requests when replaying, so the untouched part of the buffer belongs to the corrected game. After the last image is final, replay goes back to doing only the work the game can observe.
+
+For a timing measurement leave out both `--shot` and `KR_STATE_HASHES`. Rebuilding captures costs GPU time. The player flushes the state file at each confirmed safe point, so a disk stall can delay the next frame. Use the same controller input in a separate run to compare state and images.
+
 ## Is this PC quick enough?
 
 What rollback asks of a machine depends on what the others do with their hands. A button held is guessed right nearly every time. A stick that steers moves a little on nearly every frame, so the guess is wrong nearly every frame, and each time the machine goes back as many frames as the line is long beyond the input delay. In 1,200 frames of a Demolition match over 60 to 70 ms each way, a player who pressed buttons cost the other machine 12 to 24 rollbacks, and one who steered all the time 680, three frames each.
