@@ -593,8 +593,8 @@ static int audio_header(void) {
     put32(h + 4, (uint32_t)bytes + 36u);
     put32(h + 16, 16);                                  /* PCM format chunk */
     h[20] = 1; h[22] = 2;                               /* integer samples, two channels */
-    put32(h + 24, KR_MIXER_RATE);
-    put32(h + 28, KR_MIXER_RATE * 4u);
+    put32(h + 24, kr_mixer_output_rate());
+    put32(h + 28, kr_mixer_output_rate() * 4u);
     h[32] = 4; h[34] = 16;
     memcpy(h + 36, "data", 4);
     put32(h + 40, (uint32_t)bytes);
@@ -620,10 +620,13 @@ static int audio_open(const char *path) {
 static int audio_close(void) {
     if (!audio_file) return 1;
     kr_aica_finish_audio();
+    kr_mixer_finish();
     int ok = !audio_failed && audio_header();
     if (fclose(audio_file) != 0) ok = 0;
     audio_file = NULL;
     kr_mixer_set_sink(NULL, NULL);
+    if (kr_mixer_output_rate() == KR_MIXER_HD_RATE)
+        fprintf(stderr, "katana-recomp: HD audio at %u Hz\n", kr_mixer_output_rate());
     char ramped[32] = "";
     if (audio_ramp) snprintf(ramped, sizeof ramped, " ramp=%u", audio_ramp);
     fprintf(stderr, "katana-recomp: audio frames=%llu peak=%d fnv64=%016llx%s%s\n", (unsigned long long)audio_frames,
@@ -678,6 +681,12 @@ int main(int argc, char **argv) {
         return 2;
     }
     uint32_t base = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 0) : 0x8C010000u;
+    const char *hd = getenv("KR_AUDIO_HD");
+    if (hd && strcmp(hd, "0") && strcmp(hd, "1")) {
+        fprintf(stderr, "katana-recomp: KR_AUDIO_HD must be 0 or 1\n");
+        return 2;
+    }
+    kr_mixer_set_hd(hd && *hd == '1' && getenv("KR_AUDIO"));
     kr_runtime_init();
     kr_files_register_state();
     kr_backup_register_state();

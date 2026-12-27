@@ -33,6 +33,8 @@ void kr_gl_configure(unsigned msaa, int wide);
  * which is the game's tile grid (640 x 480 for most games). Returns 0 and prints the
  * reason on failure. */
 int kr_gl_init(void *(*load)(const char *name), unsigned scale);
+/* Opt in after init. Failure keeps the normal linear presentation path. */
+int kr_gl_hd_picture(void);
 
 /* Tile-accelerator input, forwarded from the runtime's host hooks. */
 void kr_gl_ta_begin(int continuation, uint32_t ol_base, uint32_t glob_tile_clip, uint32_t alloc_ctrl);
@@ -59,6 +61,9 @@ void kr_gl_finish(void);
  * render request left them, or what is shown. */
 void kr_gl_size(unsigned *width, unsigned *height);
 int kr_gl_read_rgb(uint8_t *rgb, int shown);
+/* Only between present and swap. Reads the actual window back buffer,
+ * including any bars, without exposing the display or other windows. */
+int kr_gl_read_presented(uint8_t *rgb, unsigned width, unsigned height);
 
 /* The kr_host frame_read hook: the game is about to read video memory from lo to hi, where a
  * render was drawn. Writes the frame drawn there, at the tile grid's size and in the frame
@@ -94,7 +99,14 @@ typedef struct {
     void (*dump)(void *context, uint64_t digest, unsigned width, unsigned height, const uint32_t *argb);
     void *context;
     void (*use)(void *context, const kr_texpack_use *use);
+    /* Optional handle from kr_gl_preload, kept for the life of the context. */
+    unsigned (*resident)(void *context, uint64_t digest);
 } kr_gl_texture_hooks;
+
+/* Upload once per digest before the game starts, across texture cache resets.
+ * Returns zero if the upload failed. Progress draws to the window only. */
+unsigned kr_gl_preload(const uint32_t *argb, unsigned width, unsigned height);
+void kr_gl_progress(int width, int height, float fraction);
 
 void kr_gl_texture_hooks_set(const kr_gl_texture_hooks *hooks);
 

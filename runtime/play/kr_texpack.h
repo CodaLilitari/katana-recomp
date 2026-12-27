@@ -24,6 +24,17 @@ uint64_t kr_texpack_digest(unsigned width, unsigned height, const uint32_t *argb
  * any case, after sixteen hex digits that do not follow another hex digit. */
 int kr_texpack_name_digest(const char *name, uint64_t *digest);
 
+/* A pack author may tag selected 4x images for filtering on upload.
+ * Only the decoded pixels are changed. Untagged images pass through. */
+void kr_texpack_filter(const char *path, unsigned width, unsigned height, uint32_t *argb);
+
+/* For asynchronous packs, ration uploads across display frames. The caller
+ * clears *used at each vertical blank. A single large image may go alone. */
+int kr_texpack_upload_room(size_t *used, unsigned width, unsigned height);
+
+/* RGBA8 payload of all mip levels, or zero for unsupported dimensions. */
+size_t kr_texpack_mip_bytes(unsigned width, unsigned height);
+
 /* The name a texture is written under for a pack's maker: "WIDTHxHEIGHT-digest.png". */
 #define KR_TEXPACK_NAME_MAX 40
 void kr_texpack_name(char out[KR_TEXPACK_NAME_MAX], unsigned width, unsigned height, uint64_t digest);

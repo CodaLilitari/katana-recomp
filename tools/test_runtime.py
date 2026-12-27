@@ -19,6 +19,7 @@ SUITES = {
     "aica": ("aica", "voice", "mixer", "state"),
     "voice": ("voice", "mixer", "state"),
     "mixer": ("mixer", "state"),
+    "mixer_hd": ("mixer", "state"),
     "maple": ("maple", "state"),
     "maple_trace": ("maple", "state"),  # the same test built as a trace build: scripts that wait for a function
     "backup": ("maple", "state"),

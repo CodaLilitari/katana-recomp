@@ -33,6 +33,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr_gl.h"
+#include "kr_present.h"
 #include "kr_host.h"
 
 #include "kr/kr.h"
@@ -98,6 +99,7 @@ uint8_t *kr_vram_ptr(void);
     X(void, GenTextures, (GLsizei, GLuint *)) \
     X(void, GenVertexArrays, (GLsizei, GLuint *)) \
     X(void, GetFloatv, (GLenum, GLfloat *)) \
+    X(GLenum, GetError, (void)) \
     X(void, GetIntegerv, (GLenum, GLint *)) \
     X(void, GetProgramInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *)) \
     X(void, GetProgramiv, (GLuint, GLenum, GLint *)) \
@@ -289,6 +291,7 @@ typedef struct {
     int dump_later;                          /* decoded again soon after the last time: dump it if it stays */
     int known, frame_copy;                   /* digest known; a copy of a frame read back */
     int pending;                             /* a pack's image is on its way */
+    GLuint resident;                         /* shared by digest, independent of this slot's id */
     unsigned noted;                          /* use bits told to the use hook since the decode */
 } texture;
 
@@ -305,6 +308,8 @@ static struct {
 
     GLuint program, vao, vbo, fbo, depth, fog_table, white;     /* fbo: of images[drawn] */
     GLuint msaa_fbo, msaa_color, msaa_depth;
+    GLuint present_program, present_vao;
+    GLint present_footprint;
     GLuint samplers[2][2][3][3];             /* [mipmaps][linear][wrap s][wrap t] */
     float anisotropy;                        /* for the mipmapped ones: 1 is none */
     GLint u_view, u_uv_scale, u_flags, u_shading, u_fog, u_alpha_ref;
@@ -697,6 +702,42 @@ static void upload(texture *t, const uint32_t *image, unsigned w, unsigned h, in
     t->replaced = replaced;
 }
 
+unsigned kr_gl_preload(const uint32_t *argb, unsigned w, unsigned h) {
+    GLint limit = 0;
+    gl.GetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
+    if (limit <= 0 || !argb || !w || !h || w > (unsigned)limit || h > (unsigned)limit) return 0;
+    /* Report failure instead of handing out a name for an incomplete image. */
+    if (gl.GetError() != GL_NO_ERROR) return 0;
+    GLuint id = 0;
+    gl.GenTextures(1, &id);
+    if (!id) return 0;
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, id);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_BGRA, GL_UNSIGNED_BYTE, argb);
+    gl.GenerateMipmap(GL_TEXTURE_2D);
+    if (gl.GetError() == GL_NO_ERROR) return id;
+    gl.DeleteTextures(1, &id);
+    return 0;
+}
+
+void kr_gl_progress(int w, int h, float fraction) {
+    if (w < 8 || h < 8) return;
+    int length = w / 2, height = h / 144 + 2;
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.ClearColor(.025f, .04f, .069f, 1);
+    gl.Clear(GL_COLOR_BUFFER_BIT);
+    gl.Enable(GL_SCISSOR_TEST);
+    gl.Scissor(w/4, h/2, length, height);
+    gl.ClearColor(.14f, .18f, .22f, 1);
+    gl.Clear(GL_COLOR_BUFFER_BIT);
+    gl.Scissor(w/4, h/2, (int)(length * fraction), height);
+    gl.ClearColor(1.f, .74f, .26f, 1);
+    gl.Clear(GL_COLOR_BUFFER_BIT);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.ClearColor(0, 0, 0, 1);
+}
+
 /* Returns the texture to bind for a polygon's TSP and TCW words, decoding or
  * re-decoding it when its source bytes changed. NULL if the layout is unsupported. */
 static texture *lookup(uint32_t tsp, uint32_t tcw) {
@@ -719,22 +760,27 @@ static texture *lookup(uint32_t tsp, uint32_t tcw) {
     if (t->used && t->checked == g.stats.frames + 1) return t;
 
     uint64_t hash = source_hash(tsp, tcw, w, h);
-    if (!t->used || t->hash != hash || !t->id) {
+    if (!t->used || t->hash != hash || !(t->id || t->resident)) {
         if (!decode(tsp, tcw, w, h)) return NULL;
         const uint32_t *image = g.texels;
         unsigned image_w = w, image_h = h;
         int replaced = 0, was_used = t->used;
         t->known = t->frame_copy = t->pending = 0;
+        t->resident = 0;
         t->noted = 0;
         t->dump_later = 0;
-        if (g.hooks.replace || g.hooks.dump || g.hooks.use) {
+        if (g.hooks.replace || g.hooks.resident || g.hooks.dump || g.hooks.use) {
             uint64_t digest = kr_texpack_digest(w, h, g.texels);
             unsigned rw = 0, rh = 0;
             int later = 0;
-            const uint32_t *r = g.hooks.replace ? g.hooks.replace(g.hooks.context, digest, &rw, &rh, &later) : NULL;
+            if (g.hooks.resident) t->resident = g.hooks.resident(g.hooks.context, digest);
+            const uint32_t *r = !t->resident && g.hooks.replace ?
+                g.hooks.replace(g.hooks.context, digest, &rw, &rh, &later) : NULL;
             t->digest = digest;
             t->known = 1;
-            if (r && rw && rh) {
+            if (t->resident) {
+                g.stats.texture_replacements++;
+            } else if (r && rw && rh) {
                 image = r;
                 image_w = rw;
                 image_h = rh;
@@ -752,7 +798,7 @@ static texture *lookup(uint32_t tsp, uint32_t tcw) {
                 if (!t->dump_later) g.hooks.dump(g.hooks.context, digest, w, h, g.texels);
             }
         }
-        upload(t, image, image_w, image_h, replaced);
+        if (!t->resident) upload(t, image, image_w, image_h, replaced);
         t->decoded = g.stats.frames + 1;
         g.stats.texture_decodes++;
     } else if (t->pending && g.hooks.replace) {
@@ -1145,8 +1191,8 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
             int linear = filter == 1 || (filter >= 2 && mip);
             unsigned s = (b->tsp & (1u << 16)) ? 2u : (b->tsp & (1u << 18)) ? 1u : 0u;
             unsigned v = (b->tsp & (1u << 15)) ? 2u : (b->tsp & (1u << 17)) ? 1u : 0u;
-            id = t->id;
-            sampler = g.samplers[t->replaced][linear][s][v];
+            id = t->resident ? t->resident : t->id;
+            sampler = g.samplers[t->resident || t->replaced][linear][s][v];
             u_scale = t->u_scale;
         }
         flags |= 1;
@@ -1649,6 +1695,33 @@ void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
     g.read_back[slot_back].height = k->height;
 }
 
+int kr_gl_hd_picture(void) {
+    if (!g.ready) return 0;
+    if (g.present_program) return 1;
+    GLuint vs = compile(GL_VERTEX_SHADER, present_vertex);
+    GLuint fs = compile(GL_FRAGMENT_SHADER, present_fragment);
+    if (!vs || !fs) return 0;
+    GLuint program = gl.CreateProgram();
+    gl.AttachShader(program, vs);
+    gl.AttachShader(program, fs);
+    gl.LinkProgram(program);
+    GLint ok = 0;
+    gl.GetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        gl.GetProgramInfoLog(program, sizeof log, NULL, log);
+        fprintf(stderr, "katana-recomp: presentation shader link failed:\n%s\n", log);
+        return 0;
+    }
+    g.present_program = program;
+    gl.GenVertexArrays(1, &g.present_vao);
+    gl.UseProgram(program);
+    g.present_footprint = gl.GetUniformLocation(program, "footprint");
+    gl.Uniform1i(gl.GetUniformLocation(program, "picture"), 0);
+    gl.UseProgram(g.program);
+    return 1;
+}
+
 void kr_gl_present(int window_width, int window_height) {
     if (!g.ready || window_width <= 0 || window_height <= 0) return;
     /* The largest rectangle of the frame's shape that fits, centred. */
@@ -1662,24 +1735,41 @@ void kr_gl_present(int window_width, int window_height) {
     gl.ClearColor(0, 0, 0, 1);
     gl.Clear(GL_COLOR_BUFFER_BIT);
     if (g.waited++ > 5) g.shown = g.drawn;          /* No other part has come for a tenth of a second: that was all of it. */
-    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.images[g.shown].fbo);
-    gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, x, y, x + w, y + h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (g.present_program && w && h) {
+        gl.Viewport(x, y, w, h);
+        gl.Disable(GL_BLEND);
+        gl.Disable(GL_DEPTH_TEST);
+        gl.ActiveTexture(GL_TEXTURE0);
+        gl.BindSampler(0, 0);
+        gl.BindTexture(GL_TEXTURE_2D, g.images[g.shown].color);
+        gl.UseProgram(g.present_program);
+        gl.Uniform2f(g.present_footprint, (float)g.width / w, (float)g.height / h);
+        gl.BindVertexArray(g.present_vao);
+        gl.DrawArrays(GL_TRIANGLES, 0, 3);
+        gl.BindVertexArray(g.vao);
+        gl.BindTexture(GL_TEXTURE_2D, 0);
+        gl.UseProgram(g.program);
+    } else {
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.images[g.shown].fbo);
+        gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, x, y, x + w, y + h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    }
     gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
 }
 
 uint64_t kr_gl_shown(void) { return g.images[g.shown].render; }
 
-int kr_gl_read_rgb(uint8_t *out, int shown) {
-    if (!g.ready || !out) return 0;
-    size_t row = (size_t)g.width * 4u;
-    uint8_t *rgba = malloc(row * g.height);
+static int read_rgb(uint8_t *out, GLuint fbo, unsigned w, unsigned h) {
+    if (!g.ready || !out || !w || !h || w > SIZE_MAX / 4u / h) return 0;
+    size_t row = (size_t)w * 4u;
+    uint8_t *rgba = malloc(row * h);
     if (!rgba) return 0;
-    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.images[shown ? g.shown : g.drawn].fbo);
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
-    gl.ReadPixels(0, 0, (GLsizei)g.width, (GLsizei)g.height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-    for (unsigned y = 0; y < g.height; y++) {
-        const uint8_t *src = rgba + (size_t)(g.height - 1 - y) * row;    /* OpenGL rows run bottom-up */
-        for (unsigned x = 0; x < g.width; x++) {
+    gl.ReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.fbo);
+    for (unsigned y = 0; y < h; y++) {
+        const uint8_t *src = rgba + (size_t)(h - 1 - y) * row;    /* OpenGL rows run bottom-up */
+        for (unsigned x = 0; x < w; x++) {
             *out++ = src[4 * x];
             *out++ = src[4 * x + 1];
             *out++ = src[4 * x + 2];
@@ -1687,6 +1777,14 @@ int kr_gl_read_rgb(uint8_t *out, int shown) {
     }
     free(rgba);
     return 1;
+}
+
+int kr_gl_read_rgb(uint8_t *out, int shown) {
+    return read_rgb(out, g.images[shown ? g.shown : g.drawn].fbo, g.width, g.height);
+}
+
+int kr_gl_read_presented(uint8_t *out, unsigned w, unsigned h) {
+    return read_rgb(out, 0, w, h);
 }
 
 /* ---- 2D overlay rendering (kr_overlay.h) ---------------------------------------------------------- */

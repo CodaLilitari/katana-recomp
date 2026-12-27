@@ -706,6 +706,19 @@ static int ends_with(const char *s, const char *suffix) {
     return 1;
 }
 
+uint64_t kr_disc_preload_chd(uint64_t max_bytes) {
+#ifdef KR_WITH_CHD
+    if (image.chd && image.handle) {
+        int64_t bytes = file_size(image.handle);
+        if (bytes > 0 && (uint64_t)bytes <= max_bytes && (uint64_t)bytes <= SIZE_MAX &&
+            chd_precache(image.chd) == CHDERR_NONE) return (uint64_t)bytes;
+    }
+#else
+    (void)max_bytes;
+#endif
+    return 0;
+}
+
 int kr_disc_open(const char *path) {
     struct track pending[99];
     int count = 0;

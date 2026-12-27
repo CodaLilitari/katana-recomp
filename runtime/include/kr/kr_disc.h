@@ -22,6 +22,9 @@ extern "C" {
  * before stays in place if not. kr_disc_cdda gives a folder of audio tracks for a folder
  * disc; an image holds its own. */
 int kr_disc_open(const char *path);
+/* Optional host-side cache of the open CHD, before play. Returns bytes
+ * cached or zero if not a CHD, over budget, or unavailable. */
+uint64_t kr_disc_preload_chd(uint64_t max_bytes);
 void kr_disc_cdda(const char *dir);
 /* A file in the root directory of the disc's ISO 9660 file system: 1, with its first
  * sector and its size in bytes. Case does not matter, nor a version (";1"). */

@@ -139,11 +139,17 @@ int main(void) {
     check_sha256();
     assert(kr_disc_open("images/d\xC3\xADsc.gdi"));     /* a name that is not ASCII: "dísc" */
     check_tracks("GDI");
+    assert(!kr_disc_preload_chd(UINT64_MAX));
     check_contents("GDI");
     check_files();
     assert(kr_disc_open("images/disc.chd"));
+    assert(!kr_disc_preload_chd(1));
     check_tracks("CHD");
     check_contents("CHD");
+    check_files();
+    uint64_t cached = kr_disc_preload_chd(UINT64_MAX);
+    assert(cached && kr_disc_preload_chd(cached) == cached);
+    check_contents("preloaded CHD");
     check_files();
     /* Images that are wrong leave the disc before in place. */
     static const char *const wrong[] = {

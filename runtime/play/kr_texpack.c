@@ -54,6 +54,90 @@ void kr_texpack_name(char out[KR_TEXPACK_NAME_MAX], unsigned width, unsigned hei
     snprintf(out, KR_TEXPACK_NAME_MAX, "%ux%u-%016llx.png", width, height, (unsigned long long)digest);
 }
 
+/* A nine-texel neighbourhood spans two old pixels at 4x. Each sum
+ * (81 * 255 at most) fits in a lane. Roll across a row, then down the
+ * image, keeping just nine rows and the vertical totals. */
+static uint64_t lanes(uint32_t c) {
+    return (c & 0x00FF00FFu) | ((uint64_t)((c >> 8) & 0x00FF00FFu) << 32);
+}
+
+static uint32_t filter_pixel(uint32_t c, uint64_t sum, int mask) {
+    if (mask) {
+        /* Keep the pack's edge colours. Narrow the blurred silhouette
+         * back to a soft contour. */
+        unsigned a = (unsigned)((sum >> 48) + 40) / 81;
+        a = a <= 80 ? 0 : a >= 175 ? 255 : ((a - 80)*255 + 47) / 95;
+        return (c & 0xFFFFFFu) | (a << 24);
+    }
+    /* Suppress low-contrast stipple. Ease off where a channel differs
+     * from its neighbourhood, preserving strong edges. */
+    int change[3], most = 0;
+    static const unsigned shift[] = {0, 32, 16};
+    for (unsigned j = 0; j < 3; j++) {
+        int mean = ((int)((sum >> shift[j]) & 65535u) + 40) / 81;
+        change[j] = mean - (int)((c >> (8*j)) & 255u);
+        if (abs(change[j]) > most) most = abs(change[j]);
+    }
+    if (most >= 32) return c;
+    int amount = most <= 12 ? 20 : 32 - most;
+    for (unsigned j = 0; j < 3; j++)
+        c += (uint32_t)(change[j] * amount / 20) << (8*j);
+    return c;
+}
+
+void kr_texpack_filter(const char *path, unsigned w, unsigned h, uint32_t *pixels) {
+    const char *name = path;
+    for (const char *p = path; *p; p++) if (*p == '/' || *p == '\\') name = p + 1;
+    int mask = !strncmp(name, "kr-coverage-", 12);
+    if ((!mask && strncmp(name, "kr-gradient-", 12)) || !pixels || w < 9 || h < 9 || w > 8192 || h > 8192) return;
+    /* Keep authored partial transparency intact. Neither filter is a
+     * general purpose treatment for text, detailed surfaces or sprites. */
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+        unsigned a = pixels[i] >> 24;
+        if (a != 255 && !(mask && a == 0)) return;
+    }
+    uint64_t *rows = calloc(10u * w, sizeof *rows);
+    if (!rows) return;
+    uint64_t *total = rows + 9*w;
+    for (unsigned i = 0; i < h+8; i++) {
+        uint64_t *row = rows + (i % 9)*w;
+        const uint32_t *src = pixels + (i < 4 ? 0 : i >= h+4 ? h-1 : i-4)*w;
+        uint64_t sum = 5 * lanes(src[0]);
+        for (unsigned k = 1; k <= 4; k++) sum += lanes(src[k]);
+        for (unsigned x = 0; x < w; x++) {
+            total[x] = total[x] - row[x] + sum;
+            row[x] = sum;
+            sum -= lanes(src[x > 4 ? x-4 : 0]);
+            sum += lanes(src[x+5 < w ? x+5 : w-1]);
+        }
+        if (i >= 8) {
+            uint32_t *dest = pixels + (i-8)*w;
+            for (unsigned x = 0; x < w; x++) dest[x] = filter_pixel(dest[x], total[x], mask);
+        }
+    }
+    free(rows);
+}
+
+int kr_texpack_upload_room(size_t *used, unsigned width, unsigned height) {
+    const size_t limit = 1024u * 1024u;   /* four MiB of ARGB8888 before mipmaps */
+    if (!width || !height || width > 8192 || height > 8192) return 0;
+    size_t texels = (size_t)width * height;
+    if (*used && (*used >= limit || texels > limit - *used)) return 0;
+    *used += texels;
+    return 1;
+}
+
+size_t kr_texpack_mip_bytes(unsigned w, unsigned h) {
+    if (!w || !h || w > 8192 || h > 8192) return 0;
+    size_t bytes = 0;
+    for (;;) {
+        bytes += (size_t)w * h * 4;
+        if (w == 1 && h == 1) return bytes;
+        if (w > 1) w /= 2;
+        if (h > 1) h /= 2;
+    }
+}
+
 int kr_texpack_add(kr_texpack_index *index, const char *path) {
     uint64_t digest;
     if (!kr_texpack_name_digest(path, &digest)) return 0;

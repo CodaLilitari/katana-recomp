@@ -20,6 +20,10 @@
  *                            music is silent. An image holds its own.
  *     --ramp MS              level and pan changes on a sounding voice arrive over MS
  *                            milliseconds (0 to 20, default 0: at once, as the game asks)
+ *     --hd-audio             enhance low-rate voices and deliver the stereo mix at 48 kHz
+ *     --hd-picture           reconstruct the completed picture at the display resolution
+ *     --preload-chd          read a compressed image into memory before play
+ *     --preload-textures     keep pack images in video memory from the start
  *     --bindings FILE        which key, mouse button and pad control is which controller
  *                            button, over the built-in ones (docs/input.md; repeatable)
  *     --print-bindings       print the bindings in force, in a bindings file's form, and stop
@@ -83,6 +87,13 @@
 #ifdef _WIN32
 #include <process.h>
 #include <wchar.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -102,6 +113,10 @@ static SDL_Window *window;
 static SDL_GLContext context;
 static int unthrottled, fullscreen, vsync = 1, mute;
 static unsigned ramp_frames;
+static int hd_audio;
+static int preload_chd;
+static int hd_picture, save_present;
+static const char *ramp_ms, *cd_path;
 static SDL_AudioStream *audio;
 static struct { unsigned starts, drops; int least, most; float slowest, fastest; } audio_stats =
     {0, 0, 1 << 30, 0, 1.0f, 1.0f};
@@ -163,7 +178,7 @@ static struct {
     uint64_t request;
     const char *path;
     uint8_t *rgb;                           /* with --rollback: drawn, kept until its frame is final */
-    unsigned width, height, done;
+    unsigned width, height, done, presented;
     uint64_t at;                            /* that frame */
 } shots[MAX_SHOTS];
 static unsigned shot_count, shots_done, manual_shots;
@@ -201,7 +216,7 @@ static int takes_value(const char *a) {
     static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
         "--cdda", "--ramp", "--scale", "--msaa", "--frames", "--load-address", "--states", "--host", "--join",
         "--relay", "--room", "--online-players", "--input-delay", "--rollback", "--rollback-check", "--load-state",
-        "--save-state", "--probe", "--shot"};
+        "--save-state", "--probe", "--shot", "--present-shot"};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
         if (!strcmp(a, all[i])) return 1;
     return 0;
@@ -391,12 +406,16 @@ static int read_boot_file(const char *disc) {
 /* ---- texture packs ------------------------------------------------------------------------------------ */
 
 #define PACK_IMAGE_MAX 8192u        /* a side; larger images are refused */
-#define MAX_READERS 4
+#define MAX_READERS 2
 
 static const char *texture_pack, *texture_dumps;
 static int wait_for_textures;               /* read an image when it is first drawn, and wait for it */
+static int preload_textures;
+static unsigned *resident;                  /* immutable GL names in the pack index's order */
+static size_t resident_count;
 static kr_texpack_index pack;
 static kr_texpack_cache pack_images = {.budget = (size_t)512 << 20};
+static size_t pack_uploaded;                /* replacement texels moved to the GPU since the last blank */
 static struct { uint64_t reads, unreadable, read_ns, ahead, dumped, unwritten; } pack_stats;
 static struct { uint64_t *digests; size_t count, capacity; } dumps;    /* an open-addressing set */
 static kr_texpack_uses uses;                /* how each texture is drawn: FOLDER/textures.tsv */
@@ -421,6 +440,7 @@ static uint32_t *read_image(const char *path, unsigned *width, unsigned *height)
     }
     SDL_DestroySurface(argb);
     SDL_DestroySurface(read);
+    if (texels) kr_texpack_filter(path, *width, *height, texels);
     return texels;
 }
 
@@ -458,7 +478,8 @@ static int SDLCALL reader(void *unused) {
         }
         if (readers.wanted_head == readers.wanted_count) readers.wanted_head = readers.wanted_count = 0;
         if (at == pack.count && readers.done_bytes + readers.held_bytes < pack_images.budget / 10u * 9u) {
-            while (readers.ahead < pack.count && readers.state[readers.ahead]) readers.ahead++;
+            while (readers.ahead < pack.count &&
+                   (readers.state[readers.ahead] || (resident && resident[readers.ahead]))) readers.ahead++;
             if (readers.ahead < pack.count) {
                 at = readers.ahead++;
                 readers.state[at] = 1;
@@ -523,7 +544,7 @@ static void readers_take_in(void) {
     SDL_UnlockMutex(readers.lock);
 }
 
-/* Start the readers: as many as the processor has cores to spare, from one to four. */
+/* Two readers can overlap PNG decoding and I/O. Leave time for the game and audio. */
 static void start_readers(void) {
     int cores = SDL_GetNumLogicalCPUCores();
     unsigned n = cores > 2 ? (unsigned)(cores - 2) : 1u;
@@ -599,6 +620,13 @@ static const uint32_t *pack_replace(void *context, uint64_t digest, unsigned *wi
         }
     }
     if (!image->argb) return NULL;
+    /* Newly visible scenery can need dozens of images at once. Reuse
+     * the regular pending-image path and keep drawing the original in
+     * the meantime. Synchronous capture must still see every image. */
+    if (readers.count && !kr_texpack_upload_room(&pack_uploaded, image->width, image->height)) {
+        *later = 1;
+        return NULL;
+    }
     *width = image->width;
     *height = image->height;
     return image->argb;
@@ -740,10 +768,72 @@ static int open_pack(void) {
     return 1;
 }
 
+static unsigned pack_resident(void *user, uint64_t digest) {
+    (void)user;
+    size_t at = kr_texpack_position(&pack, digest);
+    return at < pack.count ? resident[at] : 0;
+}
+
+/* The GL context owns these images until it closes. No second full pack
+ * in system RAM. Anything left over can still take the streaming path. */
+static int warm_pack(void) {
+    const uint64_t budget = UINT64_C(2048) << 20;
+    uint64_t bytes = 0, start = SDL_GetTicksNS(), next = start;
+    resident = calloc(pack.count, sizeof *resident);
+    if (!resident) {
+        fprintf(stderr, "katana-recomp: no room for the preload index, streaming textures\n");
+        return 1;
+    }
+    for (size_t i = 0; i < pack.count; i++) {
+        uint64_t now = SDL_GetTicksNS();
+        if (now >= next) {
+            SDL_Event event;
+            int skip = 0;
+            while (SDL_PollEvent(&event)) {
+                if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return 0;
+                if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE) skip = 1;
+            }
+            if (skip) break;
+            char title[256];
+            snprintf(title, sizeof title, "%s  |  Loading textures %llu / %llu  |  Esc to skip",
+                     kr_play_name, (unsigned long long)i, (unsigned long long)pack.count);
+            SDL_SetWindowTitle(window, title);
+            int w, h;
+            if (SDL_GetWindowSizeInPixels(window, &w, &h)) {
+                kr_gl_progress(w, h, (float)i / (float)pack.count);
+                SDL_GL_SwapWindow(window);
+            }
+            next = now + UINT64_C(80000000);
+        }
+        unsigned w, h;
+        uint64_t before = SDL_GetTicksNS();
+        uint32_t *texels = read_image(pack.entries[i].path, &w, &h);
+        pack_stats.read_ns += SDL_GetTicksNS() - before;
+        pack_stats.reads++;
+        if (!texels) { pack_stats.unreadable++; continue; }
+        size_t size = kr_texpack_mip_bytes(w, h);
+        if (size && size <= budget - bytes) resident[i] = kr_gl_preload(texels, w, h);
+        free(texels);
+        if (!resident[i]) break;
+        bytes += size;
+        resident_count++;
+    }
+    kr_gl_finish();
+    SDL_SetWindowTitle(window, kr_play_name);
+    fprintf(stderr, "katana-recomp: preloaded %llu of %llu textures (%llu MiB with mipmaps) in %llu ms%s\n",
+            (unsigned long long)resident_count, (unsigned long long)pack.count, (unsigned long long)(bytes >> 20),
+            (unsigned long long)((SDL_GetTicksNS() - start) / 1000000u),
+            resident_count == pack.count ? "" : ", remaining images can load during play");
+    return 1;
+}
+
 /* The drawing asked for, then the context, the window and SDL, in that order. SDL_Quit alone
  * leaves the context to the driver's own end, which can come with drawing still queued: Mesa's
  * llvmpipe then has one thread wait for another that has gone, and the program never ends. */
 static void close_window(void) {
+    stop_readers();     /* also on early exits, before the preload index goes */
+    free(resident);
+    resident = NULL;
     if (context) {
         kr_gl_finish();
         SDL_GL_DestroyContext(context);
@@ -778,18 +868,20 @@ static void finish(int status) {
         fprintf(stderr, "katana-recomp: sound: started %u times, dropped late sound %u times, "
                 "%d to %d ms queued at a frame, played at %.4f to %.4f of its speed\n",
                 audio_stats.starts, audio_stats.drops,
-                audio_stats.least * 1000 / (int)KR_MIXER_RATE, audio_stats.most * 1000 / (int)KR_MIXER_RATE,
+                audio_stats.least * 1000 / (int)kr_mixer_output_rate(), audio_stats.most * 1000 / (int)kr_mixer_output_rate(),
                 (double)audio_stats.slowest, (double)audio_stats.fastest);
     if (texture_pack) {
         unsigned threads = readers.count;
         stop_readers();
         fprintf(stderr, "katana-recomp: texture pack: %llu textures drawn from it", (unsigned long long)s->texture_replacements);
         if (s->texture_waits)
-            fprintf(stderr, " (%llu first drawn as they were, until their image was read)",
+            fprintf(stderr, " (%llu first drawn as they were, until their image was ready)",
                     (unsigned long long)s->texture_waits);
         fprintf(stderr, ", %llu images read (%llu could not be) in %llu ms", (unsigned long long)pack_stats.reads,
                 (unsigned long long)pack_stats.unreadable, (unsigned long long)(pack_stats.read_ns / 1000000u));
-        if (threads)
+        if (resident_count && resident_count == pack.count)
+            fprintf(stderr, ", ready before play\n");
+        else if (threads)
             fprintf(stderr, " on %u threads, %llu of them before they were drawn\n", threads,
                     (unsigned long long)pack_stats.ahead);
         else
@@ -857,6 +949,17 @@ static int save_ppm(const char *path, int shown) {
     uint8_t *rgb = malloc((size_t)w * h * 3u);
     if (!rgb || !kr_gl_read_rgb(rgb, shown)) { free(rgb); return 0; }
     int ok = write_ppm(path, rgb, w, h);
+    free(rgb);
+    return ok;
+}
+
+/* The window back buffer after scaling and overlays. The older --shot
+ * still reads an internal render request, even during a rollback. */
+static int save_presented(const char *path, int width, int height) {
+    if (width <= 0 || height <= 0 || (unsigned)width > SIZE_MAX / 4u / (unsigned)height) return 0;
+    unsigned w = (unsigned)width, h = (unsigned)height;
+    uint8_t *rgb = malloc((size_t)w * h * 3u);
+    int ok = rgb && kr_gl_read_presented(rgb, w, h) && write_ppm(path, rgb, w, h);
     free(rgb);
     return ok;
 }
@@ -1185,7 +1288,7 @@ static uint64_t first_wrong(void) {
 }
 
 static void execute_relaunch(const kr_online_launch_req *req) {
-    char *argv_new[32];
+    char *argv_new[48];
     int n = 0;
     char port_buf[16], room_buf[16], players_buf[16], delay_buf[16], rb_buf[16], scale_buf[16], msaa_buf[16];
     argv_new[n++] = saved_exe;
@@ -1197,12 +1300,18 @@ static void execute_relaunch(const kr_online_launch_req *req) {
     }
     if (saved_bindings[0]) { argv_new[n++] = "--bindings"; argv_new[n++] = saved_bindings; }
     if (saved_textures[0]) { argv_new[n++] = "--textures"; argv_new[n++] = saved_textures; }
+    else argv_new[n++] = "--no-textures";
+    /* A relaunch reads options.txt again. Preserve explicit overrides either way. */
+    argv_new[n++] = hd_audio ? "--hd-audio" : "--no-hd-audio";
+    argv_new[n++] = hd_picture ? "--hd-picture" : "--no-hd-picture";
+    argv_new[n++] = preload_chd ? "--preload-chd" : "--no-preload-chd";
+    argv_new[n++] = preload_textures ? "--preload-textures" : "--no-preload-textures";
+    if (ramp_ms) { argv_new[n++] = "--ramp"; argv_new[n++] = (char *)ramp_ms; }
+    if (cd_path) { argv_new[n++] = "--cdda"; argv_new[n++] = (char *)cd_path; }
     snprintf(scale_buf, sizeof scale_buf, "%u", saved_scale ? saved_scale : 2u);
     argv_new[n++] = "--scale"; argv_new[n++] = scale_buf;
-    if (saved_msaa) {
-        snprintf(msaa_buf, sizeof msaa_buf, "%u", saved_msaa);
-        argv_new[n++] = "--msaa"; argv_new[n++] = msaa_buf;
-    }
+    snprintf(msaa_buf, sizeof msaa_buf, "%u", saved_msaa);
+    argv_new[n++] = "--msaa"; argv_new[n++] = msaa_buf;
     if (saved_wide) argv_new[n++] = "--wide";
     if (fullscreen) argv_new[n++] = "--fullscreen";
     if (!vsync) argv_new[n++] = "--no-vsync";
@@ -1422,6 +1531,7 @@ static void read_input(void) {
                 fullscreen = !fullscreen;
                 SDL_SetWindowFullscreen(window, fullscreen);
             } else if (e.key.scancode == SDL_SCANCODE_F12) {
+                if (hd_picture) { save_present = 1; break; }
                 char name[64];
                 snprintf(name, sizeof name, "katana-frame-%03u.ppm", ++manual_shots);
                 if (save_ppm(name, 1)) fprintf(stderr, "katana-recomp: saved %s\n", name);
@@ -1530,11 +1640,11 @@ static void on_audio(const int16_t *frames, unsigned count, void *user) {
     /* Fast-forward, frames played again after a rollback, or what a loaded state had to make up for. */
     if (audio_skip || again || sound_settling) return;
     int queued = SDL_GetAudioStreamQueued(audio) / 4;
-    if (queued > AUDIO_LIMIT_MS * (int)KR_MIXER_RATE / 1000) {
+    if (queued > AUDIO_LIMIT_MS * (int)kr_mixer_output_rate() / 1000) {
         SDL_ClearAudioStream(audio);
         audio_stats.drops++;
         if (audio_log) fprintf(stderr, "sound: frame %llu dropped %d ms\n", (unsigned long long)frame,
-                               queued * 1000 / (int)KR_MIXER_RATE);
+                               queued * 1000 / (int)kr_mixer_output_rate());
     }
     /* "Nothing to hand over" is the test, not "nothing queued": a stream that is changing
      * the sample rate keeps a few of the last samples back until more arrive. */
@@ -1563,18 +1673,18 @@ static void pace_audio(int fast) {
     if (queued < audio_stats.least) audio_stats.least = queued;
     if (queued > audio_stats.most) audio_stats.most = queued;
     audio_fill += (queued - audio_fill) / 32.0;
-    double ratio = 1.0 + (audio_fill - audio_target) / (4.0 * KR_MIXER_RATE);
+    double ratio = 1.0 + (audio_fill - audio_target) / (4.0 * kr_mixer_output_rate());
     float speed = (float)(ratio < 0.99 ? 0.99 : ratio > 1.01 ? 1.01 : ratio);
     SDL_SetAudioStreamFrequencyRatio(audio, speed);
     if (speed < audio_stats.slowest) audio_stats.slowest = speed;
     if (speed > audio_stats.fastest) audio_stats.fastest = speed;
     if (audio_log && frame % 60u == 0)
         fprintf(stderr, "sound: frame %llu queue %d ms (smoothed %d) speed %.4f\n", (unsigned long long)frame,
-                queued * 1000 / (int)KR_MIXER_RATE, (int)(audio_fill * 1000.0 / KR_MIXER_RATE), (double)speed);
+                queued * 1000 / (int)kr_mixer_output_rate(), (int)(audio_fill * 1000.0 / kr_mixer_output_rate()), (double)speed);
 }
 
 static void open_audio(void) {
-    const SDL_AudioSpec spec = {SDL_AUDIO_S16LE, 2, (int)KR_MIXER_RATE};
+    const SDL_AudioSpec spec = {SDL_AUDIO_S16LE, 2, (int)kr_mixer_output_rate()};
     if (mute || unthrottled) return;             /* faster than real time has nothing to listen to */
     if (SDL_InitSubSystem(SDL_INIT_AUDIO))
         audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
@@ -1590,7 +1700,12 @@ static void open_audio(void) {
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(audio), &device, &piece) && device.freq > 0)
         piece_ms = piece * 1000 / device.freq;
     int target_ms = 40 + piece_ms < 60 ? 60 : 40 + piece_ms > 200 ? 200 : 40 + piece_ms;
-    audio_target = target_ms * (int)KR_MIXER_RATE / 1000;
+    /* Keep the ordinary response time unless the user chose HD sound
+     * with preloading. Two more blanks cover short bursts of work as
+     * scenery changes. Longer host stalls still show up in the counts. */
+    if (hd_audio && (preload_chd || resident_count)) target_ms = target_ms < 167 ? target_ms + 33 : 200;
+    audio_target = target_ms * spec.freq / 1000;
+    if (hd_audio) fprintf(stderr, "katana-recomp: HD audio at %d Hz\n", spec.freq);
     audio_log = getenv("KR_LOG_SOUND") != NULL;
     fprintf(stderr, "katana-recomp: sound: %s, %d Hz in pieces of %d ms, %d ms kept queued\n",
             SDL_GetCurrentAudioDriver(), device.freq, piece_ms, target_ms);
@@ -1951,6 +2066,7 @@ static void on_vblank(kr_ctx *c) {
         execute_relaunch(NULL);
     }
     readers_take_in();                          /* images read in the background */
+    pack_uploaded = 0;
 
     if (kr_overlay_has_callbacks() && kr_overlay_is_modal()) {
         kr_gl_overlay_restore();
@@ -1964,6 +2080,21 @@ static void on_vblank(kr_ctx *c) {
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     kr_gl_present(w, h);
+    if (save_present) {
+        char name[64];
+        snprintf(name, sizeof name, "katana-frame-%03u.ppm", ++manual_shots);
+        if (save_presented(name, w, h)) fprintf(stderr, "katana-recomp: saved %s\n", name);
+        save_present = 0;
+    }
+    for (unsigned i = 0; i < shot_count; i++) {
+        if (!shots[i].presented || shots[i].done || shots[i].request != frame) continue;
+        if (!save_presented(shots[i].path, w, h)) finish(1);
+        fprintf(stderr, "katana-recomp: presented frame %llu render %llu, %d x %d\n",
+                (unsigned long long)frame, (unsigned long long)kr_gl_shown(), w, h);
+        shots[i].done = 1;
+        shots_done++;
+    }
+    if (shot_count && shots_done == shot_count && !frame_limit) finish(0);
     if (log_shown)
         fprintf(stderr, "katana-recomp: shown: frame %llu render %llu\n", (unsigned long long)frame, (unsigned long long)kr_gl_shown());
     if (plays_again) wait_for(kr_pace_even(&pace, SDL_GetTicksNS()));
@@ -1995,7 +2126,7 @@ static void on_render(int incomplete) {
     requests++;
     int shooting = 0;
     for (unsigned i = 0; i < shot_count; i++)
-        if (shots[i].request == requests && !shots[i].done) shooting = 1;
+        if (!shots[i].presented && shots[i].request == requests && !shots[i].done) shooting = 1;
     if (again && !shooting) {
         /* A capture can depend on earlier draws to the same buffer, for example the upper
          * half of a split screen. Rebuild it on the GPU while a capture is outstanding.
@@ -2014,7 +2145,7 @@ static void on_render(int incomplete) {
         kr_overlay_run_draw();
     }
     for (unsigned i = 0; i < shot_count; i++) {
-        if (shots[i].request != requests || shots[i].done) continue;
+        if (shots[i].presented || shots[i].request != requests || shots[i].done) continue;
         if (rollback) {                         /* kept until its frame is final, drawn again if it is played again */
             kr_gl_size(&shots[i].width, &shots[i].height);
             free(shots[i].rgb);
@@ -2041,11 +2172,12 @@ static void *load_gl(const char *name) {
 
 static int usage(const char *program) {
     fprintf(stderr,
-            "usage: %s [DISC | 1ST_READ.BIN --disc DISC] [--cdda AUDIO] [--ramp MS] [--bindings FILE]\n"
-            "       [--memory FOLDER] [--textures FOLDER [--wait-for-textures]] [--dump-textures FOLDER]\n"
-            "       [--scale N] [--msaa 0|2|4|8] [--wide] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
+            "usage: %s [DISC | 1ST_READ.BIN --disc DISC] [--cdda AUDIO] [--ramp MS] [--hd-audio] [--bindings FILE]\n"
+            "       [--memory FOLDER] [--textures FOLDER [--preload-textures] [--wait-for-textures]]\n"
+            "       [--dump-textures FOLDER] [--preload-chd]\n"
+            "       [--scale N] [--msaa 0|2|4|8] [--hd-picture] [--wide] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
             "       [--agent-stdio]  (isolated offline driver, explicit disc required)\n"
-            "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
+            "       [--frames N] [--shot REQUEST=FILE.ppm] [--present-shot FRAME=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
             "       [--host [ADDRESS:]PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
             "       [--rollback FRAMES] [--rollback-check FRAMES] [--no-port]\n"
@@ -2058,9 +2190,15 @@ static int usage(const char *program) {
             "AUDIO holds a folder disc's music as written by tools/dcdisc.py audio (default: KR_CDDA,\n"
             "then DISC); an image holds its own. --ramp softens level and pan changes\n"
             "on a sounding voice over MS milliseconds (0 to 20; default 0, as the game asks).\n"
+            "--hd-audio enhances low-rate voices and outputs the complete mix at 48 kHz with linked peak protection.\n"
+            "--preload-chd reads the compressed CHD before play (up to 1 GiB and one eighth of system RAM).\n"
+            "--preload-textures uploads up to 2 GiB of pack images before play. Esc skips the rest.\n"
+            "--no-hd-audio, --no-hd-picture and --no-textures turn off those options from options.txt.\n"
             "--memory keeps the memory units in FOLDER, so the game can save: A1.bin is the one\n"
             "in port A, made if missing; A2.bin to D2.bin are used if they are there.\n"
             "--textures draws a texture pack's PNG images in place of the game's textures;\n"
+            "--hd-picture filters the completed picture as it fits the window;\n"
+            "--present-shot captures that window before swap, by video frame instead of render request;\n"
             "--dump-textures writes the game's textures as PNG images named for a pack;\n"
             "--wait-for-textures reads each pack image when first drawn, and waits for it.\n"
             "Without --bindings: arrows or WASD are the direction pad, J K U I = A B X Y,\n"
@@ -2217,6 +2355,43 @@ static void log_to(const char *path) {
 #endif
 }
 
+/* Some of the compiled game runs for the first time deep into a level.
+ * On a busy volume even one demand read there can outlast the audio
+ * queue. With preloading requested, bring our own read-only image pages
+ * in before starting the clocks. Do not lock them or touch other modules. */
+static void warm_player(void) {
+#ifdef _WIN32
+    if (!preload_chd && !resident_count) return;
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    void *base = GetModuleHandleW(NULL);
+    MEMORY_BASIC_INFORMATION region;
+    size_t read = 0, limit = (size_t)64 << 20;
+    uint64_t start = SDL_GetTicksNS();
+    for (uintptr_t p = (uintptr_t)base; p && VirtualQuery((void *)p, &region, sizeof region)
+             && region.AllocationBase == base && region.RegionSize && region.RegionSize <= UINTPTR_MAX - p;
+             p += region.RegionSize) {
+        if (region.State != MEM_COMMIT || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+            !(region.Protect & (PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY))) continue;
+        if (region.RegionSize > limit - read) break;
+        const volatile unsigned char *bytes = (const volatile unsigned char *)p;
+        for (size_t i = 0; i < region.RegionSize; i += info.dwPageSize) (void)bytes[i];
+        read += region.RegionSize;
+    }
+    fprintf(stderr, "katana-recomp: brought in %llu KiB of the player in %llu ms\n",
+            (unsigned long long)(read >> 10), (unsigned long long)((SDL_GetTicksNS() - start) / 1000000u));
+#endif
+}
+
+static void cache_disc(void) {
+    if (!preload_chd) return;
+    int ram = SDL_GetSystemRAM();
+    uint64_t max_mib = ram < 0 ? 0u : ram > 8192 ? 1024u : (unsigned)ram / 8u;
+    uint64_t bytes = kr_disc_preload_chd(max_mib << 20);
+    if (bytes) fprintf(stderr, "katana-recomp: preloaded CHD (%llu bytes)\n", (unsigned long long)bytes);
+    else fprintf(stderr, "katana-recomp: no eligible CHD or could not cache it, reading on demand\n");
+}
+
 int main(int argc, char **argv) {
     const char *boot = NULL, *disc = getenv("KR_DISC"), *memory = NULL, *join = NULL, *relay = NULL;
     int hosting = 0, relay_host = 0, memory_from_file = 0, base_given = 0;
@@ -2272,6 +2447,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--unthrottled")) unthrottled = 1;
         else if (!strcmp(a, "--no-vsync")) vsync = 0;
         else if (!strcmp(a, "--mute")) mute = 1;
+        else if (!strcmp(a, "--hd-audio")) hd_audio = 1;
+        else if (!strcmp(a, "--no-hd-audio")) hd_audio = 0;
+        else if (!strcmp(a, "--preload-chd")) preload_chd = 1;
+        else if (!strcmp(a, "--no-preload-chd")) preload_chd = 0;
+        else if (!strcmp(a, "--preload-textures")) preload_textures = 1;
+        else if (!strcmp(a, "--no-preload-textures")) preload_textures = 0;
+        else if (!strcmp(a, "--hd-picture")) hd_picture = 1;
+        else if (!strcmp(a, "--no-hd-picture")) hd_picture = 0;
+        else if (!strcmp(a, "--no-textures")) { texture_pack = NULL; saved_textures[0] = 0; }
         else if (!strcmp(a, "--print-bindings")) print_bindings = 1;
         else if (!strcmp(a, "--bindings") && value) {
             if (!kr_input_load(value)) return 2;         /* it has said what is wrong, and where */
@@ -2287,12 +2471,13 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--dump-textures") && value) { texture_dumps = value; i++; }
         else if (!strcmp(a, "--wait-for-textures")) wait_for_textures = 1;
-        else if (!strcmp(a, "--cdda") && value) { kr_disc_cdda(value); i++; }
+        else if (!strcmp(a, "--cdda") && value) { cd_path = value; kr_disc_cdda(value); i++; }
         else if (!strcmp(a, "--ramp") && value) {
             char *end;
             double ms = strtod(value, &end);
             if (!*value || *end || !(ms >= 0.0 && ms <= 20.0)) return usage(argv[0]);
             ramp_frames = (unsigned)(ms * KR_MIXER_RATE / 1000.0 + 0.5);
+            ramp_ms = value;
             i++;
         }
         else if (!strcmp(a, "--scale") && value) { scale = (unsigned)strtoul(value, NULL, 10); i++; }
@@ -2357,11 +2542,12 @@ int main(int argc, char **argv) {
             if (sscanf(value, "%d,%d", &probe_x, &probe_y) != 2 || probe_x < 0 || probe_y < 0) return usage(argv[0]);
             i++;
         }
-        else if (!strcmp(a, "--shot") && value) {
+        else if ((!strcmp(a, "--shot") || !strcmp(a, "--present-shot")) && value) {
             char *end;
             uint64_t request = strtoull(value, &end, 10);
             if (!request || *end != '=' || !end[1] || shot_count == MAX_SHOTS) return usage(argv[0]);
             shots[shot_count].request = request;
+            shots[shot_count].presented = !strcmp(a, "--present-shot");
             shots[shot_count++].path = end + 1;
             i++;
         }
@@ -2448,6 +2634,7 @@ int main(int argc, char **argv) {
             SDL_Quit();
             return 1;
         }
+        cache_disc();     /* before opening the window or starting the sound clock */
     }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -2473,6 +2660,11 @@ int main(int argc, char **argv) {
         close_window();
         return 1;
     }
+    if (hd_picture) {
+        hd_picture = kr_gl_hd_picture();
+        fprintf(stderr, "katana-recomp: %s\n", hd_picture ? "HD picture enabled" :
+                "HD picture unavailable, using linear scaling");
+    }
     if (texture_dumps && !SDL_CreateDirectory(texture_dumps)) {
         fprintf(stderr, "katana-recomp: cannot make %s for textures: %s\n", texture_dumps, SDL_GetError());
         close_window();
@@ -2480,21 +2672,32 @@ int main(int argc, char **argv) {
     }
     if (texture_dumps) read_uses();
     if (texture_pack) {
-        /* Images read are kept up to an eighth of the memory, from 512 MB to 2 GB. */
-        int ram = SDL_GetSystemRAM();
-        size_t budget = (size_t)(ram > 0 ? ram : 4096) / 8u;
-        pack_images.budget = (budget < 512u ? 512u : budget > 2048u ? 2048u : budget) << 20;
-        if (!wait_for_textures && pack.count) start_readers();
+        if (preload_textures && pack.count && !warm_pack()) {
+            close_window();
+            return 0;
+        }
+        if (!wait_for_textures && pack.count > resident_count) {
+            /* Only a subset of a large pack is visible at a time. Leave
+             * space for the disc cache and the GPU's copies of the images. */
+            pack_images.budget = (size_t)320 << 20;
+            start_readers();
+        } else {
+            int ram = SDL_GetSystemRAM();
+            size_t budget = (size_t)(ram > 0 ? ram : 4096) / 8u;
+            pack_images.budget = (budget < 512u ? 512u : budget > 2048u ? 2048u : budget) << 20;
+        }
     }
     if (texture_pack || texture_dumps)
         kr_gl_texture_hooks_set(&(kr_gl_texture_hooks){texture_pack ? pack_replace : NULL,
                                                        texture_dumps ? pack_dump : NULL, NULL,
-                                                       texture_dumps ? pack_use : NULL});
+                                                       texture_dumps ? pack_use : NULL,
+                                                       resident_count ? pack_resident : NULL});
     if (!agent_stdio) {
         open_pads();
         hold_mouse(1);
     }
 
+    kr_mixer_set_hd(hd_audio && !mute && !unthrottled);
     kr_runtime_init();
     kr_files_register_state();
     kr_backup_register_state();
@@ -2586,7 +2789,9 @@ int main(int argc, char **argv) {
         close_window();
         return 1;
     }
+    if (disc && !player_mode) cache_disc();
     kr_host_attach(&host);
+    warm_player();
     open_audio();
     second_start = SDL_GetTicksNS();
     kr_run(c, base);

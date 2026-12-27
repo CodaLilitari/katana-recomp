@@ -90,6 +90,24 @@ static uint32_t *texels(unsigned n, uint32_t value) {
     return p;
 }
 
+static void test_upload_room(void) {
+    assert(!kr_texpack_mip_bytes(0, 50));
+    assert(!kr_texpack_mip_bytes(8193, 1));
+    assert(kr_texpack_mip_bytes(1, 1) == 4);
+    assert(kr_texpack_mip_bytes(7, 3) == 4 * (21 + 3 + 1));
+    assert(kr_texpack_mip_bytes(1, 8) == 4 * (8 + 4 + 2 + 1));
+    assert(kr_texpack_mip_bytes(8192, 8192) == 357913940);
+    size_t used = 0;
+    assert(kr_texpack_upload_room(&used, 512, 512));
+    assert(!kr_texpack_upload_room(&used, 1024, 1024));
+    for (unsigned i = 1; i < 4; i++) assert(kr_texpack_upload_room(&used, 512, 512));
+    assert(!kr_texpack_upload_room(&used, 1, 1) && used == 1024u * 1024u);
+    used = 0;
+    assert(!kr_texpack_upload_room(&used, 0, 128));
+    assert(kr_texpack_upload_room(&used, 2048, 2048));
+    assert(!kr_texpack_upload_room(&used, 16, 16));
+}
+
 static void test_cache(void) {
     kr_texpack_cache cache = {.budget = 100};       /* six images of 16 bytes fit */
     assert(!kr_texpack_cached(&cache, 1));
@@ -241,10 +259,39 @@ static void test_frame_copy(void) {
     free(tex);
 }
 
+static void test_per_image_filters(void) {
+    enum { W = 21, H = 13 };
+    uint32_t a[W*H], original[W*H];
+    for (unsigned i = 0; i < W*H; i++) a[i] = ((i % W) < 9 ? 0u : 0xFF000000u) | 0x00CDEFA1u;
+    memcpy(original, a, sizeof a);
+    kr_texpack_filter("kr-coverage-folder/1234.png", W, H, a);
+    kr_texpack_filter("kr-gradient-1234.png", W, H, a);   /* not opaque */
+    assert(!memcmp(a, original, sizeof a));
+    kr_texpack_filter("pack\\kr-coverage-1234.png", W, H, a);
+    for (unsigned i = 0; i < W*H; i++) {
+        assert((a[i] & 0xFFFFFFu) == 0xCDEFA1u);
+        assert(a[i] == a[i % W]);                        /* rectangular image, clamped borders */
+    }
+    assert(!(a[0] >> 24) && (a[W-1] >> 24) == 255u);
+    assert((a[8] >> 24) > 0 && (a[8] >> 24) < 128 && (a[9] >> 24) > 128 && (a[9] >> 24) < 255);
+    memcpy(original, a, sizeof a);
+    kr_texpack_filter("kr-coverage-1234.png", W, H, a);  /* preserve authored alpha */
+    assert(!memcmp(a, original, sizeof a));
+    for (unsigned i = 0; i < W*H; i++) a[i] = i % 2 ? 0xFF808080u : 0xFF7A7678u;
+    a[0] = 0xFFEE2200u;
+    kr_texpack_filter("pack/kr-gradient-1234.png", W, H, a);
+    assert(a[0] == 0xFFEE2200u);                          /* high-contrast edge */
+    assert(a[W*6+9] == 0xFF7D7B7Cu && a[W*6+10] == a[W*6+9]);
+    kr_texpack_filter("kr-coverage-1234.png", 2, 1, a);
+    assert(a[0] == 0xFFEE2200u);
+}
+
 int main(void) {
+    test_per_image_filters();
     test_digest();
     test_names();
     test_index();
+    test_upload_room();
     test_cache();
     test_uses();
     test_frame_copy();

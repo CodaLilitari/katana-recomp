@@ -17,6 +17,8 @@
 
 #include <string.h>
 
+static void hd_reset(void);
+
 #define PHASE_BITS   18u
 #define PHASE_ONE    (1u << PHASE_BITS)
 #define RELEASE      159u            /* 3.6 ms at 44.1 kHz: the fastest release rate */
@@ -143,6 +145,7 @@ void kr_mixer_reset(const uint8_t *memory, uint32_t size) {
      * game cannot observe it. */
     kr_state_block("mixer-voices", voices, sizeof voices, KR_STATE_HOST);
     kr_state_block("mixer-rendered", &rendered, sizeof rendered, KR_STATE_HOST);
+    hd_reset();
 }
 
 
@@ -234,6 +237,8 @@ static void fetch(voice *v) {
     v->s1 = v->x;
 }
 
+#include "kr_mixer_hd.h"
+
 /* ---- requests ----------------------------------------------------------------------------- */
 
 static voice *get(unsigned index) { return index < KR_MIXER_VOICES ? &voices[index] : NULL; }
@@ -307,6 +312,7 @@ void kr_mixer_key_on(unsigned index, int loop) {
     set_gain(v);
     v->ramp_left = 0;                               /* a start is not a change: it begins at its own gain */
     v->playing = v->ending = 0;
+    if (hd_enabled) memset(&hd.voice[index], 0, sizeof hd.voice[index]);
     v->release = 0;
     if (!v->live.length || v->live.start >= v->live.end) return;
     v->position = v->phase = 0;
@@ -338,8 +344,11 @@ uint32_t kr_mixer_position(unsigned index) {
 /* ---- mixing ------------------------------------------------------------------------------- */
 
 static void mix(voice *v, int32_t *out, unsigned count) {
+    hd_window window;
+    if (hd_enabled) hd_begin(&window, v);
     for (unsigned i = 0; i < count && v->playing; i++) {
-        int32_t sample = v->s0 + (int32_t)(((int64_t)(v->s1 - v->s0) * (int32_t)v->phase) >> PHASE_BITS);
+        int32_t sample = hd_enabled ? hd_sample(&window, v) :
+            v->s0 + (int32_t)(((int64_t)(v->s1 - v->s0) * (int32_t)v->phase) >> PHASE_BITS);
         int32_t left = v->gain_l, right = v->gain_r;
         if (v->ramp_left) {
             v->ramp_left--;
@@ -351,8 +360,10 @@ static void mix(voice *v, int32_t *out, unsigned count) {
             right = (int32_t)((int64_t)right * v->release / RELEASE);
             if (!--v->release) v->playing = 0;
         }
-        out[2u * i] += (sample * left) >> 15;
-        out[2u * i + 1u] += (sample * right) >> 15;
+        /* The optional interpolator may overshoot 16 bits. Leave room until
+         * all voices, the disc and game audio have been mixed together. */
+        out[2u * i] += (int32_t)(((int64_t)sample * left) >> 15);
+        out[2u * i + 1u] += (int32_t)(((int64_t)sample * right) >> 15);
 
         v->phase += v->live.step;
         for (uint32_t steps = v->phase >> PHASE_BITS; steps && v->playing; steps--) {
@@ -364,9 +375,11 @@ static void mix(voice *v, int32_t *out, unsigned count) {
             v->position = v->next_index;
             v->s0 = v->s1;
             fetch(v);
+            if (hd_enabled) hd_step(&window);
         }
         v->phase &= PHASE_ONE - 1u;
     }
+    if (hd_enabled) memcpy(window.history->past, window.x, sizeof window.history->past);
 }
 
 void kr_mixer_render(uint64_t tick) {
@@ -390,8 +403,11 @@ void kr_mixer_render(uint64_t tick) {
                 }
         }
         if (preclip) preclip(sum, count, preclip_user);
-        for (unsigned i = 0; i < 2u * count; i++) out[i] = (int16_t)clamp16(sum[i]);
-        sink(out, count, sink_user);
+        if (hd_enabled) hd_output(sum, count);
+        else {
+            for (unsigned i = 0; i < 2u * count; i++) out[i] = (int16_t)clamp16(sum[i]);
+            sink(out, count, sink_user);
+        }
         rendered += count;
     }
 }
