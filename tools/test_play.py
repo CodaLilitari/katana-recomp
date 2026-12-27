@@ -6,7 +6,8 @@ packs: write the scene's texture out, and draw the scene with a pack made from i
 and a gamepad on SDL's event queue and compare the controller the game would be given,
 frame by frame (docs/input.md). Then check save states (docs/state.md): F5 and F9 in one
 run, and a state written at one safe point and loaded by another process, with every safe
-point's fingerprints the same wherever it comes again.
+point's fingerprints the same wherever it comes again. Also check high-quality audio
+with synthetic tones and scaled presentations in a hidden OpenGL window.
 
 Needs SDL3 development files, an OpenGL 3.3 driver and a display. On Linux without a
 display it uses xvfb-run when that is installed (Mesa's software renderer is enough).
@@ -207,18 +208,20 @@ def check_read_back(run, exe, boot, tmp, env):
     for i in range(0, len(rgb), 3):
         v = (rgb[i] >> 3) << 10 | (rgb[i + 1] >> 3) << 5 | rgb[i + 2] >> 3
         expected += bytes((v & 255, v >> 8))
-    for scale in ("1", "3"):
-        out = tmp / f"read-back-{scale}.bin"
-        result = subprocess.run([*run, exe, boot, "--scale", scale, "--unthrottled", "--mute", "--frames", "4"],
+    for scale, options in (("1", []), ("3", []), ("3", ["--refined", "--msaa", "4"])):
+        suffix = "-refined" if options else ""
+        out = tmp / f"read-back-{scale}{suffix}.bin"
+        result = subprocess.run([*run, exe, boot, "--scale", scale, *options, "--hidden",
+                                 "--unthrottled", "--mute", "--frames", "4"],
                                 cwd=tmp, env={**env, "AFTERGLOW_READ_BACK": str(out)}, capture_output=True,
                                 text=True, timeout=120)
         log = result.stdout + result.stderr
         if result.returncode or not out.is_file() or "1 frames the game read back, drawn again on the CPU" not in log:
-            return f"read back at scale {scale}: status {result.returncode}\n{log}"
+            return f"read back at scale {scale}{suffix}: status {result.returncode}\n{log}"
         got = out.read_bytes()
         if got != bytes(expected):
             wrong = sum(1 for i in range(0, len(got), 2) if got[i:i + 2] != expected[i:i + 2])
-            return f"read back at scale {scale}: {wrong} of {width * height} pixels differ from the CPU preview"
+            return f"read back at scale {scale}{suffix}: {wrong} of {width * height} pixels differ from the CPU preview"
     return None
 
 
@@ -433,20 +436,6 @@ def check_textures(run, exe, boot, tmp, env, original):
     if share < REQUIRED:
         return f"--textures with the lens at twice the size: {share:.4%} of pixels within {TOLERANCE}/255 (worst {worst})"
 
-    # Read in the background, as when playing: the first frame draws the lens as it was, and a
-    # later one draws the pack's (paced to real time, so the reader has had time).
-    result = subprocess.run([*run, exe, boot, "--scale", "1", "--no-vsync", "--mute", "--textures", "pack",
-                             "--shot", f"40={tmp / 'later.ppm'}"], cwd=tmp, env=dict(env, KR_TEXTURE_READ_DELAY="200"),
-                            capture_output=True, text=True, timeout=120)
-    log = result.stdout + result.stderr
-    waited = re.search(r"texture pack: (\d+) textures drawn from it \(1 first drawn as they were, until their image "
-                       r"was read\), 1 images read \(0 could not be\) in \d+ ms on \d+ threads", log)
-    if result.returncode or not waited or int(waited.group(1)) < 1:
-        return f"--textures read in the background: status {result.returncode}\n{log}"
-    share, worst = compare(read_png(REFERENCE), read_ppm(tmp / "later.ppm"))
-    if share < REQUIRED:
-        return f"--textures read in the background: {share:.4%} of pixels within {TOLERANCE}/255 (worst {worst})"
-
     # A clear image instead: the lights the lens drew are gone, and nothing else changes.
     write_png(pack / "lights" / f"lens-{digest:016x}.png", 128, 128, bytes(128 * 128 * 4))
     status, log = draw("--textures", "pack", "--wait-for-textures", shot=tmp / "cleared.ppm")
@@ -455,6 +444,21 @@ def check_textures(run, exe, boot, tmp, env, original):
     brighter = sum(after[i] > before[i] + TOLERANCE for i in range(len(before)))
     if status or darker < len(before) // 3 // 50 or brighter:
         return f"--textures with a clear lens: status {status}, {darker} pixels darker, {brighter} channels brighter\n{log}"
+
+    # Queue the clear image on the first request. Compare both sides of
+    # the change with the corresponding synchronous pictures. Using a
+    # different image here catches a loader that never replaces the lens.
+    result = subprocess.run([*run, exe, boot, "--scale", "1", "--no-vsync", "--mute", "--textures", "pack",
+                             "--shot", f"1={tmp / 'first.ppm'}", "--shot", f"40={tmp / 'later.ppm'}"],
+                            cwd=tmp, env=dict(env, KR_TEXTURE_READ_DELAY="50"),
+                            capture_output=True, text=True, timeout=120)
+    log = result.stdout + result.stderr
+    waited = re.search(r"texture pack: (\d+) textures drawn from it \(1 first drawn as they were, until their image "
+                       r"was read\), 1 images read \(0 could not be\) in \d+ ms on \d+ threads", log)
+    if result.returncode or not waited or int(waited.group(1)) < 1:
+        return f"--textures read in the background: status {result.returncode}\n{log}"
+    if read_ppm(tmp / "first.ppm")[2] != before or read_ppm(tmp / "later.ppm")[2] != after:
+        return "--textures read in the background: expected the original lens first, then the clear replacement"
 
     status, log = draw("--textures", "no-such-pack", shot=tmp / "none.ppm")
     if status != 1 or "cannot read the texture pack no-such-pack" not in log:
@@ -483,6 +487,26 @@ def compare(expected, actual):
     return close / (len(a) // 3), worst
 
 
+def check_desktop(cc, flags, libs, wrapper, tmp):
+    """Isolate output tests from the game clock and a physical audio device."""
+    tests = {
+        "hifi": ("src/mixer", "src/state", "src/sha256", "play/hifi"),
+        "presentation": ("src/geometry", "src/material", "src/texture", "src/sample",
+                         "src/raster", "play/sprite", "play/texpack", "play/gl"),
+    }
+    for name, units in tests.items():
+        sources = [ROOT / "tests" / f"test_{name}.c"]
+        for unit in units:
+            part, base = unit.split("/")
+            sources.append(ROOT / "runtime" / part / f"kr_{base}.c")
+        exe = tmp / (name + (".exe" if os.name == "nt" else ""))
+        link = list(libs) + ([] if os.name == "nt" else ["-lm"])
+        subprocess.run([cc, *flags, "-DKR_GL_SCENE_ONLY", *sources, *link, "-o", exe],
+                       check=True, cwd=tmp, timeout=180)
+        cmd = [*wrapper, exe] if name == "presentation" else [exe, tmp]
+        subprocess.run(cmd, check=True, cwd=tmp, timeout=90)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -504,7 +528,8 @@ def main(argv=None):
         print(f"skipped: {exc}")
         return 77
     wrapper = []
-    if os.name != "nt" and sys.platform != "darwin" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+    if (os.name != "nt" and sys.platform != "darwin" and os.environ.get("SDL_VIDEODRIVER") != "offscreen"
+            and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))):
         if not shutil.which("xvfb-run"):
             print("skipped: no display and no xvfb-run")
             return 77
@@ -528,6 +553,7 @@ def main(argv=None):
                        check=True, cwd=tmp, timeout=300)
         if dll and dll.is_file():
             shutil.copy2(dll, tmp / dll.name)
+        check_desktop(cc, flags, libs, wrapper, tmp)
         boot = tmp / "empty-test.bin"
         boot.write_bytes(bytes(2))
         frame = tmp / "frame.ppm"

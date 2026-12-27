@@ -161,13 +161,16 @@ static const char vertex_source[] =
     "}\n";
 
 /* u_flags: 1 textured, 2 offset colour, 4 use vertex alpha, 8 ignore texture alpha,
- * 16 punch-through, 32 colour clamp. The order of operations follows kr_shade and
+ * 16 punch-through, 32 colour clamp, 64 reconstruct a magnified point sample,
+ * 128 interpolate in premultiplied alpha, 256 resolve cutout coverage with MSAA,
+ * 512 reconstruct magnified YUV video rectangles. The order of operations follows kr_shade and
  * kr_fog in the CPU reference.
  *
  * v_rect, when its low u is not above its high u, is the texture rectangle of a sprite
  * drawn above scale 1 (see add_sprite): its samples are kept half a texel inside it. */
 static const char fragment_source[] =
     "#version 330 core\n"
+    "vec4 film(sampler2D src, vec2 uv, vec4 rect);\n"
     "in vec2 v_uv;\n"
     "in vec4 v_base;\n"
     "in vec4 v_offset;\n"
@@ -194,18 +197,65 @@ static const char fragment_source[] =
     "    vec2 pair = texelFetch(u_fog_table, ivec2(int(e) * 16 + int(bin), 0), 0).rg;\n"
     "    return mix(pair.r, pair.g, scaled - bin);\n"
     "}\n"
+    /* Four straight-alpha samples. Premultiplying before the blend keeps
+     * the colour of transparent neighbours out of moving HUD glyphs. */
+    "vec4 smooth_point(vec2 uv, float alpha) {\n"
+    "    vec2 sz = vec2(textureSize(u_texture, 0));\n"
+    "    vec2 p = uv * sz - 0.5;\n"
+    "    vec2 f = fract(p);\n"
+    /* Keep small strokes legible. Cutouts need a narrower transition
+     * than blended fog, sparks, and gradients. */
+    "    if ((u_flags & 16) != 0) f = smoothstep(vec2(0.10), vec2(0.90), f);\n"
+    "    vec2 o = (floor(p) + 0.5) / sz;\n"
+    "    vec2 d = 1.0 / sz;\n"
+    "    vec4 a = textureLod(u_texture, o, 0.0);\n"
+    "    vec4 b = textureLod(u_texture, o + vec2(d.x, 0.0), 0.0);\n"
+    "    vec4 c = textureLod(u_texture, o + vec2(0.0, d.y), 0.0);\n"
+    "    vec4 e = textureLod(u_texture, o + d, 0.0);\n"
+    /* For punch-through, test the four source texels before filtering.
+     * Testing the blended alpha instead can erase small type entirely. */
+    "    if ((u_flags & 16) != 0) {\n"
+    "        vec4 coverage = step(vec4(u_alpha_ref), floor(vec4(a.a, b.a, c.a, e.a) * alpha * 255.0 + 0.5));\n"
+    "        a.a = coverage.x; b.a = coverage.y; c.a = coverage.z; e.a = coverage.w;\n"
+    "    }\n"
+    "    if ((u_flags & 128) != 0) {\n"
+    "        a.rgb *= a.a; b.rgb *= b.a; c.rgb *= c.a; e.rgb *= e.a;\n"
+    "    }\n"
+    "    vec4 r = mix(mix(a, b, f.x), mix(c, e, f.x), f.y);\n"
+    "    if ((u_flags & 128) != 0 && r.a > 0.0) r.rgb /= r.a;\n"
+    "    return r;\n"
+    "}\n"
     "void main() {\n"
     "    float q = gl_FragCoord.w;\n"
     "    vec4 base = v_base;\n"
     "    if ((u_flags & 4) == 0) base.a = 1.0;\n"
+    "    float cutout = -1.0;\n"
     "    vec4 c = base;\n"
     "    if ((u_flags & 1) != 0) {\n"
     "        vec2 dx = dFdx(v_uv), dy = dFdy(v_uv);\n"
     "        vec4 t;\n"
-    "        if (v_rect.x <= v_rect.z) {\n"
+    "        bool sprite = v_rect.x <= v_rect.z;\n"
+    "        vec2 uv = v_uv;\n"
+    "        if (sprite) {\n"
     "            vec2 half_texel = 0.5 / vec2(textureSize(u_texture, 0));\n"
     "            vec2 low = v_rect.xy + half_texel;\n"
-    "            t = textureGrad(u_texture, clamp(v_uv, low, max(v_rect.zw - half_texel, low)), dx, dy);\n"
+    "            uv = clamp(v_uv, low, max(v_rect.zw - half_texel, low));\n"
+    "        }\n"
+    "        vec2 res = vec2(textureSize(u_texture, 0));\n"
+    "        bool larger = max(length(dx * res), length(dy * res)) < 1.0;\n"
+    "        if ((u_flags & 512) != 0 && larger && v_rect.y < v_rect.w) {\n"
+    "            t = film(u_texture, v_uv, sprite ? v_rect : v_rect.zyxw);\n"
+    "        } else if ((u_flags & 64) != 0 && larger) {\n"
+    "            if (v_rect.x > v_rect.z && v_rect.y < v_rect.w) {\n"
+    "                vec2 sz = vec2(textureSize(u_texture, 0));\n"
+    "                vec2 low = (floor(v_rect.zy * sz) + 0.5) / sz;\n"
+    "                vec2 high = (ceil(v_rect.xw * sz) - 0.5) / sz;\n"
+    "                uv = clamp(uv, low, high);\n"
+    "            }\n"
+    "            t = smooth_point(uv, u_shading == 3 ? base.a : 1.0);\n"
+    "            if ((u_flags & 16) != 0) cutout = t.a;\n"
+    "        } else if (sprite) {\n"
+    "            t = textureGrad(u_texture, uv, dx, dy);\n"
     "        } else {\n"
     "            t = texture(u_texture, v_uv);\n"
     "        }\n"
@@ -216,12 +266,14 @@ static const char fragment_source[] =
     "        else c = vec4(base.rgb * t.rgb, base.a * t.a);\n"
     "        if ((u_flags & 2) != 0) c.rgb = min(c.rgb + v_offset.rgb, vec3(1.0));\n"
     "    }\n"
-    "    if ((u_flags & 16) != 0 && floor(c.a * 255.0 + 0.5) < u_alpha_ref) discard;\n"
+    "    if (cutout >= 0.0) {\n"
+    "        if (cutout < ((u_flags & 256) != 0 ? 0.001 : 0.5)) discard;\n"
+    "    } else if ((u_flags & 16) != 0 && floor(c.a * 255.0 + 0.5) < u_alpha_ref) discard;\n"
     "    if ((u_flags & 32) != 0) c = clamp(c, u_clamp_min, u_clamp_max);\n"
     "    if (u_fog == 0) c.rgb = mix(c.rgb, u_fog_ram, fog_alpha(q));\n"
     "    else if (u_fog == 1) c.rgb = mix(c.rgb, u_fog_vert, v_offset.a);\n"
     "    else if (u_fog == 3) c = vec4(u_fog_ram, fog_alpha(q));\n"
-    "    if ((u_flags & 16) != 0) c.a = 1.0;\n"
+    "    if ((u_flags & 16) != 0) c.a = (u_flags & 256) != 0 && cutout >= 0.0 ? cutout : 1.0;\n"
     "    o_color = c;\n"
     "    gl_FragDepth = q / (1.0 + q);\n"
     "}\n";
@@ -293,6 +345,10 @@ static struct {
     float pad_x;                             /* horizontal margin on each side in grid pixels */
     unsigned requested_msaa, samples;        /* multisample anti-aliasing sample count (0 = off) */
     int wide;                                /* 16:9 unstretched wide view */
+    int refined;
+    GLuint output_prog, capture_fbo, capture_color;
+    GLint output_step;
+    unsigned capture_w, capture_h;
     uint32_t alpha_ref, half_offset;
 
     GLuint program, vao, vbo, fbo, color, depth, fog_table, white;
@@ -335,7 +391,7 @@ static struct {
 
     /* Lazy 2D overlay pipeline (allocated only when a game registers overlays). */
     GLuint ov_prog, ov_vao, ov_vbo, ov_white;
-    GLint ov_u_tint, ov_u_tex;
+    GLint ov_u_tint, ov_u_tex, ov_u_video;
     GLuint ov_backup_fbo, ov_backup_tex;
     unsigned ov_backup_w, ov_backup_h;
     int ov_has_backup;
@@ -377,9 +433,53 @@ void kr_gl_pvr_write(uint32_t address, uint32_t value) {
 
 /* ---- set-up ----------------------------------------------------------------------------------------- */
 
-static GLuint compile(GLenum type, const char *source) {
+/* Magnify a decoded opaque frame. One bounded cubic reconstruction for
+ * native video and strided YUV rectangles. Reject overshoot at lettering,
+ * favour the more continuous diagonal at oblique edges and avoid amplifying
+ * low-contrast codec noise. No adjacent frames or texture padding enter it. */
+static const char video_filter[] =
+    "vec4 weights(float t) {\n"
+    "    float s = 1.0 - t;\n"
+    "    return vec4(-0.5 * t * s * s, 1.0 - t * t * (2.5 - 1.5 * t),\n"
+    "                1.0 - s * s * (2.5 - 1.5 * s), -0.5 * t * t * s);\n"
+    "}\n"
+    "vec3 row4(sampler2D src, ivec4 x, int y, vec4 w, out vec3 l, out vec3 r) {\n"
+    "    l = texelFetch(src, ivec2(x.y, y), 0).rgb;\n"
+    "    r = texelFetch(src, ivec2(x.z, y), 0).rgb;\n"
+    "    return w.x * texelFetch(src, ivec2(x.x, y), 0).rgb + w.y * l + w.z * r\n"
+    "         + w.w * texelFetch(src, ivec2(x.w, y), 0).rgb;\n"
+    "}\n"
+    "vec4 film(sampler2D src, vec2 uv, vec4 rect) {\n"
+    "    vec2 size = vec2(textureSize(src, 0));\n"
+    "    vec2 p = uv * size - 0.5;\n"
+    "    vec2 f = fract(p);\n"
+    "    ivec2 lo = ivec2(clamp(floor(rect.xy * size), vec2(0.0), size - 1.0));\n"
+    "    ivec2 hi = ivec2(clamp(ceil(rect.zw * size) - 1.0, vec2(lo), size - 1.0));\n"
+    "    ivec4 dx = ivec4(-1, 0, 1, 2);\n"
+    "    ivec4 x = clamp(int(floor(p.x)) + dx, lo.x, hi.x);\n"
+    "    ivec4 y = clamp(int(floor(p.y)) + dx, lo.y, hi.y);\n"
+    "    vec4 wx = weights(f.x), wy = weights(f.y);\n"
+    "    vec3 a, b, c, d, unused1, unused2;\n"
+    "    vec3 rgb = wy.x * row4(src, x, y.x, wx, unused1, unused2);\n"
+    "    rgb += wy.y * row4(src, x, y.y, wx, a, b);\n"
+    "    rgb += wy.z * row4(src, x, y.z, wx, c, d);\n"
+    "    rgb += wy.w * row4(src, x, y.w, wx, unused1, unused2);\n"
+    "    vec3 low = min(min(a, b), min(c, d)), high = max(max(a, b), max(c, d));\n"
+    "    vec3 coeff = vec3(0.299, 0.587, 0.114);\n"
+    "    float contrast = dot(high - low, coeff);\n"
+    "    vec3 smoothRGB = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);\n"
+    "    rgb = mix(smoothRGB, rgb, smoothstep(0.02, 0.10, contrast));\n"
+    "    float along = dot(abs(a - d), coeff), across = dot(abs(b - c), coeff);\n"
+    "    float diag = along < across ? min(f.x, f.y) - f.x * f.y : max(0.0, f.x + f.y - 1.0) - f.x * f.y;\n"
+    "    float certainty = smoothstep(0.16, 0.85, abs(across - along) / (contrast + 0.035));\n"
+    "    rgb += (a + d - b - c) * (0.52 * diag * certainty);\n"
+    "    return vec4(clamp(rgb, low, high), 1.0);\n"
+    "}\n";
+
+static GLuint compile(GLenum type, const char *source, const char *extra) {
     GLuint shader = gl.CreateShader(type);
-    gl.ShaderSource(shader, 1, &source, NULL);
+    const char *parts[] = {source, extra};
+    gl.ShaderSource(shader, extra ? 2 : 1, parts, NULL);
     gl.CompileShader(shader);
     GLint ok = 0;
     gl.GetShaderiv(shader, GL_COMPILE_STATUS, &ok);
@@ -452,6 +552,8 @@ static int resize(unsigned grid_width, unsigned grid_height) {
     return 1;
 }
 
+void kr_gl_refine(int enabled) { g.refined = enabled != 0; }
+
 void kr_gl_configure(unsigned msaa, int wide) {
     g.requested_msaa = msaa;
     g.wide = wide != 0;
@@ -465,8 +567,8 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     GL_API(X)
 #undef X
 
-    GLuint vs = compile(GL_VERTEX_SHADER, vertex_source);
-    GLuint fs = compile(GL_FRAGMENT_SHADER, fragment_source);
+    GLuint vs = compile(GL_VERTEX_SHADER, vertex_source, NULL);
+    GLuint fs = compile(GL_FRAGMENT_SHADER, fragment_source, video_filter);
     if (!vs || !fs) return 0;
     g.program = gl.CreateProgram();
     gl.AttachShader(g.program, vs);
@@ -905,6 +1007,24 @@ static void probe(const kr_triangle *t, unsigned segment, int sorted) {
             (unsigned long long)digest, v[2].base, v[2].offset);
 }
 
+/* Many games send the HUD and soft particles as ordinary polygons rather
+ * than PVR sprites. For a square-cornered UV triangle both diagonally
+ * opposite corners belong to the same atlas entry. Only reconstruct
+ * samples inside that entry. Leave wrapping and skewed geometry alone. */
+static void bound_atlas(vertex *v) {
+    float left = fminf(v[0].u, fminf(v[1].u, v[2].u));
+    float right = fmaxf(v[0].u, fmaxf(v[1].u, v[2].u));
+    float top = fminf(v[0].v, fminf(v[1].v, v[2].v));
+    float bottom = fmaxf(v[0].v, fmaxf(v[1].v, v[2].v));
+    if (!(left < right && top < bottom && left >= 0 && top >= 0 && right <= 1 && bottom <= 1)) return;
+    for (unsigned k = 0; k < 3; k++)
+        if ((v[k].u != left && v[k].u != right) || (v[k].v != top && v[k].v != bottom)) return;
+    /* Reversed U plus increasing V distinguishes a reconstruction bound
+     * from a snapped hardware sprite and from the empty rectangle. */
+    float rect[4] = {right, top, left, bottom};
+    for (unsigned k = 0; k < 3; k++) memcpy(v[k].rect, rect, sizeof rect);
+}
+
 /* A sprite above scale 1 covers exactly the pixels it covers at scale 1 (kr_sprite.h):
  * Demolition's menu text has slivers between letters, less than a pixel wide and zero
  * texels wide, that draw nothing at 640 x 480 and drew thin lines at twice that. Its
@@ -977,6 +1097,8 @@ static int add_list(unsigned segment, unsigned list, int sorted, int depth_only)
             out[k].v = (float)(t->v[k].v - dv);
         }
         if (g.scale > 1 && (t->pcw >> 29) == 5u) add_sprite(t, out);
+        else if (g.refined && (t->pcw & 8u) &&
+                 (((t->tsp >> 13) & 3u) != 1u || ((t->tcw >> 27) & 7u) == 3u)) bound_atlas(out);
         current->count += 3;
     }
     return 1;
@@ -1126,6 +1248,17 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
             unsigned s = (b->tsp & (1u << 16)) ? 2u : (b->tsp & (1u << 18)) ? 1u : 0u;
             unsigned v = (b->tsp & (1u << 15)) ? 2u : (b->tsp & (1u << 17)) ? 1u : 0u;
             id = t->id;
+            int punch = b->list == 4;
+            if (g.refined && !t->replaced && !t->frame_copy && format == 3 && !punch &&
+                (b->tcw & (3u << 25)) == (3u << 25)) flags |= 512;
+            /* A replacement can still be magnified. Bound its samples
+             * to the same atlas rectangle, including additive effects. */
+            if (g.refined && !linear &&
+                (!punch || (!((b->tsp >> 19) & 1u) && ((b->tsp >> 6) & 3u) != 2u))) {
+                flags |= 64;
+                if (punch || (!(b->tsp & (1u << 19)) && (b->tsp >> 29) == 4u)) flags |= 128;
+                if (punch && g.samples > 1) flags |= 256;
+            }
             sampler = g.samplers[t->replaced][linear][s][v];
             u_scale = t->u_scale;
         }
@@ -1160,7 +1293,15 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
     }
     GLboolean colour = b->depth_only ? GL_FALSE : GL_TRUE;
     gl.ColorMask(colour, colour, colour, colour);
+    if (flags & 256) {
+        gl.Enable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        gl.Enable(GL_SAMPLE_ALPHA_TO_ONE);
+    }
     gl.DrawArrays(GL_TRIANGLES, (GLint)b->first, (GLsizei)b->count);
+    if (flags & 256) {
+        gl.Disable(GL_SAMPLE_ALPHA_TO_ONE);
+        gl.Disable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    }
     g.stats.batches++;
 }
 
@@ -1489,6 +1630,131 @@ void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
 }
 #endif
 
+/* The optional output pass samples the resolved scene including overlays.
+ * Never filter into the texture the game sees. At large reduction factors
+ * a single bilinear fetch would skip entire rows and columns of the image.
+ * For enlargement and 1:1, recover local contrast, with each result bounded
+ * by the surrounding samples to avoid a fringe on high-contrast lettering. */
+static const char output_vert[] =
+    "#version 330 core\n"
+    "out vec2 uv;\n"
+    "void main() {\n"
+    "    uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
+    "    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char output_frag[] =
+    "#version 330 core\n"
+    "in vec2 uv;\n"
+    "out vec4 result;\n"
+    "uniform sampler2D source;\n"
+    "uniform vec2 step_uv;\n"
+    "vec3 at(vec2 p) { return textureLod(source, p, 0.0).rgb; }\n"
+    "void main() {\n"
+    "    vec2 px = 1.0 / vec2(textureSize(source, 0));\n"
+    "    float scale = max(step_uv.x / px.x, step_uv.y / px.y);\n"
+    /* One bilinear fetch integrates two adjacent texels when sampled at
+     * their weighted centre. Account for partial pixels at either edge,
+     * including odd scale ratios such as 3:1 or 5:2. Bound the work when
+     * the user shrinks the window to a thumbnail. */
+    "    if (scale > 1.001) {\n"
+    "        vec2 low = (uv - 0.5 * step_uv) / px;\n"
+    "        vec2 high = (uv + 0.5 * step_uv) / px;\n"
+    "        vec2 origin = floor(low + 0.0001);\n"
+    "        vec3 sum = vec3(0.0);\n"
+    "        if (scale <= 15.0) {\n"
+    "            float area = 0.0;\n"
+    "            for (float y = origin.y; y < high.y - 0.0001; y += 2.0) {\n"
+    "                float h = min(y + 2.0, high.y) - max(y, low.y);\n"
+    "                float sy = y + 0.5 + max(0.0, min(y + 2.0, high.y) - (y + 1.0)) / h;\n"
+    "                for (float x = origin.x; x < high.x - 0.0001; x += 2.0) {\n"
+    "                    float w = min(x + 2.0, high.x) - max(x, low.x);\n"
+    "                    float sx = x + 0.5 + max(0.0, min(x + 2.0, high.x) - (x + 1.0)) / w;\n"
+    "                    sum += at(vec2(sx, sy) * px) * (w * h);\n"
+    "                    area += w * h;\n"
+    "                }\n"
+    "            }\n"
+    "            result = vec4(sum / area, 1.0);\n"
+    "        } else {\n"
+    "            for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x)\n"
+    "                sum += at(uv + ((vec2(x, y) + 0.5) / 8.0 - 0.5) * step_uv);\n"
+    "            result = vec4(sum / 64.0, 1.0);\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "    vec2 x = vec2(px.x, 0.0), y = vec2(0.0, px.y);\n"
+    "    vec3 c = at(uv), l = at(uv - x), r = at(uv + x), u = at(uv + y), d = at(uv - y);\n"
+    "    vec3 lo = min(c, min(min(l, r), min(u, d)));\n"
+    "    vec3 hi = max(c, max(max(l, r), max(u, d)));\n"
+    "    float contrast = dot(hi - lo, vec3(0.25, 0.5, 0.25));\n"
+    "    float strength = 0.42 * (1.0 - smoothstep(0.12, 0.65, contrast));\n"
+    "    result = vec4(clamp(c + strength * (c - 0.25 * (l + r + u + d)), lo, hi), 1.0);\n"
+    "}\n";
+
+static int output_program(void) {
+    if (g.output_prog) return 1;
+    GLuint vs = compile(GL_VERTEX_SHADER, output_vert, NULL);
+    GLuint fs = compile(GL_FRAGMENT_SHADER, output_frag, NULL);
+    if (!vs || !fs) return 0;
+    GLuint program = gl.CreateProgram();
+    gl.AttachShader(program, vs);
+    gl.AttachShader(program, fs);
+    gl.LinkProgram(program);
+    GLint ok = 0;
+    gl.GetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) return 0;
+    g.output_prog = program;
+    gl.UseProgram(program);
+    gl.Uniform1i(gl.GetUniformLocation(program, "source"), 0);
+    g.output_step = gl.GetUniformLocation(program, "step_uv");
+    return 1;
+}
+
+static int finish_picture(GLuint dest, int x, int y, int w, int h) {
+    if (!g.refined || !w || !h) return 0;
+    if (!output_program()) {
+        fprintf(stderr, "katana-recomp: refined output unavailable, using the original presentation\n");
+        g.refined = 0;
+        return 0;
+    }
+    gl.BindFramebuffer(GL_FRAMEBUFFER, dest);
+    gl.Viewport(x, y, w, h);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.Disable(GL_DEPTH_TEST);
+    gl.Disable(GL_BLEND);
+    gl.Disable(GL_CULL_FACE);
+    gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl.UseProgram(g.output_prog);
+    gl.Uniform2f(g.output_step, 1.0f / (float)w, 1.0f / (float)h);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, g.color);
+    gl.BindSampler(0, 0);
+    gl.BindVertexArray(g.vao);
+    gl.DrawArrays(GL_TRIANGLES, 0, 3);
+    gl.BindVertexArray(0);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    return 1;
+}
+
+/* A screenshot at internal resolution uses the same output pass as the
+ * window. Allocate this scratch target only for requested readbacks. */
+static int finish_readback(void) {
+    if (!g.refined) return 0;
+    if (!g.capture_fbo) gl.GenFramebuffers(1, &g.capture_fbo);
+    if (g.capture_w != g.width || g.capture_h != g.height) {
+        g.capture_color = target(g.capture_color, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, g.width, g.height);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, g.capture_fbo);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.capture_color, 0);
+        int ok = gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+        if (!ok) return 0;
+        g.capture_w = g.width;
+        g.capture_h = g.height;
+    }
+    return finish_picture(g.capture_fbo, 0, 0, (int)g.width, (int)g.height);
+}
+
 void kr_gl_present(int window_width, int window_height) {
     if (!g.ready || window_width <= 0 || window_height <= 0) return;
     /* The largest rectangle of the frame's shape that fits, centred. */
@@ -1501,6 +1767,7 @@ void kr_gl_present(int window_width, int window_height) {
     gl.Viewport(0, 0, window_width, window_height);
     gl.ClearColor(0, 0, 0, 1);
     gl.Clear(GL_COLOR_BUFFER_BIT);
+    if (finish_picture(0, x, y, w, h)) return;
     gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.fbo);
     gl.BlitFramebuffer(0, 0, (GLint)g.width, (GLint)g.height, x, y, x + w, y + h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
@@ -1511,9 +1778,11 @@ int kr_gl_read_rgb(uint8_t *out) {
     size_t row = (size_t)g.width * 4u;
     uint8_t *rgba = malloc(row * g.height);
     if (!rgba) return 0;
-    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.fbo);
+    int finished = finish_readback();
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, finished ? g.capture_fbo : g.fbo);
     gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
     gl.ReadPixels(0, 0, (GLsizei)g.width, (GLsizei)g.height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    if (finished) gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
     for (unsigned y = 0; y < g.height; y++) {
         const uint8_t *src = rgba + (size_t)(g.height - 1 - y) * row;    /* OpenGL rows run bottom-up */
         for (unsigned x = 0; x < g.width; x++) {
@@ -1540,19 +1809,22 @@ static const char ov_vert_src[] =
 
 static const char ov_frag_src[] =
     "#version 330 core\n"
+    "vec4 film(sampler2D src, vec2 uv, vec4 rect);\n"
     "in vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "uniform vec4 u_tint;\n"
+    "uniform bool u_video;\n"
     "out vec4 o_color;\n"
     "void main() {\n"
-    "    o_color = texture(u_tex, v_uv) * u_tint;\n"
+    "    if (u_video) o_color = film(u_tex, v_uv, vec4(0.0, 0.0, 1.0, 1.0));\n"
+    "    else o_color = texture(u_tex, v_uv) * u_tint;\n"
     "}\n";
 
 static int ov_ensure_pipeline(void) {
     if (!g.ready) return 0;
     if (g.ov_prog) return 1;
-    GLuint vs = compile(GL_VERTEX_SHADER, ov_vert_src);
-    GLuint fs = compile(GL_FRAGMENT_SHADER, ov_frag_src);
+    GLuint vs = compile(GL_VERTEX_SHADER, ov_vert_src, NULL);
+    GLuint fs = compile(GL_FRAGMENT_SHADER, ov_frag_src, video_filter);
     if (!vs || !fs) return 0;
     g.ov_prog = gl.CreateProgram();
     gl.AttachShader(g.ov_prog, vs);
@@ -1566,6 +1838,7 @@ static int ov_ensure_pipeline(void) {
     }
     g.ov_u_tint = gl.GetUniformLocation(g.ov_prog, "u_tint");
     g.ov_u_tex = gl.GetUniformLocation(g.ov_prog, "u_tex");
+    g.ov_u_video = gl.GetUniformLocation(g.ov_prog, "u_video");
     gl.GenVertexArrays(1, &g.ov_vao);
     gl.GenBuffers(1, &g.ov_vbo);
     gl.BindVertexArray(g.ov_vao);
@@ -1682,8 +1955,8 @@ unsigned kr_gl_overlay_texture_linear(unsigned width, unsigned height, const uin
     return ov_create_tex(width, height, rgba, GL_LINEAR);
 }
 
-void kr_gl_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,
-                           float u0, float v0, float u1, float v1, uint32_t tint_rgba) {
+static void blit_uv(unsigned tex_id, float x, float y, float w, float h,
+                    float u0, float v0, float u1, float v1, uint32_t tint_rgba, int video) {
     if (!ov_ensure_pipeline() || !g.width || !g.height) return;
     float vw = g.view_width ? (float)g.view_width : 640.0f;
     float gh = g.grid_height ? (float)g.grid_height : 480.0f;
@@ -1710,6 +1983,7 @@ void kr_gl_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,
     gl.BindSampler(0, 0);
     gl.BindTexture(GL_TEXTURE_2D, tex_id ? (GLuint)tex_id : g.ov_white);
     gl.Uniform1i(g.ov_u_tex, 0);
+    gl.Uniform1i(g.ov_u_video, video);
     gl.Uniform4f(g.ov_u_tint,
                  (float)((tint_rgba >> 24) & 255u) / 255.0f,
                  (float)((tint_rgba >> 16) & 255u) / 255.0f,
@@ -1721,6 +1995,11 @@ void kr_gl_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,
     gl.DrawArrays(GL_TRIANGLES, 0, 6);
     gl.BindVertexArray(g.vao);
     gl.UseProgram(g.program);
+}
+
+void kr_gl_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,
+                           float u0, float v0, float u1, float v1, uint32_t tint_rgba) {
+    blit_uv(tex_id, x, y, w, h, u0, v0, u1, v1, tint_rgba, 0);
 }
 
 void kr_gl_overlay_rect(float x, float y, float w, float h, uint32_t rgba) {
@@ -1753,7 +2032,8 @@ int kr_gl_render_argb(const uint32_t *argb, unsigned width, unsigned height) {
     float w = (float)g.grid_width, h = (float)g.grid_height;
     float scale = fminf(w / (float)width, h / (float)height);
     float dw = (float)width * scale, dh = (float)height * scale;
-    kr_gl_overlay_blit(g.upload, (w - dw) / 2, (h - dh) / 2, dw, dh, 0xffffffffu);
+    blit_uv(g.upload, (w - dw) / 2, (h - dh) / 2, dw, dh, 0, 0, 1, 1, 0xffffffffu,
+            g.refined && scale * g.scale > 1.0f);
     return 1;
 }
 

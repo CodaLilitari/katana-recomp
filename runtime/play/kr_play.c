@@ -41,6 +41,7 @@
  *     --mute                 no sound
  *     --unthrottled          run as fast as the host allows
  *     --frames N             stop after N vertical blanks
+ *     --hidden               hide a bounded capture or test window
  *     --shot N=FILE.ppm      save the frame drawn for render request N (repeatable)
  *     --probe X,Y            with --shot: list the polygons covering that pixel
  *     --load-address ADDR    where the boot executable goes (default 0x8C010000)
@@ -50,8 +51,8 @@
  * KR_LOG_INPUT prints each controller the game is given whenever it changes, and KR_PLAY_INPUT
  * stages key presses, mouse movement and gamepads at given frames (docs/input.md).
  * KR_LOG_SOUND adds a line a second about the queue to the sound device (docs/play.md).
- * KR_TEXTURE_READ_DELAY=MS makes each background read of a pack image start MS milliseconds
- * late, for tests of a texture drawn before its image is in.
+ * KR_TEXTURE_READ_DELAY=MS disables read-ahead and starts each background read MS
+ * milliseconds after the first request, to test drawing before the image arrives.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -64,6 +65,7 @@
 #include "kr/kr_files.h"
 #include "kr/kr_maple.h"
 #include "kr/kr_mixer.h"
+#include "kr_hifi.h"
 #include "kr/kr_overlay.h"
 #include "kr/kr_state.h"
 #include "kr_gl.h"
@@ -96,7 +98,7 @@ void kr_call(kr_ctx *c, uint32_t target);
 
 static kr_ctx ctx;
 static SDL_Window *window;
-static int unthrottled, fullscreen, vsync = 1, mute;
+static int unthrottled, fullscreen, vsync = 1, mute, hidden;
 static unsigned ramp_frames;
 static SDL_AudioStream *audio;
 static struct { unsigned starts, drops; int least, most; float slowest, fastest; } audio_stats =
@@ -114,7 +116,10 @@ static char saved_boot[2048];                /* active boot path (non-player mod
 static char saved_bindings[2048];            /* active bindings path */
 static char saved_textures[2048];            /* active texture pack path */
 static unsigned saved_scale = 2, saved_msaa;
-static int saved_wide;
+static int saved_wide, refined;
+static enum kr_hifi_mode hd_sound;
+static const char *sound_pack;
+static int output_rate(void) { return hd_sound ? KR_HIFI_RATE : KR_MIXER_RATE; }
 static int online_relaunch_pending;
 static kr_online_launch_req online_relaunch_req;
 static int leave_online_pending;
@@ -180,7 +185,7 @@ static void tell(const char *format, ...) {
 /* Options that take a value, for finding the arguments that are not options; and those whose
  * value is a path, which options.txt gives relative to the program's folder. */
 static int takes_value(const char *a) {
-    static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
+    static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--sound-pack", "--dump-textures",
         "--cdda", "--ramp", "--scale", "--msaa", "--frames", "--load-address", "--states", "--host", "--join",
         "--relay", "--room", "--online-players", "--input-delay", "--rollback", "--load-state", "--save-state",
         "--probe", "--shot"};
@@ -190,7 +195,7 @@ static int takes_value(const char *a) {
 }
 
 static int takes_path(const char *a) {
-    static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
+    static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--sound-pack", "--dump-textures",
         "--cdda", "--states", "--load-state"};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
         if (!strcmp(a, all[i])) return 1;
@@ -389,7 +394,7 @@ static void finish(int status) {
         fprintf(stderr, "katana-recomp: sound: started %u times, dropped late sound %u times, "
                 "%d to %d ms queued at a frame, played at %.4f to %.4f of its speed\n",
                 audio_stats.starts, audio_stats.drops,
-                audio_stats.least * 1000 / (int)KR_MIXER_RATE, audio_stats.most * 1000 / (int)KR_MIXER_RATE,
+                audio_stats.least * 1000 / output_rate(), audio_stats.most * 1000 / output_rate(),
                 (double)audio_stats.slowest, (double)audio_stats.fastest);
     if (texture_pack) {
         unsigned threads = readers.count;
@@ -778,7 +783,7 @@ static uint64_t first_wrong(void) {
 }
 
 static void execute_relaunch(const kr_online_launch_req *req) {
-    char *argv_new[32];
+    char *argv_new[40];
     int n = 0;
     char port_buf[16], room_buf[16], delay_buf[16], rb_buf[16], scale_buf[16], msaa_buf[16];
     argv_new[n++] = saved_exe;
@@ -797,6 +802,10 @@ static void execute_relaunch(const kr_online_launch_req *req) {
         argv_new[n++] = "--msaa"; argv_new[n++] = msaa_buf;
     }
     if (saved_wide) argv_new[n++] = "--wide";
+    if (hd_sound == KR_HIFI_AUTO && sound_pack) {
+        argv_new[n++] = "--sound-pack"; argv_new[n++] = (char *)sound_pack;
+    } else if (hd_sound) argv_new[n++] = hd_sound == KR_HIFI_FILTER ? "--filter-sound" : "--hd-sound";
+    if (refined) argv_new[n++] = "--refined";
     if (fullscreen) argv_new[n++] = "--fullscreen";
     if (!vsync) argv_new[n++] = "--no-vsync";
     if (mute) argv_new[n++] = "--mute";
@@ -836,6 +845,7 @@ static void execute_relaunch(const kr_online_launch_req *req) {
     SDL_DestroyProcess(child);
 #endif
     if (net) { kr_net_close(net); net = NULL; }
+    if (hd_sound) kr_hifi_stop();
     if (audio) { SDL_DestroyAudioStream(audio); audio = NULL; }
     if (window) { SDL_DestroyWindow(window); window = NULL; }
     SDL_Quit();
@@ -1083,16 +1093,15 @@ static double audio_fill;                /* frames in the queue, smoothed over h
  * the two. Two things can go wrong, both audible and both counted for the line printed
  * at exit. The stream runs dry (the first sound, or the game stalled): it starts again
  * behind a cushion of silence. Or far too much piles up: the pile is dropped. */
-static void on_audio(const int16_t *frames, unsigned count, void *user) {
+static void queue_audio(const int16_t *frames, unsigned count, void *user) {
     static const int16_t silence[2u * 1024u];
     (void)user;
-    if (audio_skip || again) return;            /* fast-forward, or frames played again after a rollback */
     int queued = SDL_GetAudioStreamQueued(audio) / 4;
-    if (queued > AUDIO_LIMIT_MS * (int)KR_MIXER_RATE / 1000) {
+    if (queued > AUDIO_LIMIT_MS * output_rate() / 1000) {
         SDL_ClearAudioStream(audio);
         audio_stats.drops++;
         if (audio_log) fprintf(stderr, "sound: frame %llu dropped %d ms\n", (unsigned long long)frame,
-                               queued * 1000 / (int)KR_MIXER_RATE);
+                               queued * 1000 / output_rate());
     }
     /* "Nothing to hand over" is the test, not "nothing queued": a stream that is changing
      * the sample rate keeps a few of the last samples back until more arrive. */
@@ -1106,6 +1115,12 @@ static void on_audio(const int16_t *frames, unsigned count, void *user) {
     SDL_PutAudioStreamData(audio, frames, (int)(count * 4u));
 }
 
+static void on_audio(const int16_t *frames, unsigned count, void *user) {
+    if (audio_skip || again) return;   /* fast-forward or rollback */
+    if (hd_sound) kr_hifi_output(frames, count, queue_audio, user);
+    else queue_audio(frames, count, user);
+}
+
 /* Once a frame. The game's 60 Hz and the sound device's sample clock never agree exactly,
  * so the queue would creep up or down until it overflowed or ran dry. Playing a little
  * fast or slow, in proportion to how far the smoothed queue is from its target and never
@@ -1114,25 +1129,28 @@ static void pace_audio(int fast) {
     if (!audio) return;
     if (fast != audio_skip) {
         audio_skip = fast;
-        if (fast) SDL_ClearAudioStream(audio);
+        if (fast) {
+            SDL_ClearAudioStream(audio);
+            if (hd_sound) kr_hifi_clear();
+        }
     }
     if (fast || !audio_stats.starts) return;
     int queued = SDL_GetAudioStreamQueued(audio) / 4;
     if (queued < audio_stats.least) audio_stats.least = queued;
     if (queued > audio_stats.most) audio_stats.most = queued;
     audio_fill += (queued - audio_fill) / 32.0;
-    double ratio = 1.0 + (audio_fill - audio_target) / (4.0 * KR_MIXER_RATE);
+    double ratio = 1.0 + (audio_fill - audio_target) / (4.0 * output_rate());
     float speed = (float)(ratio < 0.99 ? 0.99 : ratio > 1.01 ? 1.01 : ratio);
     SDL_SetAudioStreamFrequencyRatio(audio, speed);
     if (speed < audio_stats.slowest) audio_stats.slowest = speed;
     if (speed > audio_stats.fastest) audio_stats.fastest = speed;
     if (audio_log && frame % 60u == 0)
         fprintf(stderr, "sound: frame %llu queue %d ms (smoothed %d) speed %.4f\n", (unsigned long long)frame,
-                queued * 1000 / (int)KR_MIXER_RATE, (int)(audio_fill * 1000.0 / KR_MIXER_RATE), (double)speed);
+                queued * 1000 / output_rate(), (int)(audio_fill * 1000.0 / output_rate()), (double)speed);
 }
 
 static void open_audio(void) {
-    const SDL_AudioSpec spec = {SDL_AUDIO_S16LE, 2, (int)KR_MIXER_RATE};
+    const SDL_AudioSpec spec = {SDL_AUDIO_S16LE, 2, output_rate()};
     if (mute || unthrottled) return;             /* faster than real time has nothing to listen to */
     if (SDL_InitSubSystem(SDL_INIT_AUDIO))
         audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
@@ -1148,13 +1166,15 @@ static void open_audio(void) {
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(audio), &device, &piece) && device.freq > 0)
         piece_ms = piece * 1000 / device.freq;
     int target_ms = 40 + piece_ms < 60 ? 60 : 40 + piece_ms > 200 ? 200 : 40 + piece_ms;
-    audio_target = target_ms * (int)KR_MIXER_RATE / 1000;
+    audio_target = target_ms * output_rate() / 1000;
     audio_log = getenv("KR_LOG_SOUND") != NULL;
     fprintf(stderr, "katana-recomp: sound: %s, %d Hz in pieces of %d ms, %d ms kept queued\n",
             SDL_GetCurrentAudioDriver(), device.freq, piece_ms, target_ms);
     if (ramp_frames)
         fprintf(stderr, "katana-recomp: sound: level and pan changes ramp over %u samples\n", ramp_frames);
     kr_mixer_set_ramp(ramp_frames);
+    if (hd_sound == KR_HIFI_AUTO && sound_pack) kr_hifi_start(sound_pack);
+    else if (hd_sound) kr_hifi_installed(hd_sound);
     kr_mixer_set_sink(on_audio, NULL);
 }
 
@@ -1221,6 +1241,7 @@ static int read_state(kr_ctx *c, const char *path) {
 /* After a load: the sound queued is from the run left behind, and the pace starts again. */
 static void loaded(void) {
     if (audio) SDL_ClearAudioStream(audio);
+    if (hd_sound) kr_hifi_clear();
     deadline = 0;
     second_frames = 0;
     second_requests = presented_requests = requests;
@@ -1502,9 +1523,10 @@ static int usage(const char *program) {
     fprintf(stderr,
             "usage: %s [DISC | 1ST_READ.BIN --disc DISC] [--cdda AUDIO] [--ramp MS] [--bindings FILE]\n"
             "       [--memory FOLDER] [--textures FOLDER [--wait-for-textures]] [--dump-textures FOLDER]\n"
-            "       [--scale N] [--msaa 0|2|4|8] [--wide] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
+            "       [--scale N] [--msaa 0|2|4|8] [--wide] [--refined | --original-picture]\n"
+            "       [--hd-sound | --sound-pack FOLDER | --filter-sound | --original-sound] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
             "       [--agent-stdio]  (isolated offline driver, explicit disc required)\n"
-            "       [--frames N] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
+            "       [--frames N] [--hidden] [--shot REQUEST=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
             "       [--host [ADDRESS:]PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
             "       [--rollback FRAMES]\n"
@@ -1686,6 +1708,13 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--agent-stdio") && !in_file) continue;
         if (!strcmp(a, "--fullscreen")) fullscreen = 1;
         else if (!strcmp(a, "--wide")) wide = 1;
+        else if (!strcmp(a, "--hd-sound")) { hd_sound = KR_HIFI_AUTO; sound_pack = NULL; }
+        else if (!strcmp(a, "--sound-pack") && value && *value) { hd_sound = KR_HIFI_AUTO; sound_pack = value; ++i; }
+        else if (!strcmp(a, "--filter-sound")) hd_sound = KR_HIFI_FILTER;
+        else if (!strcmp(a, "--original-sound")) hd_sound = KR_HIFI_OFF;
+        else if (!strcmp(a, "--hidden") && !in_file) hidden = 1;
+        else if (!strcmp(a, "--refined")) refined = 1;
+        else if (!strcmp(a, "--original-picture")) refined = 0;
         else if (!strcmp(a, "--classic")) classic_mode = 1;
         else if (!strcmp(a, "--relay-host")) relay_host = 1;
         else if (!strcmp(a, "--unthrottled")) unthrottled = 1;
@@ -1784,6 +1813,7 @@ int main(int argc, char **argv) {
         else if (boot) return usage(argv[0]);
         else boot = a;
     }
+    if (hidden && (!frame_limit || fullscreen || hosting || join || relay)) return usage(argv[0]);
     /* Every peer sends only its local port A. Preserve action bindings, but do
      * not strand a keyboard or pad on port B after a local multiplayer game. */
     if ((hosting || join || relay) &&
@@ -1855,7 +1885,7 @@ int main(int argc, char **argv) {
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (agent_stdio) flags |= SDL_WINDOW_HIDDEN;
+    if (agent_stdio || hidden) flags |= SDL_WINDOW_HIDDEN;
     if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
     window = SDL_CreateWindow(kr_play_name, (int)((wide ? 854u : 640u) * (scale > 2 ? 2 : scale)),
                               (int)(480u * (scale > 2 ? 2 : scale)), flags);
@@ -1869,6 +1899,7 @@ int main(int argc, char **argv) {
      * tearing; the deadline below already accounts for the time a swap takes. */
     SDL_GL_SetSwapInterval(vsync && !unthrottled ? 1 : 0);
     kr_gl_configure(msaa, wide);
+    kr_gl_refine(refined);
     if (!kr_gl_init(load_gl, scale) || (texture_pack && !open_pack())) {
         SDL_Quit();
         return 1;

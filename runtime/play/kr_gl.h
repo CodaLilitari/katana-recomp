@@ -29,6 +29,10 @@ typedef struct {
  * centred 4:3 coordinate space so 3D geometry fills widescreen while 2D HUD stays unstretched. */
 void kr_gl_configure(unsigned msaa, int wide);
 
+/* Optional point-sampled texture reconstruction and filtered final output.
+ * Applies to window presentation and screenshots, never game readback. */
+void kr_gl_refine(int enabled);
+
 /* Resolve OpenGL entry points with load (a wrapper around SDL_GL_GetProcAddress) on the
  * current context and create the renderer. scale multiplies the internal resolution,
  * which is the game's tile grid (640 x 480 for most games). Returns 0 and prints the
@@ -56,7 +60,8 @@ void kr_gl_render_quietly(int incomplete);
 int kr_gl_render_scene(const kr_scene *scene, const kr_raster_state *state);
 
 /* Display a top-down opaque ARGB8888 frame on the same internal target.
- * The image fits the original grid, with black borders where necessary. */
+ * The image fits the original grid, with black borders where necessary.
+ * Refined mode uses bounded cubic interpolation when enlarging it. */
 int kr_gl_render_argb(const uint32_t *argb, unsigned width, unsigned height);
 
 /* Copy the internal frame to the window (the default framebuffer), keeping its shape. */

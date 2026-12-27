@@ -154,6 +154,9 @@ static void start_readers(void) {
     readers.state = calloc(pack.count ? pack.count : 1u, 1);
     const char *delay = getenv("KR_TEXTURE_READ_DELAY");
     readers.delay_ms = delay ? (unsigned)strtoul(delay, NULL, 10) : 0u;
+    /* A deliberately slow test read starts at the first request. Otherwise
+     * startup (for example a cold shader compile) can outlast the delay. */
+    if (readers.delay_ms) readers.ahead = pack.count;
     if (!readers.lock || !readers.work || !readers.state) return;      /* then images are read when drawn */
     for (unsigned i = 0; i < n; i++) {
         readers.threads[readers.count] = SDL_CreateThread(reader, "texture pack", NULL);

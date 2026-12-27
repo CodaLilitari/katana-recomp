@@ -43,6 +43,8 @@ typedef struct {
     int32_t gain_l, gain_r;          /* Q15 */
     int32_t from_l, from_r;          /* where a ramp to gain_l and gain_r started */
     uint32_t ramp_left, ramp_total;  /* output samples of that ramp still to come, and its length */
+    uint8_t closed_tail;              /* a closed bank may be replaced before the fade finishes */
+    int32_t tail[RELEASE];            /* mono, indexed by the remaining release time minus one */
 } voice;
 
 static voice voices[KR_MIXER_VOICES];
@@ -52,6 +54,8 @@ static kr_mixer_sink sink;
 static void *sink_user;
 static kr_mixer_preclip preclip;
 static void *preclip_user;
+static kr_mixer_detail detail_wave;
+static kr_mixer_preclip finish_mix;
 static uint64_t rendered;
 static int32_t level_gain[256];      /* Q15 */
 static kr_mixer_cd_source cd_source;
@@ -151,6 +155,15 @@ void kr_mixer_set_preclip(kr_mixer_preclip callback, void *user) {
     preclip_user = user;
 }
 
+void kr_mixer_set_detail(kr_mixer_detail detail, kr_mixer_preclip finish) {
+    detail_wave = detail;
+    finish_mix = finish;
+}
+
+const int32_t *kr_mixer_detail_pcm(const int16_t *pcm, unsigned samples) {
+    return detail_wave && pcm && samples ? detail_wave(pcm, samples, KR_MIXER_PCM16) : NULL;
+}
+
 void kr_mixer_cd(kr_mixer_cd_source source, void *user) {
     cd_source = source;
     cd_user = user;
@@ -193,14 +206,26 @@ static int32_t pcm(const source *s, uint32_t index) {
     return at < ram_size ? (int32_t)(int8_t)ram[at] * 256 : 0;
 }
 
-static void adpcm_decode(voice *v, uint32_t index) {
-    uint32_t at = v->live.base + index / 2u;
-    unsigned nibble = at < ram_size ? (ram[at] >> ((index & 1u) * 4u)) & 15u : 0;   /* low half first */
+static void decode_nibble(voice *v, unsigned nibble) {
     int32_t change = (int32_t)((2u * (nibble & 7u) + 1u) * (uint32_t)v->delta) >> 3;
     v->x = clamp16(nibble & 8u ? v->x - change : v->x + change);
     v->delta = (v->delta * adpcm_scale[nibble & 7u]) >> 8;
     if (v->delta < 127) v->delta = 127;
     if (v->delta > 24576) v->delta = 24576;
+}
+
+void kr_mixer_decode_adpcm(const uint8_t *data, unsigned samples, int16_t *out) {
+    voice v = {.delta = 127};
+    for (unsigned i = 0; i < samples; ++i) {
+        decode_nibble(&v, (data[i >> 1] >> (4u * (i & 1u))) & 15u);
+        out[i] = (int16_t)v.x;
+    }
+}
+
+static void adpcm_decode(voice *v, uint32_t index) {
+    uint32_t at = v->live.base + index / 2u;
+    unsigned nibble = at < ram_size ? (ram[at] >> ((index & 1u) * 4u)) & 15u : 0;   /* low half first */
+    decode_nibble(v, nibble);
 }
 
 /* Move s1 on to the sample that follows it in playing order. */
@@ -264,11 +289,6 @@ void kr_mixer_loop_points(unsigned index, uint32_t start, uint32_t end) {
     v->pending.loop = 1;
 }
 
-void kr_mixer_close(unsigned index) {
-    voice *v = get(index);
-    if (v && kr_mixer_active()) defaults(v);
-}
-
 void kr_mixer_level(unsigned index, unsigned level) {
     voice *v = get(index);
     if (!v || !kr_mixer_active()) return;
@@ -293,7 +313,9 @@ void kr_mixer_send(unsigned index, unsigned send) {
 void kr_mixer_pitch(unsigned index, unsigned octave, unsigned fraction) {
     voice *v = get(index);
     if (!v || !kr_mixer_active()) return;
-    v->pending.step = v->live.step = pitch_step(octave, fraction);
+    uint32_t step = pitch_step(octave, fraction);
+    if (v->live.step != step) v->closed_tail = 0;
+    v->pending.step = v->live.step = step;
 }
 
 void kr_mixer_key_on(unsigned index, int loop) {
@@ -308,6 +330,7 @@ void kr_mixer_key_on(unsigned index, int loop) {
     v->ramp_left = 0;                               /* a start is not a change: it begins at its own gain */
     v->playing = v->ending = 0;
     v->release = 0;
+    v->closed_tail = 0;
     if (!v->live.length || v->live.start >= v->live.end) return;
     v->position = v->phase = 0;
     v->x = 0;
@@ -337,9 +360,77 @@ uint32_t kr_mixer_position(unsigned index) {
 
 /* ---- mixing ------------------------------------------------------------------------------- */
 
+/* Resolve the current bytes at each block. A rewind can replace a bank
+ * without a new key-on. Keep stepping the original decoder for the clock. */
+static const int32_t *resolve_wave(const source *s) {
+    const int32_t *wave = NULL;
+    if (detail_wave && s->format == KR_MIXER_ADPCM &&
+        s->length && s->length <= UINT32_MAX / 4u && !(s->length & 1u) &&
+        s->base < ram_size && s->length / 2u <= ram_size - s->base)
+        wave = detail_wave(ram + s->base, s->length, s->format);
+    return wave;
+}
+
+static int32_t interpolate(const voice *v, const int32_t *wave) {
+    const source *s = &v->live;
+    int32_t a = v->s0, b = v->s1;
+    uint32_t phase = v->phase;
+    if (wave && v->position < s->end && (v->next_index < v->position + 1u ||
+                                         (v->ending && s->end < s->length))) {
+        /* A discontinuity in source time. Interpolate across the loop
+         * boundary itself, without reading beyond the requested end. */
+        a = wave[4u * v->position];
+        b = v->ending ? 0 : wave[4u * v->next_index];
+    } else if (wave && v->position < s->end) {
+        phase *= 4u;
+        uint32_t j = 4u * v->position + (phase >> PHASE_BITS);
+        a = wave[j];
+        b = j + 1u < 4u * s->length ? wave[j + 1u] : 0;
+        phase &= PHASE_ONE - 1u;
+    }
+    return a + (int32_t)(((int64_t)(b - a) * (int32_t)phase) >> PHASE_BITS);
+}
+
+static void advance(voice *v) {
+    v->phase += v->live.step;
+    for (uint32_t steps = v->phase >> PHASE_BITS; steps && v->playing; steps--) {
+        if (v->ending) {                       /* s0 was the last sample */
+            v->position = v->live.end;
+            v->playing = 0;
+            break;
+        }
+        v->position = v->next_index;
+        v->s0 = v->s1;
+        fetch(v);
+    }
+    v->phase &= PHASE_ONE - 1u;
+}
+
+/* A driver can key off, close and immediately load another bank into
+ * the same memory. Keep only the remaining 3.6 ms of a released ADPCM
+ * voice. Playback time, channel gain and pan still advance in mix().
+ * The samples belong to the host snapshot, never to a cache pointer. */
+void kr_mixer_close(unsigned index) {
+    voice *v = get(index);
+    if (!v || !kr_mixer_active()) return;
+    if (v->playing && v->release && v->release <= RELEASE && !v->closed_tail &&
+        v->live.format == KR_MIXER_ADPCM) {
+        voice cursor = *v;
+        const int32_t *wave = resolve_wave(&cursor.live);
+        for (unsigned i = v->release; i; i--) {
+            v->tail[i - 1] = cursor.playing ? interpolate(&cursor, wave) : 0;
+            if (cursor.playing) advance(&cursor);
+        }
+        v->closed_tail = 1;
+    }
+    defaults(v);
+}
+
 static void mix(voice *v, int32_t *out, unsigned count) {
+    int held = v->closed_tail && v->release && v->release <= RELEASE;
+    const int32_t *wave = held ? NULL : resolve_wave(&v->live);
     for (unsigned i = 0; i < count && v->playing; i++) {
-        int32_t sample = v->s0 + (int32_t)(((int64_t)(v->s1 - v->s0) * (int32_t)v->phase) >> PHASE_BITS);
+        int32_t sample = held ? v->tail[v->release - 1] : interpolate(v, wave);
         int32_t left = v->gain_l, right = v->gain_r;
         if (v->ramp_left) {
             v->ramp_left--;
@@ -351,21 +442,10 @@ static void mix(voice *v, int32_t *out, unsigned count) {
             right = (int32_t)((int64_t)right * v->release / RELEASE);
             if (!--v->release) v->playing = 0;
         }
-        out[2u * i] += (sample * left) >> 15;
-        out[2u * i + 1u] += (sample * right) >> 15;
+        out[2u * i] += (int32_t)(((int64_t)sample * left) >> 15);
+        out[2u * i + 1u] += (int32_t)(((int64_t)sample * right) >> 15);
 
-        v->phase += v->live.step;
-        for (uint32_t steps = v->phase >> PHASE_BITS; steps && v->playing; steps--) {
-            if (v->ending) {                       /* s0 was the last sample */
-                v->position = v->live.end;
-                v->playing = 0;
-                break;
-            }
-            v->position = v->next_index;
-            v->s0 = v->s1;
-            fetch(v);
-        }
-        v->phase &= PHASE_ONE - 1u;
+        advance(v);
     }
 }
 
@@ -390,6 +470,7 @@ void kr_mixer_render(uint64_t tick) {
                 }
         }
         if (preclip) preclip(sum, count, preclip_user);
+        if (finish_mix) finish_mix(sum, count, NULL);
         for (unsigned i = 0; i < 2u * count; i++) out[i] = (int16_t)clamp16(sum[i]);
         sink(out, count, sink_user);
         rendered += count;

@@ -4,7 +4,7 @@
  * (a sample in sound memory, a format, a pitch word, a level, a pan, loop points, key
  * on and off, and the disc's audio with a level and a pan for each side) and mixes on
  * the caller's clock: the caller says "render up to tick N".
- * All arithmetic is integer, so a scripted run produces the same samples on every
+ * By default all arithmetic is integer, so a scripted run produces the same samples on every
  * host. With no sink set it does nothing and costs nothing.
  *
  * It mixes; it does not model a sound chip. There are no registers, no envelope
@@ -43,6 +43,19 @@ int kr_mixer_active(void);
 typedef void (*kr_mixer_preclip)(int32_t *sum, unsigned frames, void *user);
 void kr_mixer_set_preclip(kr_mixer_preclip callback, void *user);
 
+/* Optional desktop sound. A provider can reconstruct a finite recording
+ * at four times its sample rate. Input is signed mono PCM16 (in native
+ * order) or packed low-nibble-first ADPCM. Return exactly 4 * samples
+ * frames, valid until the next request, or NULL to use normal playback.
+ * Values are in signed PCM16 units with headroom for filter overshoots
+ * (up to four times full scale). Apply volume before narrowing to PCM16.
+ * The finish callback receives the stereo sum after the game's preclip
+ * hook. Both are presentation settings and survive a mixer reset. */
+typedef const int32_t *(*kr_mixer_detail)(const void *data, unsigned samples, unsigned format);
+void kr_mixer_set_detail(kr_mixer_detail detail, kr_mixer_preclip finish);
+const int32_t *kr_mixer_detail_pcm(const int16_t *pcm, unsigned samples);
+void kr_mixer_decode_adpcm(const uint8_t *data, unsigned samples, int16_t *pcm);
+
 /* How many output samples a level, pan or send change on a sounding voice takes to arrive,
  * in a straight line from what is heard to the new setting. 0, the default, is at once,
  * which is what the requests say and what reference digests are made with: a large step
@@ -55,7 +68,9 @@ void kr_mixer_set_ramp(unsigned frames);
  * `pitch` is octave (signed, bits 14-11) and fraction (bits 9-0): 0 is 44.1 kHz. */
 void kr_mixer_open(unsigned voice, uint32_t offset, uint32_t bytes, unsigned format, unsigned pitch);
 void kr_mixer_loop_points(unsigned voice, uint32_t start, uint32_t end);
-void kr_mixer_close(unsigned voice);          /* back to defaults; a playing voice plays on */
+/* Restore defaults without stopping playback. A released ADPCM voice keeps
+ * its short fade even when the caller reuses the bank immediately. */
+void kr_mixer_close(unsigned voice);
 
 /* Settings that take effect at once. Level is attenuation in 0.375 dB steps (0 loudest).
  * Pan is 0x00 or 0x10 for the centre; 0x01-0x0F turn the left down and 0x11-0x1F the
