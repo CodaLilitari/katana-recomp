@@ -1,5 +1,7 @@
 # A port: the game's own code in C
 
+When a port supplies its own startup, callbacks and library functions, [build directly from C](standalone.md). The translation and fallback rules below apply while comparing or replacing routines.
+
 A recompiled game runs, but nobody can read it. This page is about the step after: rewriting a game's own routines in C, by hand and one at a time, inside the recompiled game. The game stays playable all the way, and every routine is compared with the one it replaces while the game runs.
 
 [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) uses what is described here since 22 December 2026. [OpenMKGold](https://github.com/CodaLilitari/OpenMKGold) started its port a few hours earlier with tools of its own, which these grew out of; it has to deal with registers its game keeps in memory, and nothing there has changed.

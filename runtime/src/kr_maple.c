@@ -70,7 +70,9 @@ uint32_t kr_maple_wait;
 #ifdef KR_TRACE
 static unsigned last_change[MAPLE_PORTS];
 #endif
+#ifndef KR_STANDALONE
 static int log_maple;                  /* KR_LOG_MAPLE */
+#endif
 
 /* Memory units, by port and expansion socket. Each is kept in a file: the image is read
  * when the unit is plugged in, and a block goes to the file when its write completes. */
@@ -78,10 +80,12 @@ static struct memory_unit {
     FILE *file;                        /* NULL: the socket is empty */
     int from_env;                      /* plugged in by KR_MAPLE_MEMORY */
     int failed;                        /* the file could not be written: reported once */
+#ifndef KR_STANDALONE
     int block;                         /* a block write in progress, or -1 */
     unsigned phases;                   /* its accesses received, in order */
     uint32_t error;                    /* File Error bits since the last Get Last Error */
     uint8_t pending[MEMORY_BLOCK];
+#endif
     uint8_t image[MEMORY_IMAGE];
 } memory[MAPLE_PORTS][MEMORY_SOCKETS];
 static void memory_from_env(void);
@@ -200,7 +204,9 @@ static void load_inputs(void) {
         else fprintf(stderr, "katana-recomp: ignoring KR_MAPLE_PORTS=%s (expected 1 to 4)\n", ports);
     }
     script_count = parse_script(getenv("KR_MAPLE_SCRIPT"));
+#ifndef KR_STANDALONE
     log_maple = getenv("KR_LOG_MAPLE") != NULL;
+#endif
     memory_from_env();
     part_begins[0] = 0;
     for (unsigned i = 1; i <= MAPLE_MAX_WAITS; i++) part_begins[i] = NOT_YET;
@@ -344,6 +350,7 @@ int kr_maple_port_read(unsigned port, uint16_t *buttons, uint8_t *x, uint8_t *y,
     return 1;
 }
 
+#ifndef KR_STANDALONE
 static void put_be16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v >> 8);
     p[1] = (uint8_t)v;
@@ -416,6 +423,7 @@ static void respond(kr_ctx *c, uint32_t recv, uint32_t request,
                       self << 8 | payload_words;
     kr_write32(c, recv, bswap32(header));
 }
+#endif
 
 /* ---- memory units ------------------------------------------------------------------------ */
 
@@ -487,9 +495,11 @@ int kr_maple_memory(unsigned port, unsigned socket, const char *path) {
     if (m->file) fclose(m->file);
     m->file = NULL;
     m->from_env = m->failed = 0;
+#ifndef KR_STANDALONE
     m->block = -1;
     m->phases = 0;
     m->error = 0;
+#endif
     if (!path) return 0;
     int created;
     m->file = open_image(path, m->image, &created);
@@ -565,6 +575,7 @@ int kr_maple_memory_store(unsigned port, unsigned socket, unsigned block) {
     return m->file ? store_block(m, block) : -1;
 }
 
+#ifndef KR_STANDALONE
 /* The File Error reply: the error bits, which Get Last Error reports again. */
 static void file_error(kr_ctx *c, uint32_t recv, uint32_t request, struct memory_unit *m, uint32_t bits) {
     m->error |= bits;
@@ -767,3 +778,4 @@ void kr_maple_frame(kr_ctx *c, uint32_t desc) {
     if (log_maple && (command != 0x09u || bswap32(kr_read32(c, recv)) >> 24 != 0x08u))
         log_frame(c, desc, recv, request);
 }
+#endif

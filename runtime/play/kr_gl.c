@@ -1588,7 +1588,71 @@ static void kept_drop(void *user, const uint8_t *in) {
     }
 }
 
+#ifdef KR_STANDALONE
+/* At a "press to start" prompt a game can present a single picture for as
+ * long as the player waits. A disk save therefore includes the last resolved
+ * color image. This reads the game's framebuffer only, never the desktop.
+ * No GPU readback occurs for network fingerprints or rewind checkpoints. */
+enum { SNAP_HEADER = 5 * sizeof(uint32_t) };
+static size_t image_size(void *user) {
+    (void)user;
+    return SNAP_HEADER + (size_t)g.width * g.height * 4u;
+}
+
+static void image_save(void *user, uint8_t *out) {
+    (void)user;
+    const image *m = &g.images[g.shown];
+    uint32_t header[] = {g.width, g.height, m->at, (uint32_t)m->render, (uint32_t)(m->render >> 32)};
+    memcpy(out, header, sizeof header);
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, m->fbo);
+    gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
+    gl.ReadPixels(0, 0, (GLsizei)g.width, (GLsizei)g.height, GL_RGBA, GL_UNSIGNED_BYTE, out + SNAP_HEADER);
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g.fbo);
+}
+
+static int image_load(void *user, const uint8_t *in, size_t bytes, int apply) {
+    (void)user;
+    uint32_t header[5];
+    if (bytes < sizeof header) return 0;
+    memcpy(header, in, sizeof header);
+    unsigned w = header[0], h = header[1];
+    if (!w || !h || w > 16384 || h > 16384 || !g.width || !g.height || g.width > 16384 || g.height > 16384 ||
+        bytes != SNAP_HEADER + (size_t)w * h * 4u) return 0;
+    if (!apply) return 1;
+    const uint8_t *rgba = in + SNAP_HEADER;
+    for (unsigned i = 0; i < IMAGES; i++) g.images[i].age = 0;
+    g.drawn = g.shown = g.part = g.parts = g.waited = 0;
+    g.ov_has_backup = 0;
+    image *m = &g.images[0];
+    m->age = ++g.image_age;
+    m->at = header[2];
+    m->render = header[3] | ((uint64_t)header[4] << 32);
+    g.fbo = m->fbo;
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, m->color);
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if (w == g.width && h == g.height) {
+        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    } else {
+        /* A different display preset may have been picked since saving. */
+        uint8_t row[4 * 16384];
+        for (unsigned y = 0; y < g.height; y++) {
+            const uint8_t *line = rgba + (size_t)(y * h / g.height) * w * 4u;
+            for (unsigned x = 0; x < g.width; x++) memcpy(row + x * 4u, line + (x * w / g.width) * 4u, 4);
+            gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)y, (GLsizei)g.width, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
+        }
+    }
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    return 1;
+}
+#endif
+
 static void register_state(void) {
+#ifdef KR_STANDALONE
+    kr_state_part("renderer-shown", &(kr_state_code){image_size, image_save, image_load, NULL}, KR_STATE_FILE_ONLY);
+#endif
     /* In save states: the lists the game has sent for the next render, which it may be
      * part-way through at a safe point, and the two registers kept here. */
     kr_state_part("renderer-lists", &(kr_state_code){kr_scene_state_size, kr_scene_state_save,

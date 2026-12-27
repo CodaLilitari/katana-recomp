@@ -1791,6 +1791,11 @@ static void save_as_told(kr_ctx *c) {
     say("saved", save_path);
     save_path = NULL;
 }
+#ifdef KR_STANDALONE
+#define QUICK_STATE "quick-native.state"
+#else
+#define QUICK_STATE "quick.state"
+#endif
 static char quick_state[1024];
 static void save_quickly(kr_ctx *c) {
     save_wanted = 0;
@@ -1944,7 +1949,7 @@ static void rollback_safe_point(kr_ctx *c) {
 
 static void on_safe_point(kr_ctx *c, void *user) {
     (void)user;
-    snprintf(quick_state, sizeof quick_state, "%s/quick.state", state_folder);
+    snprintf(quick_state, sizeof quick_state, "%s/" QUICK_STATE, state_folder);
     safe_points++;
     if (slow_ns) SDL_DelayPrecise(slow_ns);
     if (start_state) {
@@ -2188,7 +2193,11 @@ static int usage(const char *program) {
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--present-shot FRAME=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
             "       [--host [ADDRESS:]PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
-            "       [--rollback FRAMES] [--rollback-check FRAMES] [--no-port]\n"
+            "       [--rollback FRAMES] [--rollback-check FRAMES]"
+#ifndef KR_STANDALONE
+            " [--no-port]"
+#endif
+            "\n"
             "       %s [--bindings FILE] --print-bindings\n"
             "DISC is a .chd or .gdi image, or a folder written by tools/dcdisc.py tracks (default:\n"
             "KR_DISC). Without a boot executable the program takes IP.BIN and the boot file from the\n"
@@ -2217,7 +2226,7 @@ static int usage(const char *program) {
             "--print-bindings shows its form.\n"
             "Always: F5 = save the game's state, F9 = load it back, F10 = let go of or take the\n"
             "mouse, F11 = full screen, F12 = save the frame, Esc = quit. A state is kept in\n"
-            "FOLDER/quick.state (--states, default states); --load-state starts from one, and\n"
+            "FOLDER/" QUICK_STATE " (--states, default states); --load-state starts from one, and\n"
             "--save-state writes one at the Nth frame's safe point.\n"
             "Online (docs/online.md): --host PORT hosts on that UDP port (7845 is the usual one, 0\n"
             "picks a free one; ADDRESS: listens on that address only, 127.0.0.1 for this machine)\n"
@@ -2227,7 +2236,11 @@ static int usage(const char *program) {
             "the others' readings not in yet are guessed, up to that many frames ahead, and when a\n"
             "guess was wrong the frames since are played again at once, unseen. --rollback-check FRAMES\n"
             "tries this machine alone: after every frame it goes back that many and plays them again.\n"
+#ifdef KR_STANDALONE
+            "Native build. Online play requires matching native versions.\n",
+#else
             "--no-port runs the recompiled routines where the game has its own code rewritten in C.\n",
+#endif
             program, program);
     return 2;
 }
@@ -2235,8 +2248,10 @@ static int usage(const char *program) {
 /* What two machines must share to play together: the code, as the dispatch tables give it. */
 extern const kr_fn_entry kr_fn_table[];
 extern const uint32_t kr_fn_count;
+#ifndef KR_STANDALONE
 extern const kr_fn_entry kr_continuation_table[];
 extern const uint32_t kr_continuation_count;
+#endif
 
 static uint64_t net_revision;
 static uint8_t (*net_probe)(void);
@@ -2251,8 +2266,17 @@ uint8_t kr_overlay_net_features(void) { return net ? kr_net_features(net) : 0; }
 static uint64_t code_identity(void) {
     uint64_t h = UINT64_C(0xCBF29CE484222325);
     for (uint32_t i = 0; i < kr_fn_count; i++) h = (h ^ kr_fn_table[i].addr) * UINT64_C(0x100000001B3);
+#ifdef KR_STANDALONE
+    /* No shared fallback. A different native game revision is a different session. */
+    h = (h ^ UINT64_C(0x4e41544956450001)) * UINT64_C(0x100000001B3);
+    h = (h ^ KR_NATIVE_REVISION) * UINT64_C(0x100000001B3);
+    h = (h ^ kr_port_revision()) * UINT64_C(0x100000001B3);
+    for (unsigned i = 0; i < sizeof kr_boot_sha256; i++)
+        h = (h ^ kr_boot_sha256[i]) * UINT64_C(0x100000001B3);
+#else
     for (uint32_t i = 0; i < kr_continuation_count; i++)
         h = (h ^ kr_continuation_table[i].addr) * UINT64_C(0x100000001B3);
+#endif
     if (classic_mode) h ^= UINT64_C(0x434C415353494301);
     else h ^= net_revision;
 #ifdef KR_FRAME_CLOCK
@@ -2322,8 +2346,15 @@ static int go_online(int hosting, unsigned port, unsigned online_players, unsign
     if (!classic_mode && net_probe)
         fprintf(stderr, "katana-recomp: online: features local=%02x shared=%02x\n",
                 (unsigned)features, (unsigned)kr_net_features(net));
+#ifdef KR_STANDALONE
+    if (!kr_net_same_port(net)) {
+        tell("online: all players need the same native game and rollback support");
+        return 0;
+    }
+#else
     /* A port without a number cannot be compared with anybody's, so it stays off too. */
     kr_port_off |= !kr_net_same_port(net);
+#endif
     if (kr_port_revision()) {
         int two = kr_net_players(net) == 2;
         fprintf(stderr, "katana-recomp: online: port %08x: %s\n", (unsigned)kr_port_revision(), no_port ? "switched off" : kr_port_off ?
@@ -2452,7 +2483,14 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--fullscreen")) fullscreen = 1;
         else if (!strcmp(a, "--wide")) wide = 1;
         else if (!strcmp(a, "--classic")) classic_mode = 1;
-        else if (!strcmp(a, "--no-port")) kr_port_off = no_port = 1;
+        else if (!strcmp(a, "--no-port")) {
+#ifdef KR_STANDALONE
+            fprintf(stderr, "native: --no-port needs the separate recompiled player\n");
+            return 2;
+#else
+            kr_port_off = no_port = 1;
+#endif
+        }
         else if (!strcmp(a, "--relay-host")) relay_host = 1;
         else if (!strcmp(a, "--unthrottled")) unthrottled = 1;
         else if (!strcmp(a, "--no-vsync")) vsync = 0;
@@ -2569,6 +2607,13 @@ int main(int argc, char **argv) {
         else if (boot) return usage(argv[0]);
         else boot = a;
     }
+#ifdef KR_STANDALONE
+    if (base_given && base != kr_boot_base) return usage(argv[0]);
+    if (boot && (!disc || !*disc) && !print_bindings) {
+        fprintf(stderr, "native: supply the game disc with --disc or KR_DISC\n");
+        return 2;
+    }
+#endif
     /* Every peer sends only its local port A. Preserve action bindings, but do
      * not strand a keyboard or pad on port B after a local multiplayer game. */
     if ((hosting || join || relay) &&
@@ -2607,6 +2652,10 @@ int main(int argc, char **argv) {
         if (SDL_asprintf(&log, "%slast-run.log", home) > 0) log_to(log);
         SDL_free(log);
     }
+#ifdef KR_STANDALONE
+    fprintf(stderr, "%s: native C, %u callbacks, no recompiled fallback (program %016llx)\n",
+            kr_play_name, kr_fn_count, (unsigned long long)KR_NATIVE_REVISION);
+#endif
     log_input = getenv("KR_LOG_INPUT") != NULL;
     log_time = getenv("KR_LOG_TIME") != NULL;
     log_shown = getenv("KR_LOG_SHOWN") != NULL;
@@ -2755,10 +2804,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     unsigned connected = net ? kr_net_players(net) : (unsigned)players;   /* online: one controller each */
+#ifndef KR_STANDALONE
     if (net && kr_net_machine(net) < 2) {                       /* The other one has a build from before that (kr_net.h). */
         kr_dev_set_bus_revision(0);
         kr_gl_keep_parts(0);
     }
+#endif
     for (unsigned port = 1; port < connected; port++) kr_maple_connect(port, 1);
     if (memory) {
         SDL_CreateDirectory(memory);            /* if it is not there yet */
@@ -2793,8 +2844,15 @@ int main(int argc, char **argv) {
         }
         uint8_t digest[32];
         kr_sha256(kr_ram + (base & 0x00FFFFFFu), n, digest);
-        if (n != kr_boot_bytes || memcmp(digest, kr_boot_sha256, sizeof digest))
+        if (n != kr_boot_bytes || memcmp(digest, kr_boot_sha256, sizeof digest)) {
+#ifdef KR_STANDALONE
+            fprintf(stderr, "native: %s does not match the required game data\n", boot);
+            close_window();
+            return 1;
+#else
             fprintf(stderr, "katana-recomp: warning: %s is not the executable this build was made from\n", boot);
+#endif
+        }
     }
 
     kr_ctx *c = &ctx;
@@ -2803,7 +2861,9 @@ int main(int argc, char **argv) {
     c->sr = KR_SR_MD | KR_SR_BL | KR_SR_IMASK;
     kr_set_fpscr(c, 0x00040001u);
     c->pr = 0xDEADBEEFu;
+#ifndef KR_STANDALONE
     kr_bios_install(c);
+#endif
     if (!disc) fprintf(stderr, "katana-recomp: no disc given (--disc or KR_DISC)\n");
     if (disc && ((!player_mode && !kr_disc_open(disc)) || kr_disc_read(45000u, 16u, kr_ram + 0x8000u) != 16u)) {
         fprintf(stderr, "katana-recomp: could not open the disc or read IP.BIN\n");

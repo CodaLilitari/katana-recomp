@@ -1,5 +1,7 @@
 # Save states and safe points
 
+The [standalone port](standalone.md#two-ways-to-resume) has its own file version and explicit C resume points. Its disk-only presentation data stays out of the rollback ring. The translated continuation rules below apply to programs with generated code.
+
 A save state is the whole machine at one moment, written so that a run can go back to it, in the same process or in another one, and go on exactly as it went. Online play needs this: lockstep play checks that both machines agree on it every frame, and rollback goes back to it. It is also a feature in its own right. The code is [`kr_state.h`](../runtime/include/kr/kr_state.h) and [`kr_state.c`](../runtime/src/kr_state.c); the test is [`tests/test_state.c`](../tests/test_state.c).
 
 ## Safe points

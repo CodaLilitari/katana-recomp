@@ -1,5 +1,7 @@
 # Architecture
 
+A completed port can [build the C program directly](standalone.md). It shares host services, timing and data access with the earlier development path below. Only the mixed and reference builds translate instructions.
+
 katana-recomp makes native PC programs of Dreamcast games built on Sega's Katana SDK. The aim is a port, not an emulator: the game's own code runs as native code, and **the Dreamcast stops at the SDK's library boundary** wherever it can. Three layers do that.
 
 ```

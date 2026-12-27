@@ -1,5 +1,7 @@
 # Headless builds
 
+For a [standalone C program](standalone.md), supply `--standalone` and the port’s manifest instead of the boot executable. Set `KR_DISC` for the resulting program or pass `--disc` to the builder when running immediately.
+
 Use your own boot executable and keep the generated C, executable, disc tracks and logs local. The runner uses Python 3.10+ with the standard library and a C11 compiler. GCC and Clang use the same command line. On Windows, use the LLVM `clang.exe` driver with the Windows SDK and MSVC build tools installed.
 
 ## Check the toolchain without a disc

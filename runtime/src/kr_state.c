@@ -7,6 +7,9 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr_state.h"
+#ifdef KR_STANDALONE
+#include "kr/kr_native.h"
+#endif
 
 #include <fenv.h>
 #include <stdio.h>
@@ -15,7 +18,11 @@
 
 #define MAX_PARTS 128u
 #define NAME_MAX 31u
+#ifdef KR_STANDALONE
+#define VERSION 0x4e000001u   /* Explicit native loop checkpoints, no generated return addresses. */
+#else
 #define VERSION 1u
+#endif
 
 typedef struct {
     char name[NAME_MAX + 1];
@@ -262,7 +269,11 @@ int kr_state_load(kr_ctx *c, const uint8_t *in, size_t size) {
     if (!(data[0] = take(&at, end, "cpu", &sizes[0])) || sizes[0] != sizeof *c) return 0;
     kr_ctx saved;
     memcpy(&saved, data[0], sizeof saved);
+#ifdef KR_STANDALONE
+    if (!kr_native_can_resume(&saved)) return 0;
+#else
     if (!saved.resume) return 0;                /* generated code goes on from there */
+#endif
     for (unsigned i = 0; i < part_count; i++) {
         const part *p = &parts[i];
         if (!is_saved(p)) {
@@ -427,7 +438,7 @@ static void forget(checkpoint *cp) {
     if (!cp->rest_size) return;
     for (unsigned i = 0; i < part_count; i++) {
         const part *p = &parts[i];
-        if (p->pages) continue;
+        if (p->pages || (p->flags & KR_STATE_FILE_ONLY)) continue;
         uint64_t n = get64(at);
         at += 8;
         if (p->has_keep) p->keep.drop(p->code.user, at);
@@ -548,7 +559,7 @@ int kr_state_checkpoint(const kr_ctx *c, uint64_t id) {
     }
     size_t need = 0;
     for (unsigned i = 0; i < part_count; i++)
-        if (!parts[i].pages) need += 8u + rest_size(&parts[i]);
+        if (!parts[i].pages && !(parts[i].flags & KR_STATE_FILE_ONLY)) need += 8u + rest_size(&parts[i]);
     if (need > cp->rest_cap) {
         uint8_t *grown = realloc(cp->rest, need + need / 8u);
         if (!grown) {
@@ -561,7 +572,7 @@ int kr_state_checkpoint(const kr_ctx *c, uint64_t id) {
     uint8_t *at = cp->rest;
     for (unsigned i = 0; i < part_count; i++) {
         const part *p = &parts[i];
-        if (p->pages) continue;
+        if (p->pages || (p->flags & KR_STATE_FILE_ONLY)) continue;
         size_t n = rest_size(p);
         put64(at, n);
         at += 8;
@@ -587,7 +598,7 @@ int kr_state_rewind(kr_ctx *c, uint64_t id) {
     const uint8_t *at = cp->rest;
     for (unsigned i = 0; i < part_count; i++) {
         const part *p = &parts[i];
-        if (p->pages) continue;
+        if (p->pages || (p->flags & KR_STATE_FILE_ONLY)) continue;
         uint64_t n = get64(at);
         at += 8;
         if (p->has_keep) { if (n != p->keep.size) return 0; }
@@ -617,7 +628,7 @@ int kr_state_rewind(kr_ctx *c, uint64_t id) {
     at = cp->rest;
     for (unsigned i = 0; i < part_count; i++) {
         const part *p = &parts[i];
-        if (p->pages) continue;
+        if (p->pages || (p->flags & KR_STATE_FILE_ONLY)) continue;
         uint64_t n = get64(at);
         at += 8;
         if (p->has_keep) p->keep.back(p->code.user, at);

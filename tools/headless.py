@@ -30,13 +30,15 @@ def new_build(scratch: Path) -> Path:
     return Path(tempfile.mkdtemp(prefix="kr-headless-", dir=dest))
 
 
-def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
+def inputs(args, work, run):
+    """Return build flags, program sources and runtime units. The two paths are disjoint."""
+    if getattr(args, "standalone", False):
+        # headless.py also runs under python -I without the script directory on sys.path.
+        if str(ROOT / "tools") not in sys.path:
+            sys.path.insert(0, str(ROOT / "tools"))
+        import standalone
+        return standalone.prepare(args, work), [], standalone.runtime(ROOT)
     gen = work / "generated"
-    env = dict(os.environ, TMPDIR=str(work), TMP=str(work), TEMP=str(work))
-
-    def run(command, timeout):
-        subprocess.run(command, cwd=work, env=env, timeout=timeout, check=True)
-
     cmd = [sys.executable, "-I", "-B", ROOT / "tools/recompile.py", args.binary,
            "--out", gen, "--base", hex(args.base), "--per-file", str(args.per_file)]
     for table in args.overrides:
@@ -44,11 +46,22 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     for table in args.waits:
         cmd.extend(["--waits", table])
     run(cmd, 90)
+    return ["-I", gen], sorted(gen.glob("*.c")), sorted((ROOT / "runtime/src").glob("*.c"))
+
+
+def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
+    gen = work / "generated"
+    env = dict(os.environ, TMPDIR=str(work), TMP=str(work), TEMP=str(work))
+
+    def run(command, timeout):
+        subprocess.run(command, cwd=work, env=env, timeout=timeout, check=True)
+
+    program_flags, program, runtime = inputs(args, work, run)
 
     flags = ["-std=c11", "-O1", "-DKR_TRACE", "-ffp-contract=off", "-fno-strict-aliasing",
-             "-I", ROOT / "runtime/include", "-I", gen, *CHD_FLAGS, *(f"-D{define}" for define in args.define)]
+             "-I", ROOT / "runtime/include", *program_flags, *CHD_FLAGS, *(f"-D{define}" for define in args.define)]
     flags.append("-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE")
-    sources = (sorted(gen.glob("*.c")) + sorted((ROOT / "runtime/src").glob("*.c")) +
+    sources = (program + runtime +
                sorted((ROOT / "runtime/lib").glob("*.c")) + list(args.native) + [CHD / "unity.c"])
     if len({src.stem for src in sources}) != len(sources):
         raise ValueError("two source files share a name; rename the --native one")
@@ -93,7 +106,9 @@ def positive(value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("binary", type=input_file, help="local SH-4 boot executable")
+    parser.add_argument("binary", nargs="?", type=input_file, help="local SH-4 boot executable for recompilation")
+    parser.add_argument("--standalone", action="store_true",
+                        help="build only the port's C code and native services, without a boot file or recompiler")
     parser.add_argument("--scratch", type=Path, help="external build parent (default: system temp)")
     parser.add_argument("--cc", default=os.environ.get("CC", "clang" if os.name == "nt" else "cc"),
                         help="GCC or Clang executable name or path (default: CC, then clang or cc)")
@@ -110,9 +125,11 @@ def main(argv=None):
     parser.add_argument("--discard-intermediates", action="store_true",
                         help="only retain the runner after compiling in a fresh temporary subdirectory")
     parser.add_argument("--disc", type=Path, default=os.environ.get("KR_DISC"),
-                        help="track directory containing disc.toc (default: KR_DISC)")
+                        help="CHD or GDI image or track directory containing disc.toc (default: KR_DISC)")
     parser.add_argument("--run-timeout", type=positive, help="external deadline in seconds for the run")
     args = parser.parse_args(argv)
+    if args.standalone == (args.binary is not None):
+        parser.error("choose either a local boot executable or --standalone")
     if not 0 <= args.base <= 0xFFFFFFFF:
         parser.error("--base must be a 32-bit address")
     cc = shutil.which(args.cc)
@@ -124,9 +141,12 @@ def main(argv=None):
             parser.error("use --build-only and tools/preview.py capture for binary preview output")
         if args.disc:
             tracks = args.disc.resolve()
-            if not (tracks / "disc.toc").is_file():
-                parser.error(f"missing {tracks / 'disc.toc'}. Use dcdisc.py tracks first")
+            if not ((tracks / "disc.toc").is_file() or
+                    (tracks.is_file() and tracks.suffix.lower() in (".chd", ".gdi"))):
+                parser.error(f"{tracks}: expected a CHD, GDI or track directory containing disc.toc")
             env["KR_DISC"] = str(tracks)
+        elif args.standalone:
+            parser.error("--standalone needs --disc or KR_DISC at run time, or use --build-only")
         if args.run_timeout is None:
             try:
                 seconds = int(env.get("KR_TIMEOUT", "20"))
@@ -151,7 +171,8 @@ def main(argv=None):
         print(f"Built: {exe}", flush=True)
         if args.build_only:
             return 0
-        child = subprocess.run([exe, args.binary, hex(args.base)], cwd=work,
+        command = [exe] if args.standalone else [exe, args.binary, hex(args.base)]
+        child = subprocess.run(command, cwd=work,
                                env=env, timeout=args.run_timeout)
         return child.returncode
     except subprocess.TimeoutExpired as exc:

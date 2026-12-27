@@ -295,6 +295,7 @@ size_t kr_disc_read_file(void *file, uint64_t offset, void *to, size_t bytes) {
 /* ---- the GD-ROM calls ---------------------------------------------------------------------- */
 
 enum { NO_ACTIVE = 0, PROCESSING = 1, COMPLETED = 2, FAILED = -1 };
+#ifndef KR_STANDALONE
 enum { DRIVE_PAUSED = 1, DRIVE_STANDBY = 2, DRIVE_PLAYING = 3 };
 #define DISC_GDROM 0x80u
 
@@ -308,6 +309,7 @@ enum {
 static struct request { uint32_t id; int32_t result; uint32_t status[4]; } active;
 static uint32_t next_id = 1;
 static uint32_t sector_mode[4] = {0, 0x2000, 0x400, 2048};
+#endif
 
 /* CDDA transport only. The TOC supplies durations even when no audio samples
  * were exported. Keep the elapsed interval in cycles across pause/resume so
@@ -744,7 +746,9 @@ int kr_disc_open(const char *path) {
     n_tracks = count;
     audio_clear();
     kr_mixer_cd(cd_frames, NULL);
+#ifndef KR_STANDALONE
     active.id = 0;
+#endif
     log_gdrom = getenv("KR_LOG_GDROM") != NULL;
     fprintf(stderr, "katana-recomp: disc with %d tracks from %s %s\n", n_tracks, form, path);
     return 1;
@@ -891,7 +895,9 @@ int kr_disc_data_start(uint32_t *lba) {
     return 1;
 }
 
+#ifndef KR_STANDALONE
 static uint32_t rd(kr_ctx *c, uint32_t a) { return kr_read32(c, a); }
+#endif
 
 /* Copy sectors into guest memory: straight into main RAM when the buffer is there. */
 int kr_disc_read_guest(kr_ctx *c, uint32_t lba, uint32_t count, uint32_t buf) {
@@ -908,6 +914,7 @@ int kr_disc_read_guest(kr_ctx *c, uint32_t lba, uint32_t count, uint32_t buf) {
     return ok;
 }
 
+#ifndef KR_STANDALONE
 static int read_into(kr_ctx *c, uint32_t fad, uint32_t count, uint32_t buf) {
     return fad >= FAD_OFFSET && kr_disc_read_guest(c, fad - FAD_OFFSET, count, buf);
 }
@@ -1076,6 +1083,7 @@ int kr_gdrom_call(kr_ctx *c) {
     return 0;
 }
 
+#endif
 /* The drive's part of a save state. How far the mixer has read a track, and how many of
  * its repeats, is the host's: the game sees the drive by virtual time alone. */
 static size_t audio_size(void *user) { (void)user; return sizeof audio; }
@@ -1102,9 +1110,11 @@ static int audio_load(void *user, const uint8_t *in, size_t size, int apply) {
 }
 
 void kr_disc_register_state(void) {
+#ifndef KR_STANDALONE
     kr_state_block("disc-request", &active, sizeof active, KR_STATE_GAME);
     kr_state_block("disc-next-id", &next_id, sizeof next_id, KR_STATE_GAME);
     kr_state_block("disc-sector-mode", sector_mode, sizeof sector_mode, KR_STATE_GAME);
+#endif
     kr_state_part("disc-audio", &(kr_state_code){audio_size, audio_save, audio_load, NULL}, KR_STATE_GAME);
     kr_state_block("disc-audio-pass", &audio.pass, sizeof audio.pass, KR_STATE_HOST);
     kr_state_block("disc-audio-cursor", &audio.cursor, sizeof audio.cursor, KR_STATE_HOST);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the play front end (a live window) for a boot executable, outside Git checkouts.
+"""Build a native C port or a recompiled program with a live window outside Git checkouts.
 
 The front end needs SDL3 (zlib licence) and an OpenGL 3.3 driver. Where an SDL3
 development package is installed, pkg-config finds it. Otherwise pass --sdl with
@@ -7,9 +7,10 @@ either an SDL3 development archive unpacked from
 https://github.com/libsdl-org/SDL/releases (the "VC" one for Clang on Windows, the
 "mingw" one for GCC) or the prefix SDL3 was installed to after building from source.
 
-    python -B tools/play.py ../dc-work/boot/1ST_READ.BIN --scratch ../dc-work/builds
+    python -B tools/play.py --standalone --overrides callbacks.csv --native game.c --scratch ../dc-work/builds
 
 prints the path of the new kr_play executable. Run it with a disc image (docs/play.md).
+For a recompiled build, pass a local boot executable in place of --standalone.
 
 For a program to hand to players, --name gives it a name (its window, its messages, the
 file it logs to), --disc-name says which disc it plays, --define sets a game's own build
@@ -30,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 
-from headless import CHD, CHD_FLAGS, CHD_OWN_FLAGS, ROOT, input_file, new_build, positive
+from headless import CHD, CHD_FLAGS, CHD_OWN_FLAGS, ROOT, input_file, inputs, new_build, positive
 
 
 def sdl_flags(args, windows):
@@ -81,6 +82,15 @@ def wait_revision(paths):
     return hashlib.sha256(words.encode("ascii")).hexdigest()[:16]
 
 
+def gui_flags(cc, work, env):
+    """Keep main() with the Windows subsystem, including on Clang's MSVC target."""
+    target = subprocess.run([cc, "-dumpmachine"], cwd=work, env=env, capture_output=True,
+                            check=True, text=True, timeout=15).stdout.strip().lower()
+    if "windows-msvc" in target:
+        return ["-Xlinker", "/subsystem:windows", "-Xlinker", "/entry:mainCRTStartup"]
+    return ["-mwindows"]
+
+
 def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     windows = os.name == "nt" or "mingw" in cc.name.lower()
     cflags, libs, dll = sdl_flags(args, windows)
@@ -90,18 +100,12 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     def run(command, timeout):
         subprocess.run(command, cwd=work, env=env, timeout=timeout, check=True)
 
-    cmd = [sys.executable, "-I", "-B", ROOT / "tools/recompile.py", args.binary,
-           "--out", gen, "--base", hex(args.base), "--per-file", str(args.per_file)]
-    for table in args.overrides:
-        cmd.extend(["--overrides", table])
-    for waits in args.waits:
-        cmd.extend(["--waits", waits])
-    run(cmd, 90)
+    program_flags, program, runtime = inputs(args, work, run)
 
     # The same floating-point and aliasing rules as the headless build, without tracing.
     flags = ["-std=c11", args.opt, "-ffp-contract=off", "-fno-strict-aliasing",
              "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src", "-I", ROOT / "runtime/play",
-             "-I", gen, *cflags, *CHD_FLAGS, *(f"-D{define}" for define in args.define)]
+             *program_flags, *cflags, *CHD_FLAGS, *(f"-D{define}" for define in args.define)]
     if args.waits:
         flags.append(f"-DKR_WAIT_REVISION=0x{wait_revision(args.waits)}ULL")
     flags.append("-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE")
@@ -110,8 +114,8 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     names.write_text("/* written by tools/play.py */\n"
                      f"const char kr_play_name[] = {c_string(args.name)};\n"
                      f"const char kr_play_disc[] = {c_string(args.disc_name)};\n", encoding="utf-8")
-    runtime = [p for p in sorted((ROOT / "runtime/src").glob("*.c")) if p.name != "kr_headless.c"]
-    sources = (sorted(gen.glob("*.c")) + runtime + sorted((ROOT / "runtime/lib").glob("*.c")) +
+    runtime = [p for p in runtime if p.name != "kr_headless.c"]
+    sources = (program + runtime + sorted((ROOT / "runtime/lib").glob("*.c")) +
                sorted((ROOT / "runtime/play").glob("*.c")) + list(args.native) + [CHD / "unity.c", names])
     if len({src.stem for src in sources}) != len(sources):
         raise ValueError("two source files share a name; rename the --native one")
@@ -139,7 +143,7 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
     exe = output_dir / ("kr_play.exe" if windows else "kr_play")
     system = ["-lws2_32"] if windows else ["-lm"]                  # online play: sockets
     if windows and args.gui:
-        system.append("-mwindows")                                  # no console window
+        system.extend(gui_flags(cc, work, env))
     run([cc, "@objects.rsp", *libs, *system, "-o", exe], 120)
     if dll and dll.is_file():
         shutil.copy2(dll, output_dir / dll.name)
@@ -149,7 +153,9 @@ def build(args, work: Path, cc: Path, *, output_dir: Path) -> Path:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("binary", type=input_file, help="local SH-4 boot executable")
+    parser.add_argument("binary", nargs="?", type=input_file, help="local SH-4 boot executable for recompilation")
+    parser.add_argument("--standalone", action="store_true",
+                        help="build only the port's C code and native services, without a boot file or recompiler")
     parser.add_argument("--scratch", type=Path, help="external build parent (default: system temp)")
     parser.add_argument("--cc", default=os.environ.get("CC", "clang" if os.name == "nt" else "cc"),
                         help="GCC or Clang executable name or path (default: CC, then clang or cc)")
@@ -182,6 +188,8 @@ def main(argv=None):
     parser.add_argument("--discard-intermediates", action="store_true",
                         help="only retain the executable after compiling in a fresh temporary subdirectory")
     args = parser.parse_args(argv)
+    if args.standalone == (args.binary is not None):
+        parser.error("choose either a local boot executable or --standalone")
     if not 0 <= args.base <= 0xFFFFFFFF:
         parser.error("--base must be a 32-bit address")
     cc = shutil.which(args.cc)

@@ -34,7 +34,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { KR_STATE_GAME = 1u, KR_STATE_HOST = 2u, KR_STATE_REWIND_ONLY = 4u, KR_STATE_MEMORY = 8u };
+/* FILE_ONLY is for presentation data in a disk snapshot. It participates
+ * in neither per-frame hashing nor the in-memory checkpoint ring. */
+enum { KR_STATE_GAME = 1u, KR_STATE_HOST = 2u, KR_STATE_REWIND_ONLY = 4u, KR_STATE_MEMORY = 8u,
+       KR_STATE_FILE_ONLY = 16u };
 
 /* A block: size bytes at data, fixed for the run. Registering a name again replaces it. */
 void kr_state_block(const char *name, void *data, size_t size, unsigned flags);

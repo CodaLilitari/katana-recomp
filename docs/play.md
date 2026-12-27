@@ -2,13 +2,13 @@
 
 **Installing a game?** Follow the illustrated [OpenDemolition setup guide](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md#one-time-setup) or [OpenMKGold setup guide](https://github.com/CodaLilitari/OpenMKGold/blob/main/docs/play.md#one-time-setup). Those launchers handle disc extraction and building. This guide covers Katana's standalone player and manual builds.
 
-`runtime/play` turns a recompiled program into a window you can play in: frames drawn on the GPU as the game requests them, [keyboard, mouse and gamepad input](input.md), and the virtual 60 Hz held against the host clock, with the runtime's [mixed sound](#sound) on the default playback device. The headless runner and its traces are unchanged; this is a second front end on the same runtime.
+`runtime/play` provides GPU rendering, [keyboard, mouse and gamepad input](input.md), [sound](#sound) and host pacing for C ports and recompiled programs.
 
 It needs [SDL3](https://www.libsdl.org) (zlib licence) and an OpenGL 3.3 driver. Nothing from SDL or OpenGL is vendored here. SDL3 is the current SDL line; its audio streams and GPU API are what the sound work and a later renderer will build on.
 
 ## Build and run
 
-Use your own boot executable and disc tracks, and keep everything generated outside the checkout, as for [headless builds](headless.md).
+For a complete port, use the game’s installer or [the standalone build instructions](standalone.md). Only a reference or mixed build uses the boot-file commands below. Keep generated files outside the checkout as for [headless builds](headless.md).
 
 ```sh
 python -B tools/play.py ../dc-work/boot/1ST_READ.BIN --scratch ../dc-work/builds
@@ -20,7 +20,7 @@ PATH_TO/kr_play ../dc-work/boot/1ST_READ.BIN --disc ../dc-work/tracks
 - **Windows from Linux:** `--cc x86_64-w64-mingw32-gcc --sdl DIR` with the unpacked `mingw` archive cross-compiles the same program.
 - The build is optimised (`-O2`) and has no tracing. On two cores Demolition's 30 MB of generated C takes a little over a minute.
 
-For a port on the [frame clock](port.md), pass `--define KR_FRAME_CLOCK` and the game's list of waiting loops with `--waits PATH`. The latter can be repeated. Use the same `KR_PATIENCE` as the port checks. A change to the clock, its limit or the set of waiting addresses changes the player's online identity. Comments, line endings and the order of the addresses do not affect it.
+For a **mixed** build on the [frame clock](port.md), pass `--define KR_FRAME_CLOCK` and the game’s waiting loops with `--waits PATH`. The latter can be repeated. Use the same `KR_PATIENCE` as in port checks. The [standalone build](standalone.md) selects the frame clock itself and has no translated waits. Changes to clock policy or program identity separate online sessions.
 
 `--scale N` multiplies the internal resolution (default 2, so 1280 × 960 for a 640 × 480 game). `--msaa 0|2|4|8` enables multisample anti-aliasing on an offscreen renderbuffer resolved cleanly to the frame texture (default 0, off). `--wide` widens the horizontal render frustum to 16:9 (854 × 480 times `--scale`, i.e. 1708 × 960 at scale 2) around the centred 4:3 coordinate space so 3D scenes fill widescreen while 2D HUD and menus remain unstretched; neither option affects game state, save states or online hashes. `--fullscreen` starts full screen. `--no-port` runs the recompiled routines where the game has [its own code in C](port.md).
 

@@ -154,18 +154,27 @@ static inline void kr_port_enter(kr_ctx *c, uint32_t address) {
  * fr4 to fr11, and takes the result in r0 or fr0: the braces hand them to the C function and back.
  * The registers for products and the return address come back as they were: a recompiled caller may count on that, and what
  * the C calls may not know it. */
-#define PORT(address) \
+#ifdef KR_STANDALONE
+/* A native build has neither a fallback function nor a way to resume an
+ * arbitrary C call in a different process. Use explicit CAN_SAVE points. */
+#define KR_PORT_FALLBACK(address) ((void)0)
+#define KR_PORT_SNAPSHOT(address) ((void)0)
+#else
+#define KR_PORT_FALLBACK(address) do { \
     void f_##address(kr_ctx *c); \
+    if (kr_port_off) { f_##address(c); return; } \
+} while (0)
+#define KR_PORT_SNAPSHOT(address) do { if (kr_port_saver) kr_port_save_here(c, 0x##address##u); } while (0)
+#endif
+
+#define PORT(address) \
     void port_##address(kr_ctx *c); \
     static void port_body_##address(kr_ctx *c); \
     void port_##address(kr_ctx *c) { \
-        if (kr_port_off) { \
-            f_##address(c); \
-            return; \
-        } \
+        KR_PORT_FALLBACK(address); \
         uint32_t macl = c->macl, mach = c->mach, pr = c->pr; \
         kr_port_enter(c, 0x##address##u); \
-        if (kr_port_saver) kr_port_save_here(c, 0x##address##u); \
+        KR_PORT_SNAPSHOT(address); \
         port_body_##address(c); \
         kr_port_depth--; \
         c->macl = macl; \

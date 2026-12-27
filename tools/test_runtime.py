@@ -52,6 +52,7 @@ SUITES = {
     "sprite": (),
     "texpack": (),
     "host": CORE,
+    "standalone": ("core", "disc", "voice", "mixer", "maple", "state", "stack"),
     "state": CORE,
     "disc_image": ("mixer", "state", "sha256"),   # includes kr_disc.c itself, built with libchdr
     "film": ("film",),                  # includes lib/kr_mpeg.c itself, for its codes
@@ -515,6 +516,13 @@ def main():
             extra = (["-DKR_TRACE"] if name in ("trace", "maple_trace") else
                      ["-DKR_TEST_GENERATED"] if name.endswith("_generated") else
                      ["-DKR_TEST_NEAR"] if name.endswith("_near") else [])
+            if name == "standalone":
+                # Only the C program supplies callbacks. This link has neither
+                # generated code nor the device, BIOS and sound command models.
+                (Path(tmp) / "kr_bindings.inc").write_text(
+                    "KR_BIND(0x8c001234u, sample_callback)\n", encoding="ascii")
+                sources += sorted((ROOT / "runtime/standalone").glob("*.c"))
+                extra = ["-DKR_STANDALONE", "-DKR_FRAME_CLOCK", "-I", tmp]
             if name in CHD_SUITES:
                 chd = Path(tmp) / "libchdr.o"
                 if not chd.exists():

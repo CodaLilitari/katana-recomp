@@ -1,5 +1,7 @@
 # Handoff, December 2026
 
+For projects that have finished the game and library replacements, see [the standalone target](standalone.md). The translated and mixed targets remain available for comparisons. Keep both kinds of project working.
+
 For the next contributor. Read [AGENTS.md](../AGENTS.md) first; its rules apply. The design is in [architecture.md](architecture.md). Kimi worked on startup on 10 December. Coda reviewed and retested the changes on 12 December. Red rebuilt and rechecked everything on 14 December and added the play front end.
 
 ## Why this repository exists

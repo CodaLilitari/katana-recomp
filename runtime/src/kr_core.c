@@ -9,9 +9,16 @@
  */
 #include "kr/kr.h"
 #include "kr_host.h"
+#ifndef KR_STANDALONE
 #include "kr/kr_aica.h"
+#else
+#include "kr/kr_voice.h"
+#endif
 #include "kr/kr_maple.h"
 #include "kr/kr_state.h"
+#ifdef KR_STANDALONE
+#include "kr/kr_native.h"
+#endif
 
 #include <fenv.h>
 #include <stdio.h>
@@ -22,18 +29,30 @@ uint8_t kr_ram_pages[4096];
 static uint8_t vram_pages[2048], sound_pages[512];
 static uint8_t *kr_vram;        /* 8 MB */
 static uint8_t *kr_aica_ram;    /* 2 MB */
+#ifndef KR_STANDALONE
 static uint8_t *kr_rom;         /* area 0: boot ROM (2 MB, blank) and flash (128 KB) */
+#endif
 uint8_t kr_ocram[8192];         /* SH7750 operand cache in RAM mode */
+#ifndef KR_STANDALONE
 uint8_t *kr_p4;                 /* on-chip registers 0xFF000000-0xFFFFFFFF as plain storage (16 MB, sparse) */
+#else
+/* Cache selection and the two queue destinations are used directly by the
+ * port. No sparse register space, boot ROM or flash region is needed. */
+static uint8_t controls[64];
+uint8_t *kr_p4 = controls;
+#endif
 static uint32_t kr_holly[0x1000];   /* 0x005F6800-0x005F9FFF */
 
 extern const kr_fn_entry kr_fn_table[];
 extern const uint32_t kr_fn_count;
 
+#ifndef KR_STANDALONE
 /* device behaviour, kr_dev.c */
 int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v);
 int kr_dev_write(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v);
+#endif
 void kr_ta_write(kr_ctx *c, uint32_t phys, const uint32_t data[8]);
+#ifndef KR_STANDALONE
 int kr_hle_call(kr_ctx *c, uint32_t target);   /* kr_bios.c: boot-ROM calls */
 
 static uint8_t rom_touched[((2u << 20) + (128u << 10)) / 4096u], p4_touched[(16u << 20) / 4096u];
@@ -41,6 +60,7 @@ uint8_t *kr_p4_ptr(uint32_t a) {
     p4_touched[(a & 0x00FFFFFFu) >> 12] = 1;
     return kr_p4 + (a & 0x00FFFFFFu);
 }
+#endif
 uint32_t *kr_holly_ptr(uint32_t phys) { return &kr_holly[(phys - 0x005F6800u) >> 2]; }
 uint8_t *kr_vram_ptr(void) { return kr_vram; }
 
@@ -101,6 +121,7 @@ void kr_trace_sq_summary(void) {
 }
 #endif
 
+#ifndef KR_STANDALONE
 /* Storage that is mostly zero (area 0, the on-chip registers): a snapshot holds the pages
  * that are not, with their numbers. Every pointer into it is handed out by backing() or
  * kr_p4_ptr(), which note the page as touched: only touched pages can be other than zero, so
@@ -173,6 +194,7 @@ static int sparse_load(void *user, const uint8_t *in, size_t size, int apply) {
 
 static sparse area0 = {&kr_rom, (2u << 20) + (128u << 10), rom_touched, "area-0"},
               p4 = {&kr_p4, 16u << 20, p4_touched, "on-chip"};
+#endif
 
 void kr_dev_register_state(void);
 void kr_disc_register_state(void);
@@ -187,8 +209,12 @@ static void register_state(void) {
     kr_state_block_pages("sound-ram", kr_aica_ram, 2u << 20, KR_STATE_GAME, sound_pages);
     kr_state_block("operand-cache", kr_ocram, sizeof kr_ocram, KR_STATE_GAME);
     kr_state_block("holly", kr_holly, sizeof kr_holly, KR_STATE_GAME);
+#ifndef KR_STANDALONE
     kr_state_part("area-0", &(kr_state_code){sparse_size, sparse_save, sparse_load, &area0}, KR_STATE_GAME);
     kr_state_part("on-chip", &(kr_state_code){sparse_size, sparse_save, sparse_load, &p4}, KR_STATE_GAME);
+#else
+    kr_state_block("queue-controls", controls, sizeof controls, KR_STATE_GAME);
+#endif
 }
 
 void kr_runtime_init(void) {
@@ -199,21 +225,33 @@ void kr_runtime_init(void) {
 #endif
     memset(kr_ocram, 0, sizeof kr_ocram);
     memset(kr_ram_pages, 0, sizeof kr_ram_pages);
+#ifndef KR_STANDALONE
     memset(rom_touched, 0, sizeof rom_touched);
     memset(p4_touched, 0, sizeof p4_touched);
+#else
+    memset(controls, 0, sizeof controls);
+#endif
     memset(vram_pages, 0, sizeof vram_pages);
     memset(sound_pages, 0, sizeof sound_pages);
     kr_ram = calloc(1, 16u << 20);
     kr_vram = calloc(1, 8u << 20);
     kr_aica_ram = calloc(1, 2u << 20);
+#ifndef KR_STANDALONE
     kr_p4 = calloc(1, 16u << 20);
     kr_rom = calloc(1, (2u << 20) + (128u << 10));
     if (!kr_ram || !kr_vram || !kr_aica_ram || !kr_p4 || !kr_rom) {
+#else
+    if (!kr_ram || !kr_vram || !kr_aica_ram) {
+#endif
         fprintf(stderr, "katana-recomp: out of memory\n");
         exit(1);
     }
     register_state();
+#ifndef KR_STANDALONE
     kr_aica_reset(kr_aica_ram);
+#else
+    kr_voice_reset(kr_aica_ram);
+#endif
     kr_maple_reset();
 }
 
@@ -226,7 +264,9 @@ static void warn_once(const char *what, uint32_t a) {
     fprintf(stderr, "katana-recomp: unhandled %s at %08x\n", what, a);
 }
 
+#ifndef KR_STANDALONE
 static uint8_t kr_scratch[8];   /* sink for cache-array writes */
+#endif
 
 /* Video memory is kept in its 32-bit-path layout. On the 64-bit path consecutive 32-bit
  * words alternate between the two 4 MB banks. */
@@ -262,8 +302,12 @@ void kr_vram_move(uint32_t to, uint32_t from, uint32_t bytes) {
 /* Map an address outside main RAM to backing storage, or NULL. */
 static uint8_t *backing(uint32_t a, uint32_t size) {
     if (KR_IN_CACHE_RAM(a)) return kr_cache_ram(a, size);       /* the virtual address, before physical aliasing */
+#ifndef KR_STANDALONE
     if (a >= 0xFF000000u) return kr_p4_ptr(a);
     if (a >= 0xF0000000u && a < 0xF8000000u) { memset(kr_scratch, 0, sizeof kr_scratch); return kr_scratch; }
+#else
+    if (a - 0xFF000000u <= sizeof controls - size) return controls + (a - 0xFF000000u);
+#endif
     if (a >= 0xE0000000u) return NULL;
     uint32_t p = a & 0x1FFFFFFFu;
     if (p >= 0x04000000u && p < 0x08000000u) {
@@ -272,11 +316,13 @@ static uint8_t *backing(uint32_t a, uint32_t size) {
         return kr_vram + kr_vram64_to_32(p & 0x007FFFFFu);                 /* 64-bit path */
     }
     if (p >= 0x00800000u && p < 0x00A00000u) return kr_aica_ram + (p & 0x001FFFFFu);
+#ifndef KR_STANDALONE
     if (p + size <= (2u << 20) + (128u << 10)) {                    /* no boot-ROM content is used */
         rom_touched[p >> 12] = 1;
         rom_touched[(p + size - 1u) >> 12] = 1;
         return kr_rom + p;
     }
+#endif
     if (p >= 0x005F6800u && p + size <= 0x005FA000u) return (uint8_t *)kr_holly + (p - 0x005F6800u);
     return NULL;
 }
@@ -296,7 +342,11 @@ static uint32_t read_elsewhere(kr_ctx *c, uint32_t a, uint32_t size, const char 
     const uint8_t *p;
     if (kr_is_ram(a)) p = kr_ram + (a & 0x00FFFFFFu);
     else {
+#ifndef KR_STANDALONE
         if (kr_dev_read(c, a, size, &v)) return v;
+#else
+        (void)c;
+#endif
         vram_read(a, size);
         p = backing(a, size);
     }
@@ -308,9 +358,12 @@ static uint32_t read_elsewhere(kr_ctx *c, uint32_t a, uint32_t size, const char 
 }
 
 static void write_elsewhere(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v, const char *what) {
+    (void)c;
     uint8_t *p;
     if (kr_is_ram(a)) { p = kr_ram + (a & 0x00FFFFFFu); kr_ram_written(a, size); }
+#ifndef KR_STANDALONE
     else if (kr_dev_write(c, a, size, v)) return;
+#endif
     else p = backing(a, size);
     if (!p) { warn_once(what, a); return; }
     if (size == 1) *p = (uint8_t)v;
@@ -404,6 +457,38 @@ static kr_fn lookup(uint32_t target) {
     return found[place].fn;
 }
 
+#ifdef KR_STANDALONE
+/* The game owns all code. Numeric keys in data are allowed to name only its C
+ * callbacks. Never inspect bytes at the address to find a substitute. */
+static void kr_call_once(kr_ctx *c, uint32_t target) {
+    if (kr_is_ram(target)) target = 0x8C000000u | (target & 0x00FFFFFFu);
+    kr_fn fn = lookup(target);
+    if (!fn) {
+        fprintf(stderr, "native: unbound callback %08x (caller %08x)\n", target, c->pr);
+        abort();
+    }
+    fn(c);
+}
+
+enum { ON_NATIVE_STACK = 1 };
+static int native_wait(uint32_t pc) { return pc == ON_NATIVE_STACK; }
+void kr_core_register_state(void) { kr_safe_point_core(native_wait); }
+
+void kr_call(kr_ctx *c, uint32_t target) {
+    kr_call_depth++;
+    kr_call_once(c, target);
+    kr_call_depth--;
+}
+
+void kr_go_on(kr_ctx *c) {
+    uint32_t checkpoint = c->resume;
+    c->resume = 0;
+    kr_call_depth = 1;
+    kr_call_here = 0;
+    kr_native_resume(c, checkpoint);
+    kr_call_depth = 0;
+}
+#else
 /* Code copied at run time. Library start-up copies small stubs to fixed places, such as
  * the exception and interrupt entry stubs a Katana program installs at VBR+0x100, +0x400
  * and +0x600. A call to an address with no function of its own is matched by content
@@ -570,6 +655,8 @@ void kr_call(kr_ctx *c, uint32_t target) {
     kr_call_depth--;
 }
 
+#endif
+
 /* ---- a port (kr_port.h) --------------------------------------------------------------------- */
 
 int kr_port_off;
@@ -593,6 +680,30 @@ void kr_port_too_deep(uint32_t address) {
     abort();
 }
 
+float (*kr_port_given)(int n, float otherwise);
+void (*kr_port_given_room)(uint32_t at, uint32_t bytes);
+#define BACK_IN_C 0x8C000001u
+
+#ifdef KR_STANDALONE
+void kr_port_event_at(kr_ctx *c, uint32_t pc) {
+    kr_event_at(c, pc);
+    if (!kr_safe_point_due) return;
+    /* Rollback preserves the actual C stack. Disk saves wait for CAN_SAVE. */
+    unsigned here = kr_call_here;
+    kr_call_here = kr_call_depth;
+    kr_safe_point_offer(c, ON_NATIVE_STACK);
+    kr_safe_point_reached(c);
+    c->resume = 0;
+    kr_call_here = here;
+}
+
+void kr_port_event(kr_ctx *c, uint32_t entry) { kr_port_event_at(c, entry); }
+
+static void call_until(kr_ctx *c, uint32_t target, uint32_t back) {
+    c->pr = back;
+    kr_call_once(c, target);
+}
+#else
 /* Something is due. After an interrupt the game goes on where it was, at pc: generated code would
  * unwind and be entered there again. Whoever calls this is still there and just goes on. A handler
  * may also wake another of the game's tasks. That one runs from here until it gives the CPU back.
@@ -619,9 +730,6 @@ static int entered_again(kr_ctx *c) {
     return kr_cycles >= kr_next_event;
 }
 
-float (*kr_port_given)(int n, float otherwise);
-void (*kr_port_given_room)(uint32_t at, uint32_t bytes);
-
 void kr_port_event_at(kr_ctx *c, uint32_t pc) {
     while (interrupted(c, pc) && !resumable(pc) && entered_again(c)) {}
 }
@@ -643,7 +751,6 @@ void kr_port_event(kr_ctx *c, uint32_t entry) {
 /* Calls generated code from a routine in C. If that unwinds, for an interrupt or because the CPU
  * goes to another of the game's tasks, whose code then returns elsewhere, all goes on from here
  * until something returns to an address that is no code's: ours. */
-#define BACK_IN_C 0x8C000001u
 static void call_until(kr_ctx *c, uint32_t target, uint32_t back) {
     unsigned here = kr_call_here;
     kr_call_here = kr_call_depth;
@@ -658,6 +765,7 @@ static void call_until(kr_ctx *c, uint32_t target, uint32_t back) {
     c->resume = 0;
     kr_call_here = here;
 }
+#endif
 void kr_port_call(kr_ctx *c, uint32_t target) {
     uint32_t pr = c->pr;
     call_until(c, target, BACK_IN_C);
@@ -673,7 +781,13 @@ static void save_for(void *user) {
 }
 void kr_port_save_here(kr_ctx *c, uint32_t pc) {
     if (kr_port_shown + 1u != kr_port_depth || kr_safe_point_held || c->resume) return;
+#ifdef KR_STANDALONE
+    kr_ctx saved = *c;
+    saved.resume = pc;
+    if (!kr_native_can_resume(&saved)) {
+#else
     if (!lookup_continuation(pc) && !lookup(pc)) {
+#endif
         fprintf(stderr, "katana-recomp: state: the port at %08x says that the game could go on at %08x, where nothing begins\n",
                 kr_port_outermost, pc);
         abort();
@@ -695,6 +809,7 @@ void kr_port_call_from(kr_ctx *c, uint32_t target, uint32_t back) {
     kr_port_shown = shown;
 }
 
+#ifndef KR_STANDALONE
 void kr_bad_jump(kr_ctx *c, uint32_t from, uint32_t target) {
     fprintf(stderr, "katana-recomp: unresolved jump at %08x to %08x\n", from, target);
     (void)c;
@@ -707,6 +822,9 @@ void kr_fell_off(kr_ctx *c, uint32_t at) {
     abort();
 }
 
+#endif
+
+/* The native port also reports the game's own assertion sites. */
 void kr_trapa(kr_ctx *c, uint32_t imm, uint32_t pc) {
     fprintf(stderr, "katana-recomp: trapa #%u at %08x\n", imm, pc);
     (void)c;
@@ -741,10 +859,12 @@ void kr_set_fpscr(kr_ctx *c, uint32_t v) {
     fesetround((v & KR_FPSCR_RM) == 1 ? FE_TOWARDZERO : FE_TONEAREST);
 }
 
+#ifndef KR_STANDALONE
 void kr_rte(kr_ctx *c) {
     kr_set_sr(c, c->ssr);
     if (c->spc != 0) c->resume = c->spc;
 }
+#endif
 
 /* ---- vector instructions ------------------------------------------------------------------ */
 
@@ -772,6 +892,7 @@ float kr_turn_sine(uint32_t phase) {
     return (phase & 0x8000u) ? -value : value;
 }
 
+#ifndef KR_STANDALONE
 void kr_fsca(kr_ctx *c, int n) {
     kr_setf(c, n, kr_turn_sine(c->fpul));
     kr_setf(c, n + 1, kr_turn_sine(c->fpul + 0x4000u));
@@ -788,3 +909,4 @@ void kr_ftrv(kr_ctx *c, int n) {
     for (int i = 0; i < 4; i++)
         kr_setf(c, n + i, kr_xf(c, i) * v0 + kr_xf(c, 4 + i) * v1 + kr_xf(c, 8 + i) * v2 + kr_xf(c, 12 + i) * v3);
 }
+#endif

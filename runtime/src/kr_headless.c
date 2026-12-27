@@ -15,7 +15,10 @@
 #include "kr/kr_backup.h"
 #include "kr/kr_overlay.h"
 #include "kr/kr_state.h"
+#include "kr/kr_disc.h"
+#ifndef KR_STANDALONE
 #include "kr/kr_aica.h"
+#endif
 #include "kr/kr_mixer.h"
 #include "kr_capture.h"
 
@@ -31,9 +34,9 @@
 #endif
 
 void kr_runtime_init(void);
+#ifndef KR_STANDALONE
 void kr_bios_install(kr_ctx *c);
-int kr_disc_open(const char *dir);
-uint32_t kr_disc_read(uint32_t lba, uint32_t count, uint8_t *dst);
+#endif
 
 static kr_ctx ctx;
 
@@ -619,7 +622,11 @@ static int audio_open(const char *path) {
 
 static int audio_close(void) {
     if (!audio_file) return 1;
+#ifdef KR_STANDALONE
+    kr_mixer_render(kr_audio_tick());
+#else
     kr_aica_finish_audio();
+#endif
     kr_mixer_finish();
     int ok = !audio_failed && audio_header();
     if (fclose(audio_file) != 0) ok = 0;
@@ -675,12 +682,45 @@ void kr_trace_check_timeout(void) {
 }
 #endif
 
+#ifdef KR_STANDALONE
+/* For a native run KR_DISC alone suffices. Existing comparison tools can
+ * also supply their already extracted data file. Neither path executes it. */
+static int game_data(const char *path, uint32_t base) {
+    uint32_t offset = base & 0x00FFFFFFu;
+    if (kr_boot_bytes > (16u << 20) - offset) return 0;
+    uint8_t *dst = kr_ram + offset;
+    if (path) {
+        FILE *f = fopen(path, "rb");
+        if (!f) return 0;
+        int ok = fread(dst, 1, kr_boot_bytes, f) == kr_boot_bytes && fgetc(f) == EOF && !ferror(f);
+        fclose(f);
+        if (!ok) return 0;
+    } else {
+        char name[17];
+        memcpy(name, kr_ram + 0x8060u, 16);
+        name[16] = 0;
+        for (int i = 15; i >= 0 && name[i] == ' '; i--) name[i] = 0;
+        struct kr_disc_file file;
+        if (!*name || !kr_disc_find(name, &file.lba, &file.bytes) || file.bytes != kr_boot_bytes ||
+            kr_disc_read_file(&file, 0, dst, file.bytes) != file.bytes) return 0;
+    }
+    uint8_t digest[32];
+    kr_sha256(dst, kr_boot_bytes, digest);
+    return !memcmp(digest, kr_boot_sha256, sizeof digest);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef KR_STANDALONE
+    uint32_t base = kr_boot_base;
+    if (argc > 3 || (argc == 3 && strtoul(argv[2], NULL, 0) != base)) return 2;
+#else
     if (argc < 2) {
         fprintf(stderr, "usage: %s 1ST_READ.BIN [load-address]\n", argv[0]);
         return 2;
     }
     uint32_t base = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 0) : 0x8C010000u;
+#endif
     const char *hd = getenv("KR_AUDIO_HD");
     if (hd && strcmp(hd, "0") && strcmp(hd, "1")) {
         fprintf(stderr, "katana-recomp: KR_AUDIO_HD must be 0 or 1\n");
@@ -698,7 +738,14 @@ int main(int argc, char **argv) {
         return 2;
     }
     const char *no_port = getenv("KR_NO_PORT");         /* the recompiled routines instead of a port's C */
+#ifdef KR_STANDALONE
+    if (no_port && strcmp(no_port, "0")) {
+        fprintf(stderr, "native: KR_NO_PORT needs the separate recompiled runner\n");
+        return 2;
+    }
+#else
     kr_port_off = no_port && strcmp(no_port, "0");
+#endif
 #ifdef KR_TRACE
     signal(SIGABRT, dump_trace);
     uint64_t seconds = 20;
@@ -766,6 +813,7 @@ int main(int argc, char **argv) {
     }
     if (seconds) deadline_ms = monotonic_ms() + seconds * 1000u;
 #endif
+#ifndef KR_STANDALONE
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 1; }
     size_t n = fread(kr_ram + (base & 0x00FFFFFFu), 1, (16u << 20) - (base & 0x00FFFFFFu), f);
@@ -776,6 +824,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     fprintf(stderr, "loaded %llu bytes at %08x\n", (unsigned long long)n, base);
+#endif
 
     kr_ctx *c = &ctx;
     c->r[15] = 0x8D000000u;          /* stack at the top of main RAM */
@@ -783,7 +832,9 @@ int main(int argc, char **argv) {
     c->sr = KR_SR_MD | KR_SR_BL | KR_SR_IMASK;
     kr_set_fpscr(c, 0x00040001u);    /* the Katana default: round to zero, denormals to zero */
     c->pr = 0xDEADBEEFu;
+#ifndef KR_STANDALONE
     kr_bios_install(c);
+#endif
     /* KR_DISC: a directory written by tools/dcdisc.py tracks. IP.BIN (the first 16 sectors
      * of the high-density area) goes where the boot ROM puts it. */
     const char *disc = getenv("KR_DISC");
@@ -791,6 +842,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "katana-recomp: could not open the disc or read IP.BIN\n");
         return 1;
     }
+#ifdef KR_STANDALONE
+    if (!game_data(argc > 1 ? argv[1] : NULL, base)) {
+        fprintf(stderr, "native: missing or incorrect game data. Supply the matching disc with KR_DISC\n");
+        return 1;
+    }
+    fprintf(stderr, "native C, verified %u bytes of game data at %08x\n", kr_boot_bytes, base);
+#endif
     kr_run(c, base);
 #ifdef KR_TRACE
     dump_trace(-1);                 /* a boot entry point returning is a diagnostic stop */
