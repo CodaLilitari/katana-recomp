@@ -239,7 +239,7 @@ void kr_hifi_start(const char *path) {
     if (path && SDL_GetPathInfo(path, &info) && info.type == SDL_PATHTYPE_DIRECTORY)
         directory = SDL_strdup(path);
     kr_mixer_set_detail(detail, peaks);
-    fprintf(stderr, "sound: HD output at 48000 Hz%s\n", directory ? ", checking sounds-hd" : "");
+    fprintf(stderr, "sound: HD output at 48000 Hz%s\n", directory ? ", checking local sound pack" : ", built-in filter");
 }
 
 void kr_hifi_installed(enum kr_hifi_mode mode) {
