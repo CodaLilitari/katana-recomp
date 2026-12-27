@@ -40,10 +40,19 @@ That is the built-in table. `--bindings FILE` changes it and can give the mouse 
 ### Optional picture and sound
 
 - `--hd-picture` filters the completed colour buffer once as it is fitted to the window. The [presentation shader](../runtime/play/kr_present.h) uses clamped cubic reconstruction when enlarging, area weights when reducing by up to 3× and a bounded grid for smaller windows. At or above the internal resolution, it softens high-contrast staircase corners when the neighbours agree. Aspect ratio, game readback, overlays in the render target and the next render request keep their existing paths. Shader failure falls back to the regular blit.
+- `--hd-cinematics` reconstructs compatible movie textures at 1440 × 1080. `--4k-cinematics` uses 2880 × 2160. Both are optional and independent of the window filter. The game still draws the movie into the internal frame at the chosen render scale. See [Movie surfaces](#movie-surfaces).
 - `--present-shot FRAME=FILE.ppm` records the window back buffer at a vertical blank just before swap, including any black bars. `--shot REQUEST=FILE.ppm` still captures the internal render at a render request. The counters differ. F12 uses the presented view with HD picture enabled.
 - `--hd-audio` selects the [48 kHz stereo mix](aica.md#optional-hd-output). `--ramp 2` separately smooths level, send and pan jumps over 2 ms. `--preload-chd` asks libchdr to cache a compressed image before play. Allow extra startup time and RAM equal to the file size. The upper limit is the smaller of 1 GiB and an eighth of installed RAM. Other disc formats, over-budget images and allocation failures use normal reads.
 - For packs on a slower drive, `--textures FOLDER --preload-textures` uploads one image at a time before the first frame. It keeps the GPU objects by digest across changes of texture address, without keeping a decoded copy of the whole pack in RAM. The progress bar uses the window only. Press Esc to skip the remainder. The limit of 2 GiB counts RGBA8 texels and their mipmaps, excluding driver overhead and the renderer's other buffers. Images that did not fit can still load in play. Prefer ordinary streaming on a smaller GPU.
-- Command-line options follow `options.txt`. The corresponding overrides are `--no-hd-audio --ramp 0 --no-preload-chd --no-hd-picture --msaa 0 --no-textures --no-preload-textures`.
+- Command-line options follow `options.txt`. The corresponding overrides are `--no-hd-audio --ramp 0 --no-preload-chd --no-hd-picture --no-hd-cinematics --msaa 0 --no-textures --no-preload-textures`.
+
+#### Movie surfaces
+
+[The detector](../runtime/play/kr_cinema.h) looks for a single opaque, axis-aligned pair of triangles with constant depth and a clamped, linear, strided UYVY texture. The quad must cover the stride and use whole 16-line blocks from the top. The two rows of each pair must share chroma, as they do after hardware conversion of a 4:2:0 frame. It copies just the visible rows from the two banks of video memory. Other layouts use the regular texture cache.
+
+[Two GPU passes](../runtime/play/kr_cinema_gl.h) reconstruct the colour with luma guidance and enlarge it with bounded, edge-aware interpolation. They replace only the movie texture for that draw, ahead of pack lookup. To dump the original frames, disable movie filtering. The game controls the shape, position, modulation, overlays, audio and timing. There is no video file lookup or extra playback clock. Repeated bytes reuse the previous output. A missing surface, a dimension change, a failed render, a state load or an unseen replay discards the filter's history. The game-visible CPU readback and the contents of saved states are independent of these buffers.
+
+If a shader, allocation or framebuffer fails, the player reports it and uses regular textures. A successful opt-in reports movie draws and fresh reconstructions separately at exit. The CPU-only `cinema` suite in `tools/test_runtime.py` exercises the layout and byte checks.
 
 ### Saves
 

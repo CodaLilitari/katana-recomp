@@ -16,6 +16,7 @@ typedef struct {
     uint64_t texture_replacements;      /* of those, drawn with an image from a texture pack */
     uint64_t texture_frame_copies;      /* of those, copies of a frame read back: never dumped */
     uint64_t texture_waits;             /* of those, drawn as they were until a pack's image was read */
+    uint64_t cinema_draws, cinema_frames; /* enhanced movie draws, and frames reconstructed for them */
     uint64_t dropped;                   /* triangles skipped: a vertex at or behind the eye plane */
     uint64_t unsupported;               /* triangles drawn without a feature: see docs/play.md */
     uint64_t frames_read_back;          /* frames the game read back, drawn again on the CPU */
@@ -35,6 +36,8 @@ void kr_gl_configure(unsigned msaa, int wide);
 int kr_gl_init(void *(*load)(const char *name), unsigned scale);
 /* Opt in after init. Failure keeps the normal linear presentation path. */
 int kr_gl_hd_picture(void);
+/* Independent movie reconstruction. 1080 or 2160 rows, opt in after init. */
+int kr_gl_hd_cinematics(unsigned lines);
 
 /* Tile-accelerator input, forwarded from the runtime's host hooks. */
 void kr_gl_ta_begin(int continuation, uint32_t ol_base, uint32_t glob_tile_clip, uint32_t alloc_ctrl);

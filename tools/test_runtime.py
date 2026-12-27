@@ -48,6 +48,7 @@ SUITES = {
     "files": ("disc", "mixer", "state"),
     "input": (),
     "pace": (),                         # a header of the play front end's own
+    "cinema": (),                       # movie surfaces and banked 4:2:0 input, no GL context
     "sprite": (),
     "texpack": (),
     "host": CORE,

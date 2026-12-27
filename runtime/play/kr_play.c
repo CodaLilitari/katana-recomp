@@ -22,6 +22,7 @@
  *                            milliseconds (0 to 20, default 0: at once, as the game asks)
  *     --hd-audio             enhance low-rate voices and deliver the stereo mix at 48 kHz
  *     --hd-picture           reconstruct the completed picture at the display resolution
+ *     --hd-cinematics        reconstruct movie surfaces at 1080 lines (--4k-cinematics for 2160)
  *     --preload-chd          read a compressed image into memory before play
  *     --preload-textures     keep pack images in video memory from the start
  *     --bindings FILE        which key, mouse button and pad control is which controller
@@ -116,6 +117,7 @@ static unsigned ramp_frames;
 static int hd_audio;
 static int preload_chd;
 static int hd_picture, save_present;
+static unsigned cinema_lines;
 static const char *ramp_ms, *cd_path;
 static SDL_AudioStream *audio;
 static struct { unsigned starts, drops; int least, most; float slowest, fastest; } audio_stats =
@@ -855,6 +857,9 @@ static void finish(int status) {
             (unsigned long long)s->triangles, (unsigned long long)s->batches,
             (unsigned long long)s->texture_decodes, (unsigned long long)s->dropped,
             (unsigned long long)s->unsupported);
+    if (cinema_lines)
+        fprintf(stderr, "katana-recomp: HD cinematics: %llu movie draws, %llu reconstructions at %u lines\n",
+                (unsigned long long)s->cinema_draws, (unsigned long long)s->cinema_frames, cinema_lines);
     if (pace.pictures)
         fprintf(stderr, "katana-recomp: held to 60 frames a second: %llu of %llu frames came more than 4 ms late, %llu "
                 "of them by more than half a frame, the latest by %.1f ms, %.0f ms lost in all; the controls read %.1f "
@@ -1304,6 +1309,8 @@ static void execute_relaunch(const kr_online_launch_req *req) {
     /* A relaunch reads options.txt again. Preserve explicit overrides either way. */
     argv_new[n++] = hd_audio ? "--hd-audio" : "--no-hd-audio";
     argv_new[n++] = hd_picture ? "--hd-picture" : "--no-hd-picture";
+    argv_new[n++] = cinema_lines == 2160 ? "--4k-cinematics" :
+                    cinema_lines == 1080 ? "--hd-cinematics" : "--no-hd-cinematics";
     argv_new[n++] = preload_chd ? "--preload-chd" : "--no-preload-chd";
     argv_new[n++] = preload_textures ? "--preload-textures" : "--no-preload-textures";
     if (ramp_ms) { argv_new[n++] = "--ramp"; argv_new[n++] = (char *)ramp_ms; }
@@ -2176,6 +2183,7 @@ static int usage(const char *program) {
             "       [--memory FOLDER] [--textures FOLDER [--preload-textures] [--wait-for-textures]]\n"
             "       [--dump-textures FOLDER] [--preload-chd]\n"
             "       [--scale N] [--msaa 0|2|4|8] [--hd-picture] [--wide] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
+            "       [--hd-cinematics | --4k-cinematics | --no-hd-cinematics]\n"
             "       [--agent-stdio]  (isolated offline driver, explicit disc required)\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--present-shot FRAME=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
@@ -2198,6 +2206,8 @@ static int usage(const char *program) {
             "in port A, made if missing; A2.bin to D2.bin are used if they are there.\n"
             "--textures draws a texture pack's PNG images in place of the game's textures;\n"
             "--hd-picture filters the completed picture as it fits the window;\n"
+            "--hd-cinematics or --4k-cinematics filters movie surfaces at 1080 or 2160 lines before drawing;\n"
+            "--no-hd-cinematics disables either movie option from options.txt.\n"
             "--present-shot captures that window before swap, by video frame instead of render request;\n"
             "--dump-textures writes the game's textures as PNG images named for a pack;\n"
             "--wait-for-textures reads each pack image when first drawn, and waits for it.\n"
@@ -2455,6 +2465,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--no-preload-textures")) preload_textures = 0;
         else if (!strcmp(a, "--hd-picture")) hd_picture = 1;
         else if (!strcmp(a, "--no-hd-picture")) hd_picture = 0;
+        else if (!strcmp(a, "--hd-cinematics")) cinema_lines = 1080;
+        else if (!strcmp(a, "--4k-cinematics")) cinema_lines = 2160;
+        else if (!strcmp(a, "--no-hd-cinematics")) cinema_lines = 0;
         else if (!strcmp(a, "--no-textures")) { texture_pack = NULL; saved_textures[0] = 0; }
         else if (!strcmp(a, "--print-bindings")) print_bindings = 1;
         else if (!strcmp(a, "--bindings") && value) {
@@ -2664,6 +2677,14 @@ int main(int argc, char **argv) {
         hd_picture = kr_gl_hd_picture();
         fprintf(stderr, "katana-recomp: %s\n", hd_picture ? "HD picture enabled" :
                 "HD picture unavailable, using linear scaling");
+    }
+    if (cinema_lines) {
+        if (kr_gl_hd_cinematics(cinema_lines)) {
+            fprintf(stderr, "katana-recomp: HD cinematics enabled at %u lines\n", cinema_lines);
+        } else {
+            fprintf(stderr, "katana-recomp: HD cinematics unavailable, using standard textures\n");
+            cinema_lines = 0;
+        }
     }
     if (texture_dumps && !SDL_CreateDirectory(texture_dumps)) {
         fprintf(stderr, "katana-recomp: cannot make %s for textures: %s\n", texture_dumps, SDL_GetError());

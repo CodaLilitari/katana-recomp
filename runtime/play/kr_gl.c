@@ -118,6 +118,7 @@ uint8_t *kr_vram_ptr(void);
     X(void, Scissor, (GLint, GLint, GLsizei, GLsizei)) \
     X(void, ShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *)) \
     X(void, TexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *)) \
+    X(void, TexSubImage2D, (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *)) \
     X(void, TexParameteri, (GLenum, GLenum, GLint)) \
     X(void, Uniform1f, (GLint, GLfloat)) \
     X(void, Uniform1i, (GLint, GLint)) \
@@ -368,10 +369,6 @@ void kr_gl_texture_hooks_set(const kr_gl_texture_hooks *hooks) {
     else memset(&g.hooks, 0, sizeof g.hooks);
 }
 
-void kr_gl_finish(void) {
-    if (gl.Finish) gl.Finish();
-}
-
 void kr_gl_size(unsigned *width, unsigned *height) {
     *width = g.width;
     *height = g.height;
@@ -424,6 +421,20 @@ static GLuint target(GLuint id, GLenum internal, GLenum format, GLenum type, uns
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     return id;
+}
+
+#include "kr_cinema_gl.h"
+
+void kr_gl_finish(void) {
+    if (gl.Finish) gl.Finish();
+    if (cinema.width) cinema_release();
+}
+
+int kr_gl_hd_cinematics(unsigned lines) {
+    if (!g.ready) return 0;
+    int ok = cinema_init(lines);
+    gl.UseProgram(g.program);
+    return ok;
 }
 
 /* An image of the internal frame's size, all black */
@@ -1158,7 +1169,39 @@ static int only_inside(unsigned x0, unsigned y0, unsigned x1, unsigned y1) {
     return 1;
 }
 
-static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1, unsigned fb_y1) {
+/* Filter only an unambiguous movie quad. Its geometry, modulation, scissor
+ * and position in the draw list stay the game's, including in a wide view.
+ * The CPU renderer and the frame kept for readback never see these pixels. */
+static const batch *movie_surface(void) {
+    const batch *film = NULL;
+    unsigned w = 0, h = 0;
+    for (unsigned i = 0; i < g.batch_count; i++) {
+        const batch *b = &g.batches[i];
+        if (b->count != 6 || b->list || b->background || b->depth_only ||
+            !(b->pcw & 8u) || (b->tcw & 0xfe000000u) != 0x1e000000u) continue;
+        unsigned stride, rows;
+        if (!kr_texture_extent(b->tsp, b->tcw, g.source.text_control, &stride, &rows)) continue;
+        kr_cinema_corner p[6];
+        for (unsigned j = 0; j < 6; j++) {
+            const vertex *v = &g.vertices[b->first + j];
+            p[j] = (kr_cinema_corner){v->x, v->y, v->q, v->u * (8u << ((b->tsp >> 3) & 7u)),
+                                      v->v * (8u << (b->tsp & 7u))};
+        }
+        unsigned active = kr_cinema_rows(b->tsp, b->tcw, stride, rows, p);
+        if (!active) continue;
+        if (film) return NULL;
+        film = b;
+        w = stride;
+        h = active;
+    }
+    if (!film || !cinema_reserve(w, h) ||
+        !kr_cinema_copy(cinema.incoming, g.source.vram, g.source.vram_size, film->tcw, w, h)) return NULL;
+    int result = cinema_frame();
+    if (result == 2) g.stats.cinema_frames++;
+    return result ? film : NULL;
+}
+
+static void draw(const batch *b, const batch *film, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1, unsigned fb_y1) {
     static const GLenum depth_func[8] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL,
                                          GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
     if (b->clear_depth) {
@@ -1180,12 +1223,18 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
     if (!only_inside(x0, y0, x1, y1)) return;
 
     int flags = 0;
-    float u_scale = 1.0f;
+    float u_scale = 1.0f, v_scale = 1.0f;
     GLuint id = g.white, sampler = g.samplers[0][0][2][2];
     if (b->pcw & 8u) {
-        texture *t = lookup(b->tsp, b->tcw);
+        texture *t = b == film ? NULL : lookup(b->tsp, b->tcw);
         if (t && t->known && !t->frame_copy && !t->dump_later && g.hooks.use) note_use(t, b);   /* listed once dumped */
-        if (t) {
+        if (b == film) {
+            id = cinema.rgb;
+            sampler = g.samplers[0][1][2][2];
+            u_scale = (float)(8u << ((b->tsp >> 3) & 7u)) / cinema.width;
+            v_scale = (float)(8u << (b->tsp & 7u)) / cinema.height;
+            g.stats.cinema_draws++;
+        } else if (t) {
             unsigned format = (b->tcw >> 27) & 7u, filter = (b->tsp >> 13) & 3u;
             int mip = (b->tcw >> 31) && (format == 5 || format == 6 || !(b->tcw & (1u << 26)));
             int linear = filter == 1 || (filter >= 2 && mip);
@@ -1208,7 +1257,7 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
     gl.Uniform1i(g.u_flags, flags);
     gl.Uniform1i(g.u_shading, (GLint)((b->tsp >> 6) & 3u));
     gl.Uniform1i(g.u_fog, (GLint)((b->tsp >> 22) & 3u));
-    gl.Uniform2f(g.u_uv_scale, u_scale, 1.0f);
+    gl.Uniform2f(g.u_uv_scale, u_scale, v_scale);
 
     if (b->background) {
         gl.BlendFunc(GL_ONE, GL_ZERO);
@@ -1231,6 +1280,7 @@ static void draw(const batch *b, unsigned fb_x0, unsigned fb_y0, unsigned fb_x1,
 }
 
 static void fail(const char *why) {
+    cinema_reset();
     g.stats.failed++;
     g.stats.last_error = why;
 }
@@ -1277,7 +1327,7 @@ static void render(int incomplete, int seen) {
     /* What the game can see of a render is kept before any drawing, so that it does not
      * depend on the GPU, and a frame played again unseen (a rollback) keeps it too. */
     keep_frame(scene);
-    if (!seen) return;
+    if (!seen) { cinema_reset(); return; }
     if ((scene->width != g.grid_width || scene->height != g.grid_height) &&
         !resize(scene->width, scene->height)) { fail("frame_size"); return; }
 
@@ -1365,6 +1415,8 @@ static void render(int incomplete, int seen) {
     g.waited = 0;
 
     /* Draw. */
+    const batch *film = cinema.lines ? movie_surface() : NULL;
+    if (!film) cinema_reset();
     gl.BindFramebuffer(GL_FRAMEBUFFER, g.samples > 1 ? g.msaa_fbo : g.fbo);
     if (g.samples > 1) gl.Enable(0x809D /* GL_MULTISAMPLE */);
     gl.Viewport(0, 0, (GLsizei)g.width, (GLsizei)g.height);
@@ -1417,7 +1469,7 @@ static void render(int incomplete, int seen) {
     gl.Enable(GL_DEPTH_TEST);
     gl.Enable(GL_SCISSOR_TEST);
     (void)have_plane;
-    for (unsigned i = 0; i < g.batch_count; i++) draw(&g.batches[i], clip.x0, clip.y0, clip.x1, clip.y1);
+    for (unsigned i = 0; i < g.batch_count; i++) draw(&g.batches[i], film, clip.x0, clip.y0, clip.x1, clip.y1);
 
     gl.Disable(GL_SCISSOR_TEST);
     gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -1502,6 +1554,7 @@ static int kept_load(void *user, const uint8_t *in, size_t size, int apply) {
     (void)user;
     if (size != sizeof g.kept && size != sizeof g.kept / 2) return 0;
     if (!apply) return 1;
+    cinema_reset();
     let_go_of_kept();
     memset(g.kept, 0, sizeof g.kept);
     memcpy(g.kept, in, size);
@@ -1518,6 +1571,7 @@ static void kept_keep(void *user, uint8_t *out) {
 
 static void kept_back(void *user, const uint8_t *in) {
     (void)user;
+    cinema_reset();
     let_go_of_kept();
     memcpy(g.kept, in, sizeof g.kept);
     memcpy(g.undigested, in + sizeof g.kept, sizeof g.undigested);
