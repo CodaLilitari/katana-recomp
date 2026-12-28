@@ -8,6 +8,12 @@ The runtime reads a game's disc in three forms, all through `kr_disc_open` (`run
 | GDI | A text list of track files (`.gdi`), as dumping tools write | Track files of 2352-byte sectors (data or audio) or 2048-byte ones (data). Quoted names with spaces, and two tracks in one file, are read. |
 | Track folder | `disc.toc` and `trackNN.iso` files, as `tools/dcdisc.py tracks` writes | The form the checks used first. Music comes from `trackNN.raw` files beside it or in the folder `--cdda` names. |
 
+### A CHD from a document picker
+
+A host with a read grant can pass a seekable binary stream to [`kr_disc_open_chd_stream`](../runtime/include/kr/kr_disc.h). The reader seeks back to byte zero. It owns the stream even on failure. A rejected selection leaves the current disc mounted. [The disc image test](../tests/test_disc_image.c) exercises a nonzero initial position, reads files and tracks, rejects a malformed replacement and reads the old disc again.
+
+On Android the player accepts `--chd-fd N` from its launcher. A POSIX test build can opt in with `--define KR_CHD_FD`. The owner must keep the read-only descriptor open for the handoff. The player duplicates it and closes its own copy. Both descriptors share the file position, so avoid other reads while playing. The option cannot be combined with another disc or a network session and cannot come from `options.txt`. See [the player](../runtime/play/kr_play.c) for the checks.
+
 ## One disc, whatever the form
 
 The game sees a table of contents (where each track starts, and the lead-out) and sectors, so every form has to give the same ones:

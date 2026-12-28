@@ -151,6 +151,18 @@ int main(void) {
     assert(cached && kr_disc_preload_chd(cached) == cached);
     check_contents("preloaded CHD");
     check_files();
+    /* A document provider may hand out a seekable file with a nonzero
+     * cursor. The runtime owns it on both success and failure. */
+    FILE *picked = fopen("images/disc.chd", "rb");
+    assert(picked && fseek(picked, 37, SEEK_SET) == 0);
+    assert(kr_disc_open_chd_stream(picked));
+    check_tracks("picked CHD");
+    check_contents("picked CHD");
+    check_files();
+    assert(!kr_disc_open_chd_stream(NULL));
+    FILE *broken = fopen("images/broken.chd", "rb");
+    assert(broken && !kr_disc_open_chd_stream(broken));
+    check_contents("after rejected stream");
     /* Images that are wrong leave the disc before in place. */
     static const char *const wrong[] = {
         "images/count.gdi",          /* lists fewer tracks than its count */

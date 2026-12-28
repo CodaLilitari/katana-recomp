@@ -97,6 +97,11 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#include <limits.h>
+#include <errno.h>
+#if defined(__ANDROID__) && !defined(KR_CHD_FD)
+#define KR_CHD_FD
+#endif
 #endif
 
 int kr_overlay_has_callbacks(void);
@@ -215,6 +220,9 @@ static void tell(const char *format, ...) {
 /* Options that take a value, for finding the arguments that are not options; and those whose
  * value is a path, which options.txt gives relative to the program's folder. */
 static int takes_value(const char *a) {
+#ifdef KR_CHD_FD
+    if (!strcmp(a, "--chd-fd")) return 1;
+#endif
     static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
         "--cdda", "--ramp", "--scale", "--msaa", "--frames", "--load-address", "--states", "--host", "--join",
         "--relay", "--room", "--online-players", "--input-delay", "--rollback", "--rollback-check", "--load-state",
@@ -2433,7 +2441,22 @@ static void cache_disc(void) {
     else fprintf(stderr, "katana-recomp: no eligible CHD or could not cache it, reading on demand\n");
 }
 
+#ifdef KR_CHD_FD
+/* The picker owns the original descriptor. Use its existing read grant and
+ * never try to turn a content URI into a local path or copy the whole disc. */
+static int open_picked_chd(int fd) {
+    int copy = dup(fd);
+    if (copy < 0) return 0;
+    FILE *fp = fdopen(copy, "rb");
+    if (!fp) { close(copy); return 0; }
+    return kr_disc_open_chd_stream(fp);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef KR_CHD_FD
+    int chd_fd = -1;
+#endif
     const char *boot = NULL, *disc = getenv("KR_DISC"), *memory = NULL, *join = NULL, *relay = NULL;
     int hosting = 0, relay_host = 0, memory_from_file = 0, base_given = 0;
     const char *host_address = NULL;
@@ -2455,8 +2478,13 @@ int main(int argc, char **argv) {
     char **args = argv;
     int count = argc, from_file = 0;
     if (player_mode) {
+#ifdef __ANDROID__
+        const char *base_path = SDL_GetAndroidInternalStoragePath();
+        if (!base_path || SDL_snprintf(home, sizeof home, "%s/", base_path) >= (int)sizeof home) return 1;
+#else
         const char *base_path = SDL_GetBasePath();
         SDL_strlcpy(home, base_path ? base_path : "", sizeof home);
+#endif
         if (!agent_stdio) read_options();
         from_file = file_option_count;
         args = malloc(((size_t)argc + (size_t)file_option_count + 1u) * sizeof *args);
@@ -2513,6 +2541,16 @@ int main(int argc, char **argv) {
             SDL_strlcpy(saved_bindings, value, sizeof saved_bindings);
             i++;
         }
+#ifdef KR_CHD_FD
+        else if (!strcmp(a, "--chd-fd") && !in_file && value) {
+            char *end;
+            errno = 0;
+            long n = strtol(value, &end, 10);
+            if (chd_fd >= 0 || errno || *end || n < 3 || n > INT_MAX) return usage(argv[0]);
+            chd_fd = (int)n;
+            i++;
+        }
+#endif
         else if (!strcmp(a, "--disc") && value) { disc = value; i++; }
         else if (!strcmp(a, "--memory") && value) { memory = value; memory_from_file = in_file; i++; }
         else if (!strcmp(a, "--textures") && value) {
@@ -2647,6 +2685,13 @@ int main(int argc, char **argv) {
     }
     if (agent_stdio && (!disc || !player_mode || net || hosting || join || relay)) return usage(argv[0]);
     if (agent_stdio) mute = 1;
+#ifdef KR_CHD_FD
+    if (chd_fd >= 0) {
+        if (disc || !player_mode || agent_stdio || hosting || join || relay) return usage(argv[0]);
+        disc = "Selected CHD";
+        classic_mode = 1;   /* relaunch cannot inherit a document grant */
+    }
+#endif
     if (player_mode && !agent_stdio) {
         char *log = NULL;
         if (SDL_asprintf(&log, "%slast-run.log", home) > 0) log_to(log);
@@ -2687,7 +2732,12 @@ int main(int argc, char **argv) {
             }
             disc = found;
         }
-        if (!kr_disc_open(disc)) {
+#ifdef KR_CHD_FD
+        int opened = chd_fd >= 0 ? open_picked_chd(chd_fd) : kr_disc_open(disc);
+#else
+        int opened = kr_disc_open(disc);
+#endif
+        if (!opened) {
             tell("%s cannot be read as a disc. The log, last-run.log beside %s, says why.", disc, kr_play_name);
             SDL_Quit();
             return 1;
@@ -2699,8 +2749,16 @@ int main(int argc, char **argv) {
         cache_disc();     /* before opening the window or starting the sound clock */
     }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+#ifdef KR_GLES
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+#else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -2710,7 +2768,7 @@ int main(int argc, char **argv) {
                               (int)(480u * (scale > 2 ? 2 : scale)), flags);
     context = window ? SDL_GL_CreateContext(window) : NULL;
     if (!context) {
-        tell("cannot create an OpenGL 3.3 window: %s", SDL_GetError());
+        tell("cannot create an " KR_GL_VERSION " window: %s", SDL_GetError());
         close_window();
         return 1;
     }

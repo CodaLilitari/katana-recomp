@@ -632,8 +632,9 @@ static const char *field_of(const char *record, const char *key, char *out, size
 }
 #endif
 
-static int open_chd(const char *path, struct track *list, int *count) {
+static int open_chd(const char *path, FILE *stream, struct track *list, int *count) {
 #ifndef KR_WITH_CHD
+    if (stream) fclose(stream);
     (void)list;
     (void)count;
     fprintf(stderr, "katana-recomp: %s: this build reads no CHD images (it was made without KR_WITH_CHD)\n", path);
@@ -641,7 +642,9 @@ static int open_chd(const char *path, struct track *list, int *count) {
 #else
     struct image *im = &pending_image;
     image_close(im);
-    if (!(im->handle = open_file(path, "rb"))) { perror(path); return 0; }
+    im->handle = stream ? stream : open_file(path, "rb");
+    if (!im->handle) { perror(path); return 0; }
+    if (stream && !seek_to(stream, 0)) { perror("CHD seek"); return 0; }
     chd_error err = chd_open_file(im->handle, CHD_OPEN_READ, NULL, &im->chd);
     if (err != CHDERR_NONE) {
         fprintf(stderr, "katana-recomp: %s: %s\n", path, chd_error_string(err));
@@ -721,12 +724,13 @@ uint64_t kr_disc_preload_chd(uint64_t max_bytes) {
     return 0;
 }
 
-int kr_disc_open(const char *path) {
+static int open_disc(const char *path, FILE *stream) {
     struct track pending[99];
     int count = 0;
     memset(pending, 0, sizeof pending);
-    const char *form = ends_with(path, ".chd") ? "CHD image" : ends_with(path, ".gdi") ? "GDI image" : "folder";
-    int ok = ends_with(path, ".chd") ? open_chd(path, pending, &count)
+    int chd = stream != NULL || ends_with(path, ".chd");
+    const char *form = chd ? "CHD image" : ends_with(path, ".gdi") ? "GDI image" : "folder";
+    int ok = chd ? open_chd(path, stream, pending, &count)
            : ends_with(path, ".gdi") ? open_gdi(path, pending, &count)
            : open_folder(path, pending, &count);
     if (!ok) {
@@ -752,6 +756,14 @@ int kr_disc_open(const char *path) {
     log_gdrom = getenv("KR_LOG_GDROM") != NULL;
     fprintf(stderr, "katana-recomp: disc with %d tracks from %s %s\n", n_tracks, form, path);
     return 1;
+}
+
+int kr_disc_open(const char *path) {
+    return open_disc(path, NULL);
+}
+
+int kr_disc_open_chd_stream(FILE *stream) {
+    return stream && open_disc("from file picker", stream);
 }
 
 static uint32_t le32(const uint8_t *p) {

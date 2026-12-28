@@ -12,6 +12,7 @@
 #include "kr/kr.h"
 
 #include <stddef.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,6 +23,9 @@ extern "C" {
  * before stays in place if not. kr_disc_cdda gives a folder of audio tracks for a folder
  * disc; an image holds its own. */
 int kr_disc_open(const char *path);
+/* A seekable CHD from a file picker. Takes ownership of the stream, including
+ * on failure. As with kr_disc_open, a failed open leaves the old disc intact. */
+int kr_disc_open_chd_stream(FILE *stream);
 /* Optional host-side cache of the open CHD, before play. Returns bytes
  * cached or zero if not a CHD, over budget, or unavailable. */
 uint64_t kr_disc_preload_chd(uint64_t max_bytes);

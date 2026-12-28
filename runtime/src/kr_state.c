@@ -17,7 +17,7 @@
 #include <string.h>
 
 #define MAX_PARTS 128u
-#define NAME_MAX 31u
+#define REGION_NAME_MAX 31u
 #ifdef KR_STANDALONE
 #define VERSION 0x4e000001u   /* Explicit native loop checkpoints, no generated return addresses. */
 #else
@@ -25,7 +25,7 @@
 #endif
 
 typedef struct {
-    char name[NAME_MAX + 1];
+    char name[REGION_NAME_MAX + 1];
     unsigned flags;
     void *data;                 /* a block */
     size_t size;
@@ -61,7 +61,7 @@ static void ring_free(void);
  * the order modules happened to register in. */
 static part *named(const char *name) {
     size_t n = strlen(name);
-    if (!n || n > NAME_MAX || !strcmp(name, "cpu")) {
+    if (!n || n > REGION_NAME_MAX || !strcmp(name, "cpu")) {
         fprintf(stderr, "katana-recomp: a state part cannot be named \"%s\"\n", name);
         abort();
     }

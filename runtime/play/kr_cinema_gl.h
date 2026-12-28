@@ -13,7 +13,7 @@
  * Only soften weak 8x8 boundaries. A small temporal contribution is confined to
  * stable colour and luma neighbourhoods. Keep raw luma in A for motion checks. */
 static const char cinema_prepare[] =
-    "#version 330 core\n"
+    KR_GLSL_VERSION
     "uniform sampler2D pairs;\n"
     "uniform sampler2D previous;\n"
     "uniform int history;\n"
@@ -75,7 +75,7 @@ static const char cinema_prepare[] =
  * tensor favours the two samples along that diagonal. Use the same matrix and
  * code range as kr_texture.c, converting to RGB only after reconstruction. */
 static const char cinema_enlarge[] =
-    "#version 330 core\n"
+    KR_GLSL_VERSION
     "in vec2 uv;\n"
     "uniform sampler2D plane;\n"
     "out vec4 colour;\n"

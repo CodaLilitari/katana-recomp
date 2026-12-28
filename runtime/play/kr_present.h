@@ -7,7 +7,7 @@
 #define KR_PRESENT_H
 
 static const char present_vertex[] =
-    "#version 330 core\n"
+    KR_GLSL_VERSION
     "out vec2 uv;\n"
     "void main() {\n"
     "    uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
@@ -15,7 +15,7 @@ static const char present_vertex[] =
     "}\n";
 
 static const char present_fragment[] =
-    "#version 330 core\n"
+    KR_GLSL_VERSION
     "in vec2 uv;\n"
     "out vec4 colour;\n"
     "uniform sampler2D picture;\n"

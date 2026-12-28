@@ -4,7 +4,7 @@
 
 `runtime/play` provides GPU rendering, [keyboard, mouse and gamepad input](input.md), [sound](#sound) and host pacing for C ports and recompiled programs.
 
-It needs [SDL3](https://www.libsdl.org) (zlib licence) and an OpenGL 3.3 driver. Nothing from SDL or OpenGL is vendored here. SDL3 is the current SDL line; its audio streams and GPU API are what the sound work and a later renderer will build on.
+The desktop player uses [SDL3](https://www.libsdl.org) (zlib licence) and an OpenGL 3.3 core driver. The Android build selects [OpenGL ES 3.0](#opengl-es-30). Install SDL3 for the target platform before building.
 
 ## Build and run
 
@@ -113,6 +113,17 @@ With no host attached every hook is skipped, so headless runs behave exactly as 
 **The display.** Pictures wait for the display's own beat, so that none is shown in two halves (`--no-vsync` leaves that out). A display with fewer than 60 pictures a second would hold the game up with it, as many a 4K television does over HDMI, where Windows may have set it to 30 Hz. So the game waits only for one that says it shows 59 or more, and goes on at its own pace on any other. Should a display not say so, or say something else than it does, that shows: when 28 of the last 32 frames took more than a millisecond too long, the game stops waiting too. It looks again when the window comes to another display or the display changes its rate. The log says how many pictures the display shows, at the start and whenever that changes.
 
 This came from Andrei's PC on 22 December 2026. At 30 Hz nearly every frame of every build was late, v0.4.0's too, and the sound started again 278 times in ten seconds. With the television at 60 Hz, 1 of 599 frames was late. The rule for slow frames is tested on a made-up clock ([`tests/test_pace.c`](../tests/test_pace.c)), and nobody has played on a 30 Hz display with it yet.
+
+## OpenGL ES 3.0
+
+Android selects this renderer at compile time. For an EGL build of SDL on Linux, pass `--define KR_GLES` to [play.py](../tools/play.py). Use `--gles` with [test_play.py](../tools/test_play.py) to run the same image, texture, controller, state, readback and pacing checks as on desktop OpenGL. For example, on Mesa with SDL's offscreen driver and an external temporary directory already configured, run
+
+```sh
+SDL_VIDEO_DRIVER=offscreen SDL_AUDIO_DRIVER=dummy LIBGL_ALWAYS_SOFTWARE=1 \
+  MESA_GLES_VERSION_OVERRIDE=3.0 python3 -B tools/test_play.py --gles
+```
+
+The [context request](../runtime/play/kr_play.c) and [shader header](../runtime/play/kr_gl.h) select the API and shader language together. The [renderer](../runtime/play/kr_gl.c) uploads little-endian ARGB pixels as RGBA and swaps red and blue when sampling on ES. It uses `glClearDepthf`. [Movie reconstruction](../runtime/play/kr_cinema_gl.h) checks its framebuffer before use and falls back to normal textures if the device cannot draw into a half-float surface. Host rendering checks leave mobile drivers and suspend/resume to device testing.
 
 ## The GPU renderer
 

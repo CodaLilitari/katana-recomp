@@ -1,4 +1,4 @@
-/* Live renderer: draws one PowerVR2 render request on the GPU (OpenGL 3.3 core).
+/* Live renderer: draws one PowerVR2 render request on the GPU (OpenGL 3.3 core or OpenGL ES 3.0).
  *
  * It takes the same inputs as the CPU preview in runtime/src (kr_raster.c), which stays
  * the reference: the recorded tile-accelerator parameters, the region array that picks
@@ -62,6 +62,12 @@ uint8_t *kr_vram_ptr(void);
  * Everything is resolved through the loader, including the OpenGL 1.1 calls, so the
  * program links against no OpenGL library. */
 
+#ifdef KR_GLES
+#define DEPTH_API(X) X(void, ClearDepthf, (GLfloat))
+#else
+#define DEPTH_API(X) X(void, ClearDepth, (GLdouble))
+#endif
+
 #define GL_API(X) \
     X(void, ActiveTexture, (GLenum)) \
     X(void, AttachShader, (GLuint, GLuint)) \
@@ -77,7 +83,7 @@ uint8_t *kr_vram_ptr(void);
     X(GLenum, CheckFramebufferStatus, (GLenum)) \
     X(void, Clear, (GLbitfield)) \
     X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat)) \
-    X(void, ClearDepth, (GLdouble)) \
+    DEPTH_API(X) \
     X(void, ColorMask, (GLboolean, GLboolean, GLboolean, GLboolean)) \
     X(void, CompileShader, (GLuint)) \
     X(GLuint, CreateProgram, (void)) \
@@ -138,7 +144,7 @@ static struct {
 /* ---- shaders -------------------------------------------------------------------------------------- */
 
 static const char vertex_source[] =
-    "#version 330 core\n"
+    KR_GLSL_VERSION
     "layout(location = 0) in vec3 a_position;\n"   /* x, y in pixels, q = 1/w */
     "layout(location = 1) in vec2 a_uv;\n"
     "layout(location = 2) in vec4 a_base;\n"       /* bytes B, G, R, A */
@@ -167,7 +173,7 @@ static const char vertex_source[] =
  * v_rect, when its low u is not above its high u, is the texture rectangle of a sprite
  * drawn above scale 1 (see add_sprite): its samples are kept half a texel inside it. */
 static const char fragment_source[] =
-    "#version 330 core\n"
+    KR_GLSL_VERSION
     "in vec2 v_uv;\n"
     "in vec4 v_base;\n"
     "in vec4 v_offset;\n"
@@ -509,7 +515,7 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     if (!load || scale < 1 || scale > 8) return 0;
 #define X(ret, name, args) \
     gl.name = (ret (APIENTRY *) args)load("gl" #name); \
-    if (!gl.name) { fprintf(stderr, "katana-recomp: OpenGL 3.3 is required (gl" #name " is missing)\n"); return 0; }
+    if (!gl.name) { fprintf(stderr, "katana-recomp: " KR_GL_VERSION " required (gl" #name " is missing)\n"); return 0; }
     GL_API(X)
 #undef X
 
@@ -570,8 +576,8 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
 
     g.fog_table = target(0, GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 128, 1);
     static const uint32_t white = 0xFFFFFFFFu;
-    g.white = target(0, GL_RGBA8, GL_BGRA, GL_UNSIGNED_BYTE, 1, 1);
-    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_BGRA, GL_UNSIGNED_BYTE, &white);
+    g.white = target(0, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, 1);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
 
     /* A pack's images have mipmaps: shrunk on screen they are filtered between levels. Seen at a
      * glancing angle (the ground ahead), filtering between levels alone blurs them far more
@@ -616,7 +622,10 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     g.half_offset = 7;
     register_state();
     g.ready = 1;
-    fprintf(stderr, "katana-recomp: OpenGL %s on %s, %u x %u%s%s, %s %gx\n", (const char *)gl.GetString(GL_VERSION),
+    const char *version = (const char *)gl.GetString(GL_VERSION);
+    if (!version) version = "unknown";
+    fprintf(stderr, "katana-recomp: %s%s on %s, %u x %u%s%s, %s %gx\n",
+            strncmp(version, "OpenGL ", 7) ? "OpenGL " : "", version,
             (const char *)gl.GetString(GL_RENDERER), g.width, g.height,
             g.wide ? " (16:9)" : "",
             g.samples == 8 ? " MSAA 8x" : g.samples == 4 ? " MSAA 4x" : g.samples == 2 ? " MSAA 2x" : "",
@@ -696,6 +705,19 @@ static int frame_copy(unsigned w, unsigned h) {
     return 0;
 }
 
+/* The decoder stores little-endian ARGB. ES 3 has per-texture swizzles but
+ * no mandatory BGRA upload. Swap red and blue when sampling, including mips.
+ * Render targets and cinema frames use their own RGBA textures. */
+static void upload_argb(const uint32_t *pixels, unsigned w, unsigned h) {
+#ifdef KR_GLES
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+#else
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
+#endif
+}
+
 /* Give a texture its texels: decoded from texture memory, or a pack's image with mipmaps. */
 static void upload(texture *t, const uint32_t *image, unsigned w, unsigned h, int replaced) {
     if (t->id && t->replaced != replaced) {         /* drop the levels of the image before */
@@ -705,7 +727,7 @@ static void upload(texture *t, const uint32_t *image, unsigned w, unsigned h, in
     if (!t->id) gl.GenTextures(1, &t->id);
     gl.ActiveTexture(GL_TEXTURE0);
     gl.BindTexture(GL_TEXTURE_2D, t->id);
-    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_BGRA, GL_UNSIGNED_BYTE, image);
+    upload_argb(image, w, h);
     if (replaced) {
         gl.GenerateMipmap(GL_TEXTURE_2D);
         g.stats.texture_replacements++;
@@ -724,7 +746,7 @@ unsigned kr_gl_preload(const uint32_t *argb, unsigned w, unsigned h) {
     if (!id) return 0;
     gl.ActiveTexture(GL_TEXTURE0);
     gl.BindTexture(GL_TEXTURE_2D, id);
-    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_BGRA, GL_UNSIGNED_BYTE, argb);
+    upload_argb(argb, w, h);
     gl.GenerateMipmap(GL_TEXTURE_2D);
     if (gl.GetError() == GL_NO_ERROR) return id;
     gl.DeleteTextures(1, &id);
@@ -1418,14 +1440,20 @@ static void render(int incomplete, int seen) {
     const batch *film = cinema.lines ? movie_surface() : NULL;
     if (!film) cinema_reset();
     gl.BindFramebuffer(GL_FRAMEBUFFER, g.samples > 1 ? g.msaa_fbo : g.fbo);
+#ifndef KR_GLES
     if (g.samples > 1) gl.Enable(0x809D /* GL_MULTISAMPLE */);
+#endif
     gl.Viewport(0, 0, (GLsizei)g.width, (GLsizei)g.height);
     gl.Disable(GL_SCISSOR_TEST);
     gl.Disable(GL_CULL_FACE);
     gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     gl.DepthMask(GL_TRUE);
     gl.ClearColor(0, 0, 0, 1);
+#ifdef KR_GLES
+    gl.ClearDepthf((GLfloat)(background_q / (1.0 + background_q)));
+#else
     gl.ClearDepth(background_q / (1.0 + background_q));
+#endif
     if (all || is_new || g.samples > 1) {
         gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     } else {
@@ -1908,7 +1936,7 @@ int kr_gl_read_presented(uint8_t *out, unsigned w, unsigned h) {
 /* ---- 2D overlay rendering (kr_overlay.h) ---------------------------------------------------------- */
 
 static const char ov_vert_src[] =
-    "#version 330 core\n"
+    KR_GLSL_VERSION
     "layout(location = 0) in vec2 a_pos;\n"
     "layout(location = 1) in vec2 a_uv;\n"
     "out vec2 v_uv;\n"
@@ -1918,7 +1946,7 @@ static const char ov_vert_src[] =
     "}\n";
 
 static const char ov_frag_src[] =
-    "#version 330 core\n"
+    KR_GLSL_VERSION
     "in vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "uniform vec4 u_tint;\n"

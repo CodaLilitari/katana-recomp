@@ -1,4 +1,4 @@
-/* Live renderer for PowerVR2 render requests on OpenGL 3.3 core.
+/* Live renderer for PowerVR2 render requests on OpenGL 3.3 core or OpenGL ES 3.0.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -8,6 +8,18 @@
 #include <stdint.h>
 
 #include "kr_texpack.h"
+
+/* The ES build can also run against desktop EGL/Mesa for regression checks. */
+#if defined(__ANDROID__) && !defined(KR_GLES)
+#define KR_GLES
+#endif
+#ifdef KR_GLES
+#define KR_GL_VERSION "OpenGL ES 3.0"
+#define KR_GLSL_VERSION "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
+#else
+#define KR_GL_VERSION "OpenGL 3.3"
+#define KR_GLSL_VERSION "#version 330 core\n"
+#endif
 
 typedef struct {
     uint64_t frames, failed;            /* render requests drawn, and requests with no usable scene */

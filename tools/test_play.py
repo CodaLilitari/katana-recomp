@@ -8,8 +8,9 @@ frame by frame (docs/input.md). Then check save states (docs/state.md): F5 and F
 run, and a state written at one safe point and loaded by another process, with every safe
 point's fingerprints the same wherever it comes again.
 
-Needs SDL3 development files, an OpenGL 3.3 driver and a display. On Linux without a
-display it uses Xvfb when that is installed (Mesa's software renderer is enough).
+Needs SDL3 development files and an OpenGL 3.3 driver (OpenGL ES 3.0 with --gles).
+On Linux without a display, set SDL_VIDEO_DRIVER=offscreen for an EGL build of SDL,
+or use the default Xvfb path with Mesa's software renderer.
 Exit status: 0 the images agree, 1 they differ or the run failed, 77 skipped because
 SDL3 or a display is missing.
 """
@@ -768,7 +769,7 @@ def check_textures(run, exe, boot, tmp, env, original):
                             capture_output=True, text=True, timeout=120)
     log = result.stdout + result.stderr
     waited = re.search(r"texture pack: (\d+) textures drawn from it \(1 first drawn as they were, until their image "
-                       r"was read\), 1 images read \(0 could not be\) in \d+ ms on \d+ threads", log)
+                       r"was ready\), 1 images read \(0 could not be\) in \d+ ms on \d+ threads", log)
     if result.returncode or not waited or int(waited.group(1)) < 1:
         return f"--textures read in the background: status {result.returncode}\n{log}"
     share, worst = compare(read_png(REFERENCE), read_ppm(tmp / "later.ppm"))
@@ -836,6 +837,7 @@ def main(argv=None):
     parser.add_argument("--pkg-config", default="pkg-config")
     parser.add_argument("--sdl-cflags")
     parser.add_argument("--sdl-libs")
+    parser.add_argument("--gles", action="store_true", help="exercise the OpenGL ES 3.0 renderer")
     parser.add_argument("--keep", type=Path, help="existing folder outside the checkout for the GPU frame (frame.ppm)")
     args = parser.parse_args(argv)
 
@@ -848,7 +850,8 @@ def main(argv=None):
         print(f"skipped: {exc}")
         return 77
     wrapper, display = [], contextlib.nullcontext()
-    if os.name != "nt" and sys.platform != "darwin" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+    if (os.name != "nt" and sys.platform != "darwin" and os.environ.get("SDL_VIDEO_DRIVER") != "offscreen"
+            and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))):
         if not shutil.which("Xvfb"):
             print("skipped: no display and no Xvfb")
             return 77
@@ -870,6 +873,8 @@ def main(argv=None):
                  "-Wextra", "-Werror",
                  "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src", "-I", ROOT / "runtime/play", *cflags,
                  "-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE"]
+        if args.gles:
+            flags.append("-DKR_GLES")
         subprocess.run([cc, *flags, *sources, *libs, *(["-lws2_32"] if os.name == "nt" else ["-lm"]), "-o", exe],
                        check=True, cwd=tmp, timeout=300)
         if dll and dll.is_file():
@@ -883,6 +888,9 @@ def main(argv=None):
         if result.returncode or not frame.is_file():
             print(result.stdout + result.stderr, file=sys.stderr)
             print(f"the play build exited with status {result.returncode}", file=sys.stderr)
+            return 1
+        if args.gles and "OpenGL ES " not in result.stderr:
+            print("expected an OpenGL ES context", file=sys.stderr)
             return 1
         share, worst = compare(read_png(REFERENCE), read_ppm(frame))
         if args.keep:
@@ -900,39 +908,24 @@ def main(argv=None):
         print(f"expected at least {REQUIRED:.1%}", file=sys.stderr)
         return 1
     print("Live renderer test passed")
-    if wrong_textures:
-        print(wrong_textures, file=sys.stderr)
-        return 1
-    print("Texture pack test passed")
-    if wrong_input:
-        print(wrong_input, file=sys.stderr)
-        return 1
-    print(f"Live input test passed ({len(INPUT_RUNS)} staged runs)")
-    if wrong_states:
-        print(wrong_states, file=sys.stderr)
-        return 1
-    print("Save state test passed")
-    if wrong_read_back:
-        print(wrong_read_back, file=sys.stderr)
-        return 1
-    print("Frame read-back test passed")
-    if wrong_parts:
-        print(wrong_parts, file=sys.stderr)
-        return 1
-    print("Test of a picture in parts passed")
-    if wrong_pace:
-        print(wrong_pace, file=sys.stderr)
-        return 1
-    print("Pace test passed")
-    if wrong_check:
-        print(wrong_check, file=sys.stderr)
-        return 1
-    print("Rollback check test passed")
-    if wrong_online:
-        print(wrong_online, file=sys.stderr)
-        return 1
-    print("Online play test passed")
-    return 0
+    # Every check above has already run. Show each result even if another failed.
+    failed = False
+    for error, passed in [
+        (wrong_textures, "Texture pack test passed"),
+        (wrong_input, f"Live input test passed ({len(INPUT_RUNS)} staged runs)"),
+        (wrong_states, "Save state test passed"),
+        (wrong_read_back, "Frame read-back test passed"),
+        (wrong_parts, "Test of a picture in parts passed"),
+        (wrong_pace, "Pace test passed"),
+        (wrong_check, "Rollback check test passed"),
+        (wrong_online, "Online play test passed"),
+    ]:
+        if error:
+            print(error, file=sys.stderr)
+            failed = True
+        else:
+            print(passed)
+    return int(failed)
 
 
 if __name__ == "__main__":
