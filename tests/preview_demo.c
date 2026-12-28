@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr.h"
+#ifdef AFTERGLOW_AGAIN
+#include "kr/kr_mixer.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -300,6 +303,13 @@ static void start(kr_ctx *c) {
 #endif
     kr_write32(c, 0xFF000038u, 0x10);
 #ifdef AFTERGLOW_AGAIN
+    if (getenv("AFTERGLOW_AUDIO")) {
+        /* One local recording and one unmatched source for the live player. */
+        int16_t pcm[735] = {0};
+        kr_mixer_detail_pcm(pcm, 735);
+        pcm[2] = 200;
+        kr_mixer_detail_pcm(pcm, 735);
+    }
     kr_write32(c, 0x005F8060u, 0x200000);   /* FB_W_SOF1: the frame buffer, clear of everything else */
 #endif
     kr_write32(c, 0x005F802Cu, 0x1000); /* type 1 region array */

@@ -443,6 +443,7 @@ static void finish(int status) {
         }
         kr_net_close(net);
     }
+    if (hd_sound) kr_hifi_stop();
     SDL_Quit();
     exit(status);
 }

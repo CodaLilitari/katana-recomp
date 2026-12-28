@@ -16,6 +16,7 @@ SDL3 or a display is missing.
 """
 
 import argparse
+import hashlib
 import math
 import os
 import re
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import wave
 import zlib
 
 import play
@@ -381,6 +383,26 @@ def texture_digest(width, height, argb):
     return h
 
 
+def check_sound_pack(run, exe, boot, tmp, env):
+    """Exercise normal player shutdown, including the pack and filter counters."""
+    pack = tmp / "sound pack"
+    pack.mkdir()
+    # The scene requests 735 silent PCM16 samples at 11,025 Hz, then a
+    # slightly different recording whose key is absent from the pack.
+    name = hashlib.sha256(bytes(735 * 2)).hexdigest() + ".wav"
+    with wave.open(str(pack / name), "wb") as sample:
+        sample.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+        sample.writeframes(bytes(3200 * 2))
+    result = subprocess.run([*run, exe, boot, "--hidden", "--no-vsync", "--scale", "1",
+                             "--frames", "3", "--sound-pack", pack],
+                            cwd=tmp, env={**env, "AFTERGLOW_AUDIO": "1", "SDL_AUDIODRIVER": "dummy"},
+                            capture_output=True, text=True, timeout=90)
+    expected = "HD recordings loaded 1, built-in reconstructions 1"
+    if result.returncode or result.stderr.count(expected) != 1:
+        return f"Expected one recording and one fallback on exit.\n{result.stderr}"
+    return None
+
+
 def check_textures(run, exe, boot, tmp, env, original):
     """Write the scene's texture out, then draw the scene with packs made from it. Returns what is
     wrong, or None."""
@@ -567,6 +589,11 @@ def main(argv=None):
         share, worst = compare(read_png(REFERENCE), read_ppm(frame))
         if args.keep:
             shutil.copy2(frame, args.keep / "frame.ppm")
+        error = check_sound_pack(wrapper, exe, boot, tmp, env)
+        if error:
+            print(error, file=sys.stderr)
+            return 1
+        print("Sound pack shutdown test passed")
         wrong_textures = check_textures(wrapper, exe, boot, tmp, env, frame)
         wrong_input = check_input(wrapper, exe, boot, tmp, env)
         wrong_states = check_states(wrapper, exe, boot, tmp, env)
