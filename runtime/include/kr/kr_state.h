@@ -89,8 +89,9 @@ void kr_run(kr_ctx *c, uint32_t entry);
 /* fn(arg) on the other stack, which is the one a graphics driver knows: a front end's hooks (kr_host.h) run there. */
 void kr_on_host_stack(void (*fn)(void *arg), void *arg);
 /* Two players compare fingerprints at safe points, so these have to be at the same places in the C of a port as
- * well (kr_net.h). One more with every change to where they are, or to what C leaves behind. */
-#define KR_SAFE_POINT_RULES 2u
+ * well (kr_net.h). One more with every change to where they are, to what C leaves behind, or to what a fingerprint takes
+ * for the same (3: 0/0 with a sign and without). */
+#define KR_SAFE_POINT_RULES 3u
 
 /* At a safe point only. A snapshot is the context and every part, with their names; the
  * order parts were registered in does not matter. There is none while a routine in C waits that
