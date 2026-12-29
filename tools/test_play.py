@@ -410,12 +410,13 @@ def check_pace(run, exe, boot, tmp, env):
     if float(said[5]) > 1:                          # alone they are read after the wait, not before it
         return f"pace: {said[0]}"
     # With frames played again its pictures wait for an even beat, unless they are late as it is; alone, never.
+    # A machine that is too slow for 60 frames a second, as a busy one that draws in software, has nothing to wait for.
     result = subprocess.run([*run, exe, boot, "--scale", "1", "--mute", "--frames", "90", "--rollback-check", "2"], cwd=tmp,
                             env=env, capture_output=True, text=True, timeout=120)
     checked = result.stdout + result.stderr
-    said = re.search(r"held to 60 frames a second: (\d+) of (\d+) frames", checked)
+    said = re.search(r"held to 60 frames a second: .*, (\d+) ms lost in all", checked)
     waited = re.search(r"rollback check: a picture waited ([\d.]+) ms on average, to come evenly", checked)
-    if result.returncode or not said or "a picture waited" in log or not waited and int(said[1]) < int(said[2]) / 2:
+    if result.returncode or not said or "a picture waited" in log or not waited and int(said[1]) < 100:
         return f"an even beat: status {result.returncode}\n{log}\n{checked}"
     return None
 
