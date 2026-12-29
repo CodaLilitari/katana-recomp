@@ -17,6 +17,7 @@ SDL3 or a display is missing.
 import argparse
 import contextlib
 import math
+import operator
 import os
 import re
 from pathlib import Path
@@ -365,9 +366,9 @@ def check_parts(run, exe, boot, tmp, env, whole):
             return f"a picture in parts ({name}): status {status}\n{log}"
         half = len(want[2]) // 2
         seam = 3 * want[0] if name == "parts-smooth" else 0     # Mesa's software renderer lets half of the next row's samples through.
-        if got[1][2][:half] != want[2][:half] or any(got[1][2][half + seam:]):
+        if not near(got[1][2][:half], want[2][:half]) or any(got[1][2][half + seam:]):
             return f"the first part of a picture ({name}) is not the upper half alone"
-        if got[2] != want or got[6] != want:
+        if any(got[n][:2] != want[:2] or not near(got[n][2], want[2]) for n in (2, 6)):
             return f"a picture in parts ({name}) is not the one drawn at once"
         # Every second render completes a picture. The first time nobody can know that more is to come.
         shown = [int(n) for n in re.findall(r"^katana-recomp: shown: frame \d+ render (\d+)$", log, re.M)]
@@ -441,7 +442,7 @@ def check_rollback_check(run, exe, boot, tmp, env):
                                 ("loads", "10:+J,12:-J,20:+F5,21:-F5,40:+F9,41:-F9,50:+K,52:-K", {})):
         want = play(f"{name}-without", KR_PLAY_INPUT=staged, **extra)
         got = play(f"{name}-check", "--rollback-check", "5", KR_PLAY_INPUT=staged, **extra)
-        if want[0] or not want[4] or got[0] or got[2:] != want[2:]:
+        if want[0] or not want[4] or got[0] or got[2:4] != want[2:4] or not near(got[4] or b"", want[4]):
             return (f"--rollback-check, {name}: status {want[0]} and {got[0]}; the same fingerprints: {got[2] == want[2]}, "
                     f"readings: {got[3] == want[3]}, picture: {got[4] == want[4]}\n{got[1]}")
         said = re.search(r"rollback check: (\d+) frames played again after (\d+) rewinds of 5; the game was as before all "
@@ -730,8 +731,8 @@ def check_textures(run, exe, boot, tmp, env, original):
     rgba = b"".join(struct.pack("4B", t >> 16 & 255, t >> 8 & 255, t & 255, t >> 24) for t in lens)
     if (width, height, channels) != (64, 64, 4) or pixels != rgba:
         return "--dump-textures: the image written is not the scene's texture"
-    share, worst = compare(read_ppm(original), read_ppm(tmp / "dumped.ppm"))
-    if worst > 1:                               # A Mac's driver can be one step off from one run to the next.
+    if not near(read_ppm(original)[2], read_ppm(tmp / "dumped.ppm")[2]):
+        share, worst = compare(read_ppm(original), read_ppm(tmp / "dumped.ppm"))
         return f"--dump-textures changed what was drawn: {share:.4%} of pixels within {TOLERANCE}/255 (worst {worst})"
     # The list of how it is drawn: clamped both ways, filtered, on the translucent list,
     # blended by its alpha (SRC_ALPHA, ONE), from an 8-bit palette of ARGB8888 entries.
@@ -798,6 +799,12 @@ def read_ppm(path):
         raise ValueError(f"{path} is not a binary PPM")
     width, height = map(int, size.split())
     return width, height, pixels
+
+
+def near(one, other):
+    """Whether two runs drew the same. On a Mac a colour can be one step in 255 off from one run to the next."""
+    return one == other or (sys.platform == "darwin" and len(one) == len(other) and
+                            max(map(abs, map(operator.sub, one, other)), default=0) <= 1)
 
 
 def compare(expected, actual):
