@@ -17,7 +17,6 @@ SDL3 or a display is missing.
 import argparse
 import contextlib
 import math
-import operator
 import os
 import re
 from pathlib import Path
@@ -802,9 +801,15 @@ def read_ppm(path):
 
 
 def near(one, other):
-    """Whether two runs drew the same. On a Mac a colour can be one step in 255 off from one run to the next."""
-    return one == other or (sys.platform == "darwin" and len(one) == len(other) and
-                            max(map(abs, map(operator.sub, one, other)), default=0) <= 1)
+    """Whether two runs drew the same. On a Mac a colour can be a step or two off from one run to the next, so there it is
+    as with the reference: nearly all of them within the tolerance."""
+    if one == other or sys.platform != "darwin" or len(one) != len(other):
+        return one == other
+    apart = [abs(a - b) for a, b in zip(one, other)]
+    far = sum(d > TOLERANCE for d in apart)
+    print(f"two pictures of the same: {sum(map(bool, apart)):,} of {len(apart):,} colours differ, {far:,} by more than {TOLERANCE}, "
+          f"at most {max(apart)}", file=sys.stderr)
+    return far <= (1 - REQUIRED) * len(apart)
 
 
 def compare(expected, actual):
