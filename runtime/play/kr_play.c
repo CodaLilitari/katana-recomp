@@ -718,6 +718,16 @@ static void read_uses(void) {
     }
 }
 
+/* A new file takes the place of the one before. On Windows nobody can replace a file while a program without the right
+ * manners looks into it, a virus scanner for one: that gets a second to end. If it fails, SDL_GetError() has the reason. */
+static int put_in_place(const char *fresh, const char *path) {
+    for (int tries = 0; tries < 21; tries++) {
+        if (tries) SDL_Delay(50);
+        if (SDL_RenamePath(fresh, path)) return 1;
+    }
+    return 0;
+}
+
 /* Write the list, all of it, in place of the one before. */
 static void write_uses(void) {
     if (uses_changed <= 0) return;
@@ -739,7 +749,7 @@ static void write_uses(void) {
     }
     if (out && !SDL_CloseIO(out)) ok = 0;
     free(all);
-    if (!ok || !SDL_RenamePath(temporary, path))
+    if (!ok || !put_in_place(temporary, path))
         fprintf(stderr, "katana-recomp: cannot write %s: %s\n", path, SDL_GetError());
 }
 
@@ -1764,12 +1774,14 @@ static int write_state(kr_ctx *c, const char *path) {
     uint8_t *buffer = malloc(size);
     char temp[1100];
     snprintf(temp, sizeof temp, "%s.new", path);
+    SDL_ClearError();
     int ok = buffer && kr_state_save(c, buffer, size) == size;
     SDL_IOStream *out = ok ? SDL_IOFromFile(temp, "wb") : NULL;
     ok = out && SDL_WriteIO(out, buffer, size) == size;
     if (out && !SDL_CloseIO(out)) ok = 0;
     free(buffer);
-    if (ok) ok = SDL_RenamePath(temp, path);
+    if (ok) ok = put_in_place(temp, path);
+    if (!ok && *SDL_GetError()) fprintf(stderr, "katana-recomp: state: %s\n", SDL_GetError());
     if (!ok && out) SDL_RemovePath(temp);
     return ok;
 }
