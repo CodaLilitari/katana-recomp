@@ -730,7 +730,8 @@ def check_textures(run, exe, boot, tmp, env, original):
     if (width, height, channels) != (64, 64, 4) or pixels != rgba:
         return "--dump-textures: the image written is not the scene's texture"
     if read_ppm(tmp / "dumped.ppm") != read_ppm(original):
-        return "--dump-textures changed what was drawn"
+        share, worst = compare(read_ppm(original), read_ppm(tmp / "dumped.ppm"))
+        return f"--dump-textures changed what was drawn: {share:.4%} of pixels within {TOLERANCE}/255 (worst {worst})"
     # The list of how it is drawn: clamped both ways, filtered, on the translucent list,
     # blended by its alpha (SRC_ALPHA, ONE), from an 8-bit palette of ARGB8888 entries.
     listing = tmp / "dumps" / "textures.tsv"
