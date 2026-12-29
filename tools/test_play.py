@@ -768,7 +768,7 @@ def check_textures(run, exe, boot, tmp, env, original):
                             capture_output=True, text=True, timeout=120)
     log = result.stdout + result.stderr
     waited = re.search(r"texture pack: (\d+) textures drawn from it \(1 first drawn as they were, until their image "
-                       r"was read\), 1 images read \(0 could not be\) in \d+ ms on \d+ threads", log)
+                       r"was ready\), 1 images read \(0 could not be\) in \d+ ms on \d+ threads", log)
     if result.returncode or not waited or int(waited.group(1)) < 1:
         return f"--textures read in the background: status {result.returncode}\n{log}"
     share, worst = compare(read_png(REFERENCE), read_ppm(tmp / "later.ppm"))
