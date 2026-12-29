@@ -10,6 +10,8 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
+**Gamepads shake (Red, 29 December).** A game registers how strongly its controllers' motors run with `kr_overlay_register_rumble`, and the window has the gamepad shake that the player holds ([input.md](input.md#vibration)). It is there for games whose own code or libraries are in C. The controller bus still has no vibration pack, and is not to get one: a recompiled library that asks for one goes on finding none. For comparing such C with the original, a game's checker can answer for a routine in both (`check_answers` in [`check.h`](../tools/port/check.h)). OpenDemolition does both. **Nobody has held a gamepad yet while it ran.** The other branches do not have this.
+
 **On Macs, and on GitHub's computers (Red, 29 December).** OpenDemolition [builds and tests on GitHub](https://github.com/CodaLilitari/OpenDemolition/blob/main/.github/workflows/build.yml) with every push, and this branch with it: the Python suite, the C suites and the window test on Ubuntu 22.04 and 26.04 and on macOS, the first two on Windows. What that brought here:
 
 - **0/0 has a sign on x86 and none on ARM**, and Demolition keeps such numbers. Fingerprints [take them for the same now](state.md#fingerprints) (`signless` in [`kr_state.c`](../runtime/src/kr_state.c), cac0236). Before, a match between a PC and an Apple chip would have ended as out of step although both played the same. **`main` and `coda/scene-renderer` do not have this yet.** A game on them that has a download for Apple chips needs it.

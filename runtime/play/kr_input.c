@@ -97,6 +97,7 @@ typedef struct {
     float power;                        /* mouse-power: the game turns as the stick to this power */
     float full;                         /* mouse-full: the stick position, 1 to 127, where the game turns its fastest */
     float deadzone;                     /* pad-deadzone: of a stick's travel, 0 to 0.9 */
+    float vibration;                    /* pad-vibration: how strongly a gamepad shakes, 0 to 1 */
     uint8_t players;                    /* players: ports A onwards have a controller, 1 to 4 */
     uint8_t keyboard;                   /* keyboard: the port the keyboard and the mouse drive */
     uint8_t pad_count;                  /* pads: how many ports are listed; 0 is auto */
@@ -112,6 +113,7 @@ static const struct { const char *name; size_t at; float low, high; } settings[]
     {"mouse-power", offsetof(bindings, power), 1.0f, 8.0f},
     {"mouse-full", offsetof(bindings, full), 1.0f, 127.0f},
     {"pad-deadzone", offsetof(bindings, deadzone), 0.0f, 0.9f},
+    {"pad-vibration", offsetof(bindings, vibration), 0.0f, 1.0f},
 };
 #define SETTINGS (sizeof settings / sizeof settings[0])
 
@@ -144,6 +146,7 @@ static const char defaults[] =
     "mouse-power = 1\n"
     "mouse-full = 127\n"
     "pad-deadzone = 0.15\n"
+    "pad-vibration = 1\n"
     "players = 1\n"
     "keyboard = A\n"
     "pads = auto\n";
@@ -164,6 +167,7 @@ static struct {
     uint8_t present, button[KR_PAD_BUTTONS], tapped[KR_PAD_BUTTONS];
     int16_t axis[KR_PAD_AXES];
 } pads[KR_INPUT_PADS];
+static int in_hand[KR_INPUT_PORTS];     /* what each port's player used last: a gamepad's slot + 1, 0 the keyboard or the mouse */
 
 /* ---- reading bindings ----------------------------------------------------------------------------------- */
 
@@ -385,6 +389,7 @@ void kr_input_reset(void) {
     ready = 0;
     ensure();
     memset(pads, 0, sizeof pads);
+    memset(in_hand, 0, sizeof in_hand);
     release();
 }
 
@@ -488,7 +493,10 @@ void kr_input_pad_axis(int pad, unsigned axis, int value) {
 }
 
 void kr_input_pad_removed(int pad) {
-    if (pad >= 0 && pad < KR_INPUT_PADS) memset(&pads[pad], 0, sizeof pads[pad]);
+    if (pad < 0 || pad >= KR_INPUT_PADS) return;
+    memset(&pads[pad], 0, sizeof pads[pad]);
+    for (unsigned port = 0; port < KR_INPUT_PORTS; port++)
+        if (in_hand[port] == pad + 1) in_hand[port] = 0;
 }
 
 void kr_input_release_all(void) {
@@ -523,6 +531,18 @@ static unsigned pad_port(unsigned pad) {
 int kr_input_pad_port(int pad) {
     ensure();
     return pad >= 0 && pad < KR_INPUT_PADS ? (int)pad_port((unsigned)pad) : -1;
+}
+
+int kr_input_pad_in_hand(int port) {
+    ensure();
+    if (port < 0 || port >= KR_INPUT_PORTS) return -1;
+    int pad = in_hand[port] - 1;
+    return pad >= 0 && pad_port((unsigned)pad) == (unsigned)port ? pad : -1;     /* other bindings may be in force since */
+}
+
+float kr_input_pad_vibration(void) {
+    ensure();
+    return bound.vibration;
 }
 
 int kr_input_wants_mouse(void) {
@@ -567,6 +587,21 @@ static uint8_t stick_byte(float v) {
     return (uint8_t)(128 + (int)lrintf(clamp(v, -1.0f, 1.0f) * 127.0f));
 }
 
+/* Who has what in hand, from what is in use in this frame: a gamepad's button, or a stick or trigger pushed half way, which a
+ * worn stick at rest is not. What is in use stays in hand, so with two at once the first one keeps it. */
+static void note_hands(const uint8_t used[KR_INPUT_PADS], int typed) {
+    for (unsigned port = 0; port < KR_INPUT_PORTS; port++) {
+        int types = typed && port == bound.keyboard, now = in_hand[port];
+        if (now ? used[now - 1] && pad_port((unsigned)now - 1u) == port : types) continue;
+        if (types) in_hand[port] = 0;
+        for (unsigned p = 0; p < KR_INPUT_PADS; p++)
+            if (used[p] && pad_port(p) == port) {
+                in_hand[port] = (int)p + 1;
+                break;
+            }
+    }
+}
+
 void kr_input_ports(kr_input_state out[KR_INPUT_PORTS]) {
     ensure();
     memset(out, 0, KR_INPUT_PORTS * sizeof *out);           /* padding too, so states compare as bytes */
@@ -591,11 +626,12 @@ void kr_input_ports(kr_input_state out[KR_INPUT_PORTS]) {
         if (notch_phase[way]) mine[SRC_MOUSE + 5 + way] = notch_phase[way]-- > 2;
     }
 
+    uint8_t used[KR_INPUT_PADS] = {0};
     for (unsigned p = 0; p < KR_INPUT_PADS; p++) {
         if (!pads[p].present) continue;
         float *v = value[pad_port(p)];
         for (unsigned i = 0; i < KR_PAD_BUTTONS; i++)
-            if (pads[p].button[i] | pads[p].tapped[i]) v[SRC_PAD_BUTTON + i] = 1.0f;
+            if (pads[p].button[i] | pads[p].tapped[i]) v[SRC_PAD_BUTTON + i] = 1.0f, used[p] = 1;
         memset(pads[p].tapped, 0, sizeof pads[p].tapped);
         float push[10];
         for (unsigned stick = 0; stick < 2; stick++) {
@@ -613,11 +649,18 @@ void kr_input_ports(kr_input_state out[KR_INPUT_PORTS]) {
         }
         push[8] = clamp((float)pads[p].axis[KR_PAD_LEFT_TRIGGER] / 32767.0f, 0.0f, 1.0f);
         push[9] = clamp((float)pads[p].axis[KR_PAD_RIGHT_TRIGGER] / 32767.0f, 0.0f, 1.0f);
-        for (unsigned i = 0; i < 10; i++)
+        for (unsigned i = 0; i < 10; i++) {
             if (push[i] > v[SRC_PAD_HALF + i]) v[SRC_PAD_HALF + i] = push[i];
+            if (push[i] >= 0.5f) used[p] = 1;
+        }
     }
 
     float steering = mouse_steering();                       /* once a frame, whatever the ports */
+    int typed = steering != 0.0f;                            /* or a key or mouse button that does something */
+    for (int t = 0; t < T_COUNT; t++)
+        for (unsigned i = 0; i < bound.count[t]; i++)
+            typed |= bound.source[t][i] < SRC_PAD_BUTTON && mine[bound.source[t][i]] > 0.0f;
+    note_hands(used, typed);
     for (unsigned port = 0; port < KR_INPUT_PORTS; port++) {
         float held[T_COUNT];
         for (int t = 0; t < T_COUNT; t++) {

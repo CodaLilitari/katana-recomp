@@ -75,6 +75,18 @@ A file that binds a mouse button or sets `mouse-steer` makes the window hold the
 
 Keys or a pad's stick and the mouse add up, and stop at the stick's end. Only sideways movement steers.
 
+## Vibration
+
+A game that says how strongly the motors in its controllers run has the player's gamepad shake. Its C registers a function for that when it starts, `kr_overlay_register_rumble` ([`kr_overlay.h`](../runtime/include/kr/kr_overlay.h)). The window asks it once for each frame it shows, for each port: 0 to 255. The game does not notice, so its state and [online play](online.md) stay as they are. Frames that are only [played again](online.md#rollback) shake nothing.
+
+- **The gamepad in the player's hands shakes**, which is the one used last on that port. A button on it counts as use, and a stick or trigger pushed at least half way, which a worn stick at rest is not. Once a key, a mouse button or the mouse does something for that port, no gamepad shakes there until one is used again. So nothing rattles on the table while its owner types. Online only the gamepad of the player at this computer shakes.
+- **`pad-vibration`** in a bindings file is how strongly: 1 unless set, 0.5 for half, 0 for not at all.
+- **Whatever a game asks for lasts for five frames at least**, 83 ms, unless something stronger comes. Games ask for a single frame now and then, and a weight on a motor takes longer than that to get going: a click of the small one that [Texas Instruments measured](https://ti.com/lit/SLOA194) took 50 ms.
+- **Most gamepads have two motors, a heavy and a light one.** The heavy one does it, from a fifth of its strength on, as less hardly turns it, and in the upper half the light one joins in. Both are guesses. **Nobody has held a gamepad while this ran**, and nothing has been measured on one.
+- **It ends by itself** after a quarter of a second in which the window shows nothing new, as while it waits for another player.
+
+A game that is recompiled with its console's libraries has no motors: the [controller bus](maple.md) has no vibration pack to find.
+
 ## Two to four players
 
 Three lines in a bindings file say how many controllers the game has and who plays which:
@@ -102,8 +114,8 @@ pads = A B         # a gamepad each; the keyboard plays alongside the first
 
 ## How it is checked
 
-- **[`tests/test_input.c`](../tests/test_input.c)** runs with the other suites in `tools/test_runtime.py`. It covers every built-in binding, the dead zone, several pads at once and a pad pulled out, the file format with 35 wrong files that must change nothing, the wheel's presses, both ways of steering with exact stick positions, one to four players with the keyboard and the pads on every kind of port (24 more wrong files), and presses shorter than a frame. 89 deliberate faults in `kr_input.c` each make it fail.
-- **[`tools/test_play.py`](../tools/test_play.py)** then checks the path through SDL. It builds the play program around the test scene and stages input on SDL's own event queue: key presses, mouse movement, buttons and wheel, losing the keyboard, and SDL virtual gamepads that are plugged in, used and pulled out, up to three at once for three players. It compares each controller the game would be given, frame by frame, with what is expected. 19 deliberate faults in the window's side of this each make it fail, among them counting frames by the window's own calls, every port reporting as B, and a gamepad taking the highest free number.
+- **[`tests/test_input.c`](../tests/test_input.c)** runs with the other suites in `tools/test_runtime.py`. It covers every built-in binding, the dead zone, several pads at once and a pad pulled out, the file format with 40 wrong files that must change nothing, the wheel's presses, both ways of steering with exact stick positions, one to four players with the keyboard and the pads on every kind of port (24 more wrong files), presses shorter than a frame, and which gamepad each player has in hand. 112 deliberate faults in `kr_input.c` each make it fail.
+- **[`tools/test_play.py`](../tools/test_play.py)** then checks the path through SDL. It builds the play program around the test scene and stages input on SDL's own event queue: key presses, mouse movement, buttons and wheel, losing the keyboard, and SDL virtual gamepads that are plugged in, used and pulled out, up to three at once for three players. It compares each controller the game would be given, frame by frame, with what is expected. 19 deliberate faults in the window's side of this each make it fail, among them counting frames by the window's own calls, every port reporting as B, and a gamepad taking the highest free number. It also has the scene run its controllers' motors, for a moment and for long, for one player and for two, with frames played again, in a game that stands still, and online, and compares what each virtual gamepad is told and when. 17 deliberate faults in that each make it fail.
 - **[`tools/bindings.py`](../tools/bindings.py)**, the checker that needs no play build, is tested by `tests/test_bindings.py` with the other Python tests.
 - **Stick positions do not depend on the game.** A recompiled program sets the processor's rounding as its own arithmetic needs, often towards zero, and that reaches host code called from it. `kr_input_frame` puts rounding to nearest for itself and restores what it found.
 
@@ -119,7 +131,7 @@ Two variables make a run reproducible without a person:
 KR_LOG_INPUT=1 KR_PLAY_INPUT="60:+Enter,66:-Enter,120:mx40,130:m+1,140:m-1" kr_play 1ST_READ.BIN --disc TRACKS --bindings controls.txt
 ```
 
-`KR_LOG_INPUT` prints the controller whenever it changes: `katana-recomp: input: frame 60 buttons 0008 stick 80 80 triggers 00 00`. `KR_PLAY_INPUT` is a comma-separated list of `FRAME:WHAT`, frames not decreasing. Both number frames as [controller scripts](maple.md#headless-input) do, by the virtual clock, so an event staged at frame 90 and a script entry at frame 90 reach the game on the same controller poll. (The runtime calls the window at line 480 of each frame, just before that frame's poll; counting those calls instead would put every event a frame early. In OpenDemolition that made the whole game run a frame ahead of its script, so every numbered render request showed another moment.)
+`KR_LOG_INPUT` prints the controller whenever it changes: `katana-recomp: input: frame 60 buttons 0008 stick 80 80 triggers 00 00`. It also says how strongly gamepads shake, the heavy motor and then the light one, up to FFFF: `katana-recomp: input: frame 412 gamepad 1 shakes 69E9 0000`. A staged gamepad has a line more for what reaches it from SDL: `staged gamepad 1 is told 69E9 0000`. `KR_PLAY_INPUT` is a comma-separated list of `FRAME:WHAT`, frames not decreasing. Both number frames as [controller scripts](maple.md#headless-input) do, by the virtual clock, so an event staged at frame 90 and a script entry at frame 90 reach the game on the same controller poll. (The runtime calls the window at line 480 of each frame, just before that frame's poll; counting those calls instead would put every event a frame early. In OpenDemolition that made the whole game run a frame ahead of its script, so every numbered render request showed another moment.)
 
 | `WHAT` | Stages |
 | --- | --- |
@@ -143,6 +155,6 @@ Nor does a staged key come up because the window really loses the keyboard; only
 ## Not done yet
 
 - **Two people on one keyboard.** The keyboard plays one port; giving some of its keys to another player needs bindings per port.
-- **No vibration.** The model has no vibration pack, so a gamepad's rumble is never driven.
+- **Vibration in somebody's hands.** What a gamepad is told is tested, and what it feels like is not.
 - **Analog face buttons, a second stick and the controller's other buttons** (C, Z, D) are not modelled. No standard Dreamcast pad has them.
 - **Changing bindings while the game runs.** A file is read at start-up only.

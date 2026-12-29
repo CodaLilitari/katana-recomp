@@ -55,6 +55,11 @@ __attribute__((weak)) int check_may_differ(uint32_t routine, uint32_t address) {
     return 0;
 }
 
+__attribute__((weak)) int check_answers(kr_ctx *c, uint32_t routine) {
+    (void)c;
+    (void)routine;
+    return 0;
+}
 __attribute__((weak)) void check_before(kr_ctx *c, uint32_t routine) {
     (void)c;
     (void)routine;
@@ -851,6 +856,7 @@ void check_enter(kr_ctx *c, check_routine *f) {
         snprintf(address, sizeof address, "%08x", f->address);
         if (strstr(show, address)) show_call(c, f);
     }
+    if (check_answers(c, f->address)) return;
     if (tidy) check_before(c, f->address);
     if (f->unset && where == IN_ORIGINAL) remember_given(c);
     if (tidy && f->unset && f->ours) f->ours(c);

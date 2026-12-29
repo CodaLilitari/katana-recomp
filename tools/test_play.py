@@ -4,7 +4,7 @@ compare it with the CPU preview's image (docs/images/afterglow.png). Then check 
 packs: write the scene's texture out, and draw the scene with a pack made from it
 (docs/play.md#texture-packs). Then check live input: stage key presses, mouse movement
 and a gamepad on SDL's event queue and compare the controller the game would be given,
-frame by frame (docs/input.md). Then check save states (docs/state.md): F5 and F9 in one
+frame by frame, and that a gamepad shakes as the game says (docs/input.md). Then check save states (docs/state.md): F5 and F9 in one
 run, and a state written at one safe point and loaded by another process, with every safe
 point's fingerprints the same wherever it comes again.
 
@@ -190,6 +190,73 @@ def check_input(run, exe, boot, tmp, env):
     if (first.returncode or again.returncode or first.stdout != again.stdout
             or "a = key:LShift\n" not in first.stdout or "mouse-steer = wheel\n" not in first.stdout):
         return f"--print-bindings: status {first.returncode} and {again.returncode}\n{first.stdout}{first.stderr}"
+    return None
+
+
+SHAKES = re.compile(r"input: frame (\d+) gamepad (\d) shakes ([0-9A-F]{4}) ([0-9A-F]{4})$", re.M)
+IS_TOLD = re.compile(r"input: staged gamepad (\d) is told ([0-9A-F]{4}) ([0-9A-F]{4})$", re.M)
+
+
+def shaken(log, wanted):
+    """What is wrong with how gamepads shook, or None: `wanted` is (frame, gamepad, heavy, light)... in the order of frames. SDL
+    has to have passed on all of it, and what it stops by itself is not in the first list."""
+    got = [(int(frame), int(pad), heavy, light) for frame, pad, heavy, light in SHAKES.findall(log)]
+    if got != list(wanted):
+        return f"they shook {got}"
+    for pad in {pad for _, pad, _, _ in wanted}:
+        told = iter((heavy, light) for which, heavy, light in IS_TOLD.findall(log) if int(which) == pad)
+        missed = [f"{heavy} {light}" for _, which, heavy, light in wanted if which == pad and (heavy, light) not in told]
+        if missed:
+            return f"gamepad {pad} was never told {missed}"
+    return None
+
+
+def check_vibration(run, exe, boot, tmp, env):
+    """What the game does with its controllers' motors reaches the gamepads that the players hold (docs/input.md). The scene
+    says when each port's motor runs and how strongly (AFTERGLOW_SHAKES). Returns what is wrong, or None."""
+    full, some, off = ("FFFF", "FFFF"), ("6699", "0000"), ("0000", "0000")
+    runs = (
+        # The gamepad lies there until its button is pressed, the keyboard takes over at 40 and gives it back at 60.
+        ("one player", None, (), "5:p+,10:b+0,12:b-0,40:+W,42:-W,60:b+0,62:b-0", "0:8:50:255,0:55:70:64",
+         ((10, 1, *full), (40, 1, *off), (60, 1, *some), (70, 1, *off))),
+        # Going back and on again after every frame shows nobody anything twice.
+        ("with frames played again", None, ("--rollback-check", "5"), "5:p+,10:b+0,12:b-0", "0:20:30:255,0:35:50:64",
+         ((20, 1, *full), (30, 1, *off), (35, 1, *some), (50, 1, *off))),
+        # What lasts for a frame or two is felt for five, and so is the next that comes meanwhile. A long one ends when it ends.
+        ("short ones", None, (), "5:p+,10:b+0,12:b-0", "0:20:21:64,0:21:22:30,0:26:27:64,0:29:30:64,0:40:41:64,0:42:43:255,0:50:60:255,0:60:61:64",
+         ((20, 1, *some), (25, 1, *off), (26, 1, *some), (34, 1, *off), (40, 1, *some), (42, 1, *full), (47, 1, *off), (50, 1, *full),
+          (60, 1, *some), (65, 1, *off))),
+        # Each has a gamepad, at half the strength. The first is pulled out as it shakes, and another one has to be used first.
+        ("two players", "players = 2\npads = A B\npad-vibration = 0.5\n", (),
+         "5:p+,5:2/p+,8:b+0,8:2/b+0,10:b-0,10:2/b-0,30:p-,34:p+,40:b+0,42:b-0", "0:20:50:255,1:25:45:200,1:47:49:127",
+         ((20, 1, "7FFF", "7FFF"), (25, 2, "69E9", "48C8"), (40, 1, "7FFF", "7FFF"), (45, 2, *off), (47, 2, "4C99", "0000"),
+          (50, 1, *off), (52, 2, *off))),
+        ("a setting for none", "pad-vibration = 0\n", (), "5:p+,10:b+0", "0:20:30:255", ()),
+        # The run ends as it shakes: SDL stops it.
+        ("to the end", None, (), "5:p+,10:b+0", "0:20:90:255", ((20, 1, *full),)),
+    )
+    for name, bindings, options, staged, shakes, wanted in runs:
+        command = [*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "80", *options]
+        if bindings:
+            (tmp / "bindings.txt").write_text(bindings, encoding="ascii")
+            command += ["--bindings", tmp / "bindings.txt"]
+        result = subprocess.run(command, cwd=tmp, env={**env, "KR_LOG_INPUT": "1", "KR_PLAY_INPUT": staged, "AFTERGLOW_SHAKES": shakes},
+                                capture_output=True, text=True, timeout=120)
+        log = result.stdout + result.stderr
+        wrong = f"status {result.returncode}" if result.returncode else shaken(log, wanted)
+        told = [(heavy, light) for _, heavy, light in IS_TOLD.findall(log)]
+        if not wrong and (told[-1:] != [off] if wanted else told):
+            wrong = "it goes on when the window is gone" if wanted else f"it is told {told}"
+        if wrong:
+            return f"vibration, {name}: {wrong}\n{log}"
+    # A game that stands still for 400 ms at every frame: each time its gamepad comes to rest, and shakes again as it goes on.
+    result = subprocess.run([*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "14"], cwd=tmp, capture_output=True,
+                            env={**env, "KR_LOG_INPUT": "1", "KR_PLAY_INPUT": "3:p+,4:b+0", "KR_PLAY_SLOW": "400",
+                                 "AFTERGLOW_SHAKES": "0:6:12:255"}, text=True, timeout=120)
+    log = result.stdout + result.stderr
+    told = [(heavy, light) for _, heavy, light in IS_TOLD.findall(log)]
+    if result.returncode or shaken(log, ((6, 1, *full), (12, 1, *off))) or told[:4] != [full, off, full, off]:
+        return f"vibration, a game that stands still: status {result.returncode}, it is told {told}\n{log}"
     return None
 
 
@@ -597,7 +664,9 @@ def check_online(run, exe, boot, tmp, env):
     prints = {}
     for name, extra, line in (("steer", (), {}), ("steer-rollback", ("--rollback", "8"), {"KR_NET_LAG": long_lag, "KR_PLAY_SLOW": "4"})):
         kept = {side: tmp / f"{name}-{side}.txt" for side in ("host", "guest")}
-        result, wrong = session(name, *({"KR_STATE_HASHES": str(kept[side]), "KR_PLAY_INPUT": staged, **line}
+        # Meanwhile the motors of both controllers run, and each player's gamepad shakes as that player's.
+        result, wrong = session(name, *({"KR_STATE_HASHES": str(kept[side]), "KR_PLAY_INPUT": staged, "KR_LOG_INPUT": "1",
+                                         "AFTERGLOW_SHAKES": "0:20:40:255,1:25:45:64", **line}
                                         for side, staged in zip(("host", "guest"), steering)), extra)
         if wrong:
             return wrong
@@ -606,6 +675,10 @@ def check_online(run, exe, boot, tmp, env):
             prints[name, side] = kept[side].read_text(encoding="ascii").splitlines()[:58]
             if status or len(prints[name, side]) < 58 or prints[name, side] != prints["steer", "host"]:
                 return f"{name}, {side}: status {status}, {len(prints[name, side])} lines, not lockstep's\n{log}"
+            wrong = shaken(log, {"host": ((20, 1, "FFFF", "FFFF"), (40, 1, "0000", "0000")),
+                                 "guest": ((25, 1, "6699", "0000"), (45, 1, "0000", "0000"))}[side])
+            if wrong:
+                return f"{name}, {side}, vibration: {wrong}\n{log}"
             said = re.search(r"online: (\d+) rollbacks, (\d+) frames played again \(at most (\d+) at once\)", log)
             if extra and not (said and 5 <= int(said[1]) <= 60 and 1 <= int(said[3]) <= 9):
                 return f"{name}, {side}: {said and said[0]}: more than one for a picture, or hardly any\n{log}"
@@ -911,6 +984,7 @@ def main(argv=None):
             shutil.copy2(frame, args.keep / "frame.ppm")
         wrong_textures = check_textures(wrapper, exe, boot, tmp, env, frame)
         wrong_input = check_input(wrapper, exe, boot, tmp, env) or check_focus(wrapper, exe, boot, tmp, env)
+        wrong_vibration = check_vibration(wrapper, exe, boot, tmp, env)
         wrong_states = check_states(wrapper, exe, boot, tmp, env)
         wrong_read_back = check_read_back(wrapper, exe, boot, tmp, env)
         wrong_parts = check_parts(wrapper, exe, boot, tmp, env, frame)
@@ -930,6 +1004,10 @@ def main(argv=None):
         print(wrong_input, file=sys.stderr)
         return 1
     print(f"Live input test passed ({len(INPUT_RUNS)} staged runs)")
+    if wrong_vibration:
+        print(wrong_vibration, file=sys.stderr)
+        return 1
+    print("Vibration test passed")
     if wrong_states:
         print(wrong_states, file=sys.stderr)
         return 1

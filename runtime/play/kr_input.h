@@ -89,6 +89,13 @@ int kr_input_players(void);
 int kr_input_keyboard_port(void);
 int kr_input_pad_port(int pad);
 
+/* The gamepad slot that PORT's player has in hand: the one used last on that port, as of the last kr_input_ports. -1 if that
+ * was the keyboard or the mouse, or if nothing has been used yet. One that only lies there is not to shake. */
+int kr_input_pad_in_hand(int port);
+
+/* How strongly gamepads shake, as a share of what the game asks for: 0 not at all, 1 fully. */
+float kr_input_pad_vibration(void);
+
 /* Whether the bindings use the mouse at all, so the window should hold the pointer. */
 int kr_input_wants_mouse(void);
 

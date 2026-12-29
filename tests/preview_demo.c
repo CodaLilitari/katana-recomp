@@ -329,6 +329,18 @@ static int between(unsigned from, unsigned to) {
 
 static int menu_open(void) { return between(menu_from, menu_to); }
 
+/* What a game does with its controllers' motors: AFTERGLOW_SHAKES=PORT:FROM:TO:STRENGTH, several with commas */
+static unsigned shakes(kr_ctx *c, unsigned port) {
+    unsigned strongest = 0;
+    (void)c;
+    for (const char *s = getenv("AFTERGLOW_SHAKES"); s; s = strchr(s, ',') ? strchr(s, ',') + 1 : NULL) {
+        unsigned whose, from, to, strength;
+        if (sscanf(s, "%u:%u:%u:%u", &whose, &from, &to, &strength) != 4) abort();
+        if (whose == port && between(from, to) && strength > strongest) strongest = strength;
+    }
+    return strongest;
+}
+
 static int menu_event(const kr_overlay_event *ev) { (void)ev; return 1; }
 #endif
 
@@ -346,6 +358,7 @@ static void start(kr_ctx *c) {
     if (waits && sscanf(waits, "%u:%u", &waits_from, &waits_to) != 2) abort();
     const char *menu = getenv("AFTERGLOW_MENU");
     if (menu && sscanf(menu, "%u:%u", &menu_from, &menu_to) == 2) kr_overlay_register(NULL, menu_event, menu_open);
+    if (getenv("AFTERGLOW_SHAKES")) kr_overlay_register_rumble(shakes);
 #endif
     kr_write32(c, 0xFF000038u, 0x10);
 #ifdef AFTERGLOW_AGAIN

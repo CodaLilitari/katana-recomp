@@ -195,11 +195,11 @@ def kept_in(args, runner):
     return args.work / "compared" / digest_of(runner, runner.stat().st_mtime_ns)[:16]
 
 
-def name_of(env, files):
+def name_of(env, files, of_case=()):
     """a run by all that it is played with"""
     all_of_it = hashlib.sha256()
     for name, value in sorted(env.items()):
-        if name.startswith(("KR_", "PORT_CHECK")) and name != MEMORY:
+        if (name.startswith(("KR_", "PORT_CHECK")) or name in of_case) and name != MEMORY:
             all_of_it.update(f"{name}={Path(value[1:]).read_text() if value.startswith('@') else value}\0".encode())
     for name, content in sorted(files.items()):
         all_of_it.update(f"{name} {hashlib.sha256(content).hexdigest()}\0".encode())
@@ -225,7 +225,7 @@ def play(game, runner, args, case, settings, may_fail=False, units=False, keep=F
             files = change(files) if change else files
             for name, content in files.items():
                 (Path(folder) / name).write_bytes(content)
-        kept = kept_in(args, runner) / name_of(env, files) if keep else None
+        kept = kept_in(args, runner) / name_of(env, files, variables) if keep else None
         if kept and kept.is_file():
             return 0, gzip.decompress(kept.read_bytes()).decode("utf-8", "replace")
         result = subprocess.run([str(runner), str(args.boot), hex(game.base)], capture_output=True, env=env)

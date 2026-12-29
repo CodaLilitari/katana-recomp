@@ -275,6 +275,7 @@ static void test_files(void) {
         "mouse-wheel = 0.5\n", "mouse-bank = 0\n", "mouse-centre = 1.5\n", "mouse-centre = -0.1\n",
         "mouse-ease = 0\n", "mouse-ease = 1.01\n",
         "mouse-power = 0.5\n", "mouse-full = 128\n", "mouse-full = 0\n", "pad-deadzone = 0.95\n",
+        "pad-vibration = 1.01\n", "pad-vibration = -0.1\n", "pad-vibration = on\n",
         "mouse-turn = 1e99999999999999999999999999999\n",
     };
     for (size_t i = 0; i < sizeof wrong / sizeof wrong[0]; i++) {
@@ -495,7 +496,7 @@ static void test_players(void) {
     for (int pad = 0; pad < KR_INPUT_PADS; pad++) assert(kr_input_pad_port(pad) == 0);
     assert(kr_input_pad_port(-1) == -1 && kr_input_pad_port(KR_INPUT_PADS) == -1);
     char *built_in = printed();
-    assert(strstr(built_in, "\npad-deadzone = 0.150000006\nplayers = 1\nkeyboard = A\npads = auto\n"));
+    assert(strstr(built_in, "\npad-deadzone = 0.150000006\npad-vibration = 1\nplayers = 1\nkeyboard = A\npads = auto\n"));
     ports(s);
     for (int p = 0; p < KR_INPUT_PORTS; p++) assert(rest(s[p]));
 
@@ -696,6 +697,96 @@ static void test_taps(void) {
     kr_input_reset();
 }
 
+/* Which gamepad is to shake: the one that its port's player has used last, and none that only lies there. */
+static void test_hands(void) {
+    kr_input_reset();
+    assert(kr_input_pad_vibration() == 1.0f);
+    assert(kr_input_parse("pad-vibration = 0.25\n", "less") && kr_input_pad_vibration() == 0.25f);
+    assert(kr_input_parse("pad-vibration = 0\n", "none") && kr_input_pad_vibration() == 0.0f);
+    assert(kr_input_pad_in_hand(-1) == -1 && kr_input_pad_in_hand(KR_INPUT_PORTS) == -1);
+    frame();
+    for (int port = 0; port < KR_INPUT_PORTS; port++) assert(kr_input_pad_in_hand(port) == -1);
+
+    kr_input_pad_axis(1, KR_PAD_LEFT_X, 17000);              /* plugged in, and a worn stick rests far off: 0.43 of the way */
+    frame();
+    assert(kr_input_pad_in_hand(0) == -1);
+    kr_input_pad_axis(1, KR_PAD_LEFT_X, 20000);              /* 0.54 */
+    frame();
+    assert(kr_input_pad_in_hand(0) == 1 && kr_input_pad_in_hand(1) == -1);
+    kr_input_pad_axis(1, KR_PAD_LEFT_X, 0);
+    frame();
+    assert(kr_input_pad_in_hand(0) == 1);                    /* still, while nothing is pressed */
+    kr_input_key(K_LSHIFT, 1);                               /* a key that does nothing */
+    frame();
+    assert(kr_input_pad_in_hand(0) == 1);
+    kr_input_key(K_W, 1);
+    frame();
+    assert(kr_input_pad_in_hand(0) == -1);
+    kr_input_pad_button(1, KR_PAD_GUIDE, 1);                 /* W is still held: the keyboard keeps it */
+    frame();
+    assert(kr_input_pad_in_hand(0) == -1);
+    kr_input_key(K_W, 0);
+    frame();
+    assert(kr_input_pad_in_hand(0) == 1);                    /* a button bound to nothing is a hand on it, too */
+    kr_input_pad_button(0, KR_PAD_SOUTH, 1);
+    frame();
+    assert(kr_input_pad_in_hand(0) == 1);
+    kr_input_pad_button(1, KR_PAD_GUIDE, 0);
+    frame();
+    assert(kr_input_pad_in_hand(0) == 0);
+    kr_input_pad_button(0, KR_PAD_SOUTH, 0);
+    kr_input_key(K_W, 1);
+    kr_input_pad_axis(1, KR_PAD_RIGHT_TRIGGER, 32767);
+    frame();
+    assert(kr_input_pad_in_hand(0) == 1);                    /* both at once: the gamepad */
+    kr_input_key(K_W, 0);
+    kr_input_pad_removed(0);
+    assert(kr_input_pad_in_hand(0) == 1);
+    kr_input_pad_removed(1);
+    assert(kr_input_pad_in_hand(0) == -1);
+    frame();
+    assert(kr_input_pad_in_hand(0) == -1);
+    kr_input_pad_button(3, KR_PAD_SOUTH, 1);                 /* two in the same frame: the first */
+    kr_input_pad_button(4, KR_PAD_SOUTH, 1);
+    frame();
+    assert(kr_input_pad_in_hand(0) == 3);
+    kr_input_pad_removed(3);
+    kr_input_pad_removed(4);
+
+    kr_input_pad_button(2, KR_PAD_START, 1);                 /* a press shorter than a frame */
+    kr_input_pad_button(2, KR_PAD_START, 0);
+    frame();
+    assert(kr_input_pad_in_hand(0) == 2);
+    assert(kr_input_parse("mouse-steer = turn\n", "the mouse steers"));
+    kr_input_mouse_motion(40.0f, 0.0f);
+    frame();
+    assert(kr_input_pad_in_hand(0) == -1);
+    kr_input_mouse_button(1, 1);                             /* a mouse button that does nothing */
+    kr_input_pad_button(2, KR_PAD_START, 1);
+    for (int i = 0; i < 8; i++) frame();
+    assert(kr_input_pad_in_hand(0) == 2);
+    kr_input_mouse_button(1, 0);
+    kr_input_pad_button(2, KR_PAD_START, 0);
+
+    assert(kr_input_parse("players = 2\n", "two players"));  /* the keyboard is A now, and every gamepad B */
+    assert(kr_input_pad_in_hand(0) == -1 && kr_input_pad_in_hand(1) == -1);
+    kr_input_pad_button(0, KR_PAD_SOUTH, 1);
+    kr_input_key(K_W, 1);
+    frame();
+    assert(kr_input_pad_in_hand(0) == -1 && kr_input_pad_in_hand(1) == 0);
+    kr_input_pad_button(0, KR_PAD_SOUTH, 0);
+    frame();
+    assert(kr_input_pad_in_hand(1) == 0);                    /* the other player's keys change nothing here */
+    assert(kr_input_parse("pads = A B\n", "a gamepad each"));
+    kr_input_key(K_W, 0);
+    kr_input_pad_button(0, KR_PAD_SOUTH, 1);
+    kr_input_pad_button(1, KR_PAD_SOUTH, 1);
+    frame();
+    assert(kr_input_pad_in_hand(0) == 0 && kr_input_pad_in_hand(1) == 1);
+    kr_input_reset();
+    assert(kr_input_pad_in_hand(0) == -1 && kr_input_pad_in_hand(1) == -1);
+}
+
 int main(void) {
     kr_input_state first;                                    /* usable without a reset: the built-in bindings */
     kr_input_key(K_J, 1);
@@ -710,6 +801,7 @@ int main(void) {
     test_mouse_wheel_steering();
     test_players();
     test_taps();
+    test_hands();
     puts("input binding tests passed");
     return 0;
 }

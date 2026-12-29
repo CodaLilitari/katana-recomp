@@ -55,8 +55,9 @@
  * KR_MAPLE_SCRIPT (docs/maple.md) still applies and is combined with live input.
  * The bindings say how many controllers the game is given (players) and which port the
  * keyboard and each gamepad drive.
- * KR_LOG_INPUT prints each controller the game is given whenever it changes, and KR_PLAY_INPUT
- * stages key presses, mouse movement and gamepads at given frames (docs/input.md).
+ * KR_LOG_INPUT prints each controller the game is given whenever it changes, and how strongly
+ * gamepads shake. KR_PLAY_INPUT stages key presses, mouse movement and gamepads at given frames
+ * (docs/input.md).
  * KR_LOG_SOUND adds a line a second about the queue to the sound device (docs/play.md).
  * KR_TEXTURE_READ_DELAY=MS makes each background read of a pack image start MS milliseconds
  * late, for tests of a texture drawn before its image is in.
@@ -999,6 +1000,10 @@ _Static_assert(SAME(KR_PAD_LEFT_X, SDL_GAMEPAD_AXIS_LEFTX) && SAME(KR_PAD_RIGHT_
 static SDL_Gamepad *pads[KR_INPUT_PADS];
 static unsigned modal_buttons[KR_INPUT_PADS]; /* held when the overlay closed, until released */
 static int modal_stick[KR_INPUT_PADS];        /* one menu step per tilt, until centred */
+static struct {                               /* how each shakes: */
+    uint8_t asked, told;                      /* what the game wants, and what the gamepad was last told, 0 to 255, */
+    uint64_t since;                           /* and from which frame on */
+} shaking[KR_INPUT_PADS];
 static int mouse_held;                      /* the window has the pointer: its movement steers, its buttons press */
 static int log_input;
 static int players = 1;                     /* ports A onwards with a controller */
@@ -1036,6 +1041,7 @@ static void remove_pad(SDL_JoystickID id) {
             fprintf(stderr, "katana-recomp: gamepad %d removed\n", i + 1);
             SDL_CloseGamepad(pads[i]);
             pads[i] = NULL;
+            SDL_zero(shaking[i]);
             modal_buttons[i] = 0;
             modal_stick[i] = 0;
             kr_input_pad_removed(i);
@@ -1081,6 +1087,13 @@ static void staged_error(const char *what) {
  * hook at line 480 of a frame, just before that frame's poll. */
 static uint64_t virtual_frame(void) {
     return kr_cycles / KR_FRAME_CYCLES;
+}
+
+/* What reaches the device */
+static bool SDLCALL staged_shakes(void *pad, Uint16 heavy, Uint16 light) {
+    if (log_input)
+        fprintf(stderr, "katana-recomp: input: staged gamepad %d is told %04X %04X\n", (int)(intptr_t)pad, (unsigned)heavy, (unsigned)light);
+    return true;
 }
 
 static void play_staged(void) {
@@ -1132,6 +1145,8 @@ static void play_staged(void) {
             desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
             desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
             desc.name = "katana-recomp staged gamepad";
+            desc.userdata = (void *)(intptr_t)(p + 1);
+            desc.Rumble = staged_shakes;
             staged_pad[p] = SDL_AttachVirtualJoystick(&desc);
             *joystick = staged_pad[p] ? SDL_OpenJoystick(staged_pad[p]) : NULL;
             /* Triggers rest at the bottom of their axis, as a real pad's do. */
@@ -1158,6 +1173,48 @@ static void play_staged(void) {
             ok = SDL_PushEvent(&e);
         }
         if (!ok) staged_error(what);
+    }
+}
+
+/* ---- vibration: what the game does with its controllers' motors, for the gamepads in the players' hands ---- */
+
+enum {
+    SHAKES_MS = 250,                          /* what one word from here lasts: it ends by itself if the game stands still */
+    /* A game often asks for a single frame, 17 ms, and a weight on a motor takes longer to get going: a click of a small one
+     * took 50 ms (Texas Instruments, SLOA194). So whatever is asked for lasts for so many frames at least, unless something
+     * stronger comes. */
+    SHAKES_FRAMES = 5
+};
+static unsigned (*strength_of)(kr_ctx *c, unsigned port);
+
+void kr_overlay_register_rumble(unsigned (*strength)(kr_ctx *c, unsigned port)) { strength_of = strength; }
+
+/* Once for each frame that is shown. Most gamepads have a heavy motor and a light one. The heavy one does it, from a fifth of
+ * its strength on, as less hardly turns it (a guess: no gamepad has been measured), and in the upper half the light one joins
+ * in. SDL passes on only what changes. */
+static void shake_pads(kr_ctx *c) {
+    unsigned wanted[KR_INPUT_PADS] = {0};
+    float share = kr_input_pad_vibration();
+    for (int port = 0; strength_of && share > 0.0f && port < players; port++) {
+        int pad = kr_input_pad_in_hand(port);
+        if (pad < 0 || !pads[pad]) continue;
+        unsigned strength = strength_of(c, net ? kr_net_port(net) : (unsigned)port);   /* online there is one player here */
+        wanted[pad] = strength < 255u ? strength : 255u;
+    }
+    for (int i = 0; i < KR_INPUT_PADS; i++) {
+        unsigned now = wanted[i], was = shaking[i].told;
+        if (!pads[i] || (!now && !was)) continue;
+        if (now > was || (now == was && now > shaking[i].asked)) shaking[i].since = frame;      /* a new one */
+        else if (frame - shaking[i].since < SHAKES_FRAMES) now = was;
+        else if (now < was) shaking[i].since = frame;
+        shaking[i].asked = (uint8_t)wanted[i];
+        shaking[i].told = (uint8_t)now;
+        Uint16 heavy = (Uint16)(share * (float)(now ? 13107u + now * 52428u / 255u : 0u));
+        Uint16 light = (Uint16)(share * (float)(now > 127u ? (2u * now - 255u) * 257u : 0u));
+        if (log_input && now != was)
+            fprintf(stderr, "katana-recomp: input: frame %llu gamepad %d shakes %04X %04X\n",
+                    (unsigned long long)virtual_frame(), i + 1, (unsigned)heavy, (unsigned)light);
+        SDL_RumbleGamepad(pads[i], heavy, light, now ? SHAKES_MS : 0);
     }
 }
 
@@ -2065,7 +2122,6 @@ static void wait_for(uint64_t ns) {
 }
 
 static void on_vblank(kr_ctx *c) {
-    (void)c;
     frame++;
     tentative[frame % USED].safe_point = 0;     /* not yet */
     if (again && frame > head) caught_up();     /* with no safe point at head to say so */
@@ -2133,6 +2189,7 @@ static void on_vblank(kr_ctx *c) {
      * what the player does in that time still counts. */
     if (!agent_stdio && !net) read_input();
     if (input_at) input_age_ns += SDL_GetTicksNS() - input_at;
+    shake_pads(c);
 
     second_frames++;
     if (now - second_start >= UINT64_C(1000000000)) {

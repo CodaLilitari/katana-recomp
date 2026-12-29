@@ -81,6 +81,11 @@ uint64_t kr_overlay_code_identity(void);
 void kr_overlay_register_net_features(uint64_t revision, uint8_t (*probe)(void));
 uint8_t kr_overlay_net_features(void);
 
+/* Register at startup what the game does with the motors in its controllers: how strongly the one of the controller in
+ * PORT, 0 to 3, runs now, 0 to 255. The window asks once for each frame it shows, and has the gamepad shake that this
+ * port's player has in hand. The game must not go another way for being asked, or online play would end. */
+void kr_overlay_register_rumble(unsigned (*strength)(struct kr_ctx *c, unsigned port));
+
 /* Register game overlay callbacks (drawn after kr_gl_render into the internal FBO). */
 void kr_overlay_register(void (*on_draw)(void),
                          int (*on_event)(const kr_overlay_event *ev),

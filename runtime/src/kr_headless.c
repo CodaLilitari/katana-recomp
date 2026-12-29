@@ -874,6 +874,7 @@ void kr_overlay_register_net_features(uint64_t revision, uint8_t (*probe)(void))
     (void)probe;
 }
 uint8_t kr_overlay_net_features(void) { return 0; }
+void kr_overlay_register_rumble(unsigned (*strength)(kr_ctx *c, unsigned port)) { (void)strength; }
 void kr_overlay_register(void (*on_draw)(void),
                          int (*on_event)(const kr_overlay_event *ev),
                          int (*is_modal)(void)) {
