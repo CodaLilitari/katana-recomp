@@ -10,6 +10,11 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
+**On Macs, and on GitHub's computers (Red, 29 December).** OpenDemolition [builds and tests on GitHub](https://github.com/CodaLilitari/OpenDemolition/blob/main/.github/workflows/build.yml) with every push, and this branch with it: the Python suite, the C suites and the window test on Ubuntu 22.04 and 26.04 and on macOS, the first two on Windows. What that brought here:
+
+- **0/0 has a sign on x86 and none on ARM**, and Demolition keeps such numbers. Fingerprints [take them for the same now](state.md#fingerprints) (`signless` in [`kr_state.c`](../runtime/src/kr_state.c), cac0236). Before, a match between a PC and an Apple chip would have ended as out of step although both played the same. **`main` and `coda/scene-renderer` do not have this yet.** A game on them that has a download for Apple chips needs it.
+- **The window test runs on a Mac.** A driver there can be one step in 255 off from one run to the next, so `near` in [`test_play.py`](../tools/test_play.py) allows that much, on macOS only. And the pace test looks at whether a machine is quick enough for 60 frames a second before it expects a picture to wait for an even beat.
+
 **This is the branch `native`: services for a game's libraries in C (Red, 23 December).** `main` can replace a game's own code. Here a port can replace the libraries as well ([port.md](port.md#the-libraries)), and OpenDemolition's branch of the same name does, all 179 routines of them. Paused at Andrei's word on 23 December, in the evening.
 
 - **New services:** voices ([`kr_voice.h`](../runtime/include/kr/kr_voice.h)), films ([films.md](films.md)), pictures ([`kr_picture.h`](../runtime/include/kr/kr_picture.h)), and the console itself, which tells native code of each blank and each finished picture without an interrupt ([`kr_console.h`](../runtime/include/kr/kr_console.h)). What each promises is in its header.

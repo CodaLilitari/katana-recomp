@@ -46,6 +46,8 @@ Memory units are outside the console, as a real one is: a save state leaves what
 
 A snapshot is `KRSTATE1`, a version, the number of parts, then the context (`cpu`) and every part in the order of their names, each with its name, flags and size. The order does not depend on the order modules registered in. `kr_state_load` checks every part first (name, size, and for a part with code whether it can take what it is given) and changes nothing unless all of them fit; it also refuses a snapshot with no `c->resume`, which cannot be of a safe point. A snapshot of a game is about 27 MB, nearly all of it main and video RAM.
 
+### Fingerprints
+
 `kr_state_hash(c, KR_STATE_GAME)` is a 64-bit fingerprint of the context and the GAME parts, in four interleaved multiply-and-shift lanes so that hashing 26 MB a frame costs a few milliseconds. Words are read in the host's order, which is little-endian on every host this runs on.
 
 **One thing is not the same on every host, and does not count.** 0/0, and whatever else has no result, is `FFC00000` on x86 and `7FC00000` on ARM: a number that is none, with a sign and without. A game that keeps one in memory would seem to go another way on an Apple chip than on a PC, and an online match between them would end. No arithmetic tells the two apart, so in a fingerprint they are the same. That costs a millisecond or two.
@@ -129,5 +131,5 @@ A part that keeps itself is told of every checkpoint that goes, by whichever way
 
 ## Not yet
 
-- **Other hosts.** On Demolition a play build on Linux (GCC, Mesa's software renderer) and on Windows (MinGW, an NVIDIA card) gave the same fingerprints at every frame from power-on, and the same state file byte for byte, once a frame read back was drawn on the CPU instead of taken from the GPU (OpenDemolition's [state.md](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/state.md#linux-and-windows)). Not yet compared: macOS, ARM, Clang builds of the play program, and a whole match with four players.
+- **Other hosts.** On Demolition a play build on Linux (GCC, Mesa's software renderer) and on Windows (MinGW, an NVIDIA card) gave the same fingerprints at every frame from power-on, and the same state file byte for byte, once a frame read back was drawn on the CPU instead of taken from the GPU (OpenDemolition's [state.md](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/state.md#linux-and-windows)). On 29 December the headless player that Clang had built for ARM64 did so as well, under QEMU, once [0/0 counted as the same](#fingerprints) ([its runs](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/native.md#the-processor-of-an-apple-chip)). Not yet compared: a real Mac or phone, and a whole match with four players.
 - **Cost.** A snapshot copies some 29 MB, a rewind checkpoint about 700 KB a frame on Demolition, nearly all of it main RAM.
