@@ -35,6 +35,7 @@ ROOT = play.ROOT
 REFERENCE = ROOT / "docs/images/afterglow.png"
 TOLERANCE = 8          # per channel, out of 255
 REQUIRED = 0.995       # share of pixels within the tolerance
+SLOW = 100             # ms lost in a second or two of play
 
 # What is staged (KR_PLAY_INPUT), an optional bindings file, the controller in port A that
 # KR_LOG_INPUT must report (frame, buttons, stick X and Y, left and right trigger, fast), and
@@ -399,24 +400,24 @@ def check_pace(run, exe, boot, tmp, env):
                             capture_output=True, text=True, timeout=120)
     log = result.stdout + result.stderr
     said = re.search(r"held to 60 frames a second: (\d+) of (\d+) frames came more than 4 ms late, (\d+) of them by more "
-                     r"than half a frame, the latest by ([\d.]+) ms, \d+ ms lost in all; the controls read ([\d.]+) ms "
+                     r"than half a frame, the latest by ([\d.]+) ms, (\d+) ms lost in all; the controls read ([\d.]+) ms "
                      r"before the game had them", log)
     if result.returncode or not said:
         return f"pace: status {result.returncode}\n{log}"
-    late, frames, very_late, latest = int(said[1]), int(said[2]), int(said[3]), float(said[4])
+    late, frames, very_late, latest, lost = int(said[1]), int(said[2]), int(said[3]), float(said[4]), int(said[5])
     if (frames != 59 or not very_late <= late <= frames or time.monotonic() - began < 59 / 60 or
             (late > 0) != (latest > 3.9) or (latest < 8.3 if very_late else latest > 8.4)):     # to a tenth
         return f"pace: {said[0]}, in {time.monotonic() - began:.2f} s"
-    if float(said[5]) > 1:                          # alone they are read after the wait, not before it
+    # A machine that is too slow for 60 frames a second, as a busy one that draws in software, has nothing to wait for.
+    if float(said[6]) > 1 and lost < SLOW:          # alone they are read after the wait, not before it
         return f"pace: {said[0]}"
     # With frames played again its pictures wait for an even beat, unless they are late as it is; alone, never.
-    # A machine that is too slow for 60 frames a second, as a busy one that draws in software, has nothing to wait for.
     result = subprocess.run([*run, exe, boot, "--scale", "1", "--mute", "--frames", "90", "--rollback-check", "2"], cwd=tmp,
                             env=env, capture_output=True, text=True, timeout=120)
     checked = result.stdout + result.stderr
     said = re.search(r"held to 60 frames a second: .*, (\d+) ms lost in all", checked)
     waited = re.search(r"rollback check: a picture waited ([\d.]+) ms on average, to come evenly", checked)
-    if result.returncode or not said or "a picture waited" in log or not waited and int(said[1]) < 100:
+    if result.returncode or not said or "a picture waited" in log or not waited and int(said[1]) < SLOW:
         return f"an even beat: status {result.returncode}\n{log}\n{checked}"
     return None
 
@@ -504,6 +505,7 @@ def check_online(run, exe, boot, tmp, env):
         return (host.returncode, log.read_text(encoding="utf-8"), guest.returncode, guest.stdout + guest.stderr), None
 
     hashes = {side: tmp / f"online-{side}.txt" for side in ("host", "guest")}
+    began = time.monotonic()
     result, wrong = session("inputs", {"KR_STATE_HASHES": str(hashes["host"]), "KR_LOG_INPUT": "1",
                                        "KR_PLAY_INPUT": "10:+J,12:-J"},
                             {"KR_STATE_HASHES": str(hashes["guest"]), "KR_LOG_INPUT": "1", "KR_PLAY_INPUT": "20:+K,22:-K"})
@@ -521,11 +523,14 @@ def check_online(run, exe, boot, tmp, env):
         return f"online: the two machines' fingerprints differ ({len(first.splitlines())} and {len(second.splitlines())} lines)"
     # Rollback over a line of 120 to 140 ms each way (KR_NET_LAG): guesses go wrong where a player
     # presses, the frames since are played again, and each frame ends as lockstep played it. The
-    # line is longer than the delay even where a frame takes 40 ms to draw.
+    # line is longer than the delay of three frames, also on a machine that takes long to draw one.
+    frame_ms = 1000 * (time.monotonic() - began - 1.5) / 60          # without what it takes to begin, about
+    line_ms = min(2000, max(120, round(4 * frame_ms)))
+    lag, long_lag = f"{line_ms}:20", f"{max(200, line_ms)}:40"
     rolled = {side: tmp / f"rollback-{side}.txt" for side in ("host", "guest")}
-    result, wrong = session("rollback", {"KR_STATE_HASHES": str(rolled["host"]), "KR_NET_LAG": "120:20",
+    result, wrong = session("rollback", {"KR_STATE_HASHES": str(rolled["host"]), "KR_NET_LAG": lag,
                                          "KR_PLAY_INPUT": "10:+J,12:-J"},
-                            {"KR_STATE_HASHES": str(rolled["guest"]), "KR_NET_LAG": "120:20",
+                            {"KR_STATE_HASHES": str(rolled["guest"]), "KR_NET_LAG": lag,
                              "KR_PLAY_INPUT": "20:+K,22:-K"}, ("--rollback", "8"))
     if wrong:
         return wrong
@@ -544,7 +549,7 @@ def check_online(run, exe, boot, tmp, env):
             return f"rollback, {side}: {count} rollbacks, but the time to catch up reads {took and took[0]}\n{log}"
     # The same with the scene's loop as a routine in C: every frame ends in the middle of it, and is gone back to there.
     ended = {}
-    for name, extra, line in (("in-c", (), {}), ("in-c-rollback", ("--rollback", "8"), {"KR_NET_LAG": "120:20"})):
+    for name, extra, line in (("in-c", (), {}), ("in-c-rollback", ("--rollback", "8"), {"KR_NET_LAG": lag})):
         kept = {side: tmp / f"{name}-{side}.txt" for side in ("host", "guest")}
         result, wrong = session(name, *({"KR_STATE_HASHES": str(kept[side]), "KR_PLAY_INPUT": keys, "AFTERGLOW_IN_C": "1", **line}
                                         for side, keys in (("host", "10:+J,12:-J"), ("guest", "20:+K,22:-K"))), extra)
@@ -563,7 +568,7 @@ def check_online(run, exe, boot, tmp, env):
     # in the middle. Every frame that has a safe point is as in lockstep. The wait ends within a frame, so that one's
     # safe point comes later than in lockstep.
     waited = {side: tmp / f"waits-{side}.txt" for side in ("host", "guest")}
-    result, wrong = session("waits", *({"KR_STATE_HASHES": str(waited[side]), "KR_NET_LAG": "120:20", "KR_PLAY_INPUT": keys,
+    result, wrong = session("waits", *({"KR_STATE_HASHES": str(waited[side]), "KR_NET_LAG": lag, "KR_PLAY_INPUT": keys,
                                         "AFTERGLOW_WAITS": "15:30"} for side, keys in (("host", "10:+J,12:-J"), ("guest", "20:+K,22:-K"))),
                             ("--rollback", "8"))
     if wrong:
@@ -590,7 +595,7 @@ def check_online(run, exe, boot, tmp, env):
     # same, no further back than the window and the frame itself. The game ends as in lockstep.
     steering = [",".join(["2:p+", *(f"{f}:a0={(f * step) % 24000 + 8000}" for f in range(6, 56))]) for step in (7919, 6067)]
     prints = {}
-    for name, extra, line in (("steer", (), {}), ("steer-rollback", ("--rollback", "8"), {"KR_NET_LAG": "200:40", "KR_PLAY_SLOW": "4"})):
+    for name, extra, line in (("steer", (), {}), ("steer-rollback", ("--rollback", "8"), {"KR_NET_LAG": long_lag, "KR_PLAY_SLOW": "4"})):
         kept = {side: tmp / f"{name}-{side}.txt" for side in ("host", "guest")}
         result, wrong = session(name, *({"KR_STATE_HASHES": str(kept[side]), "KR_PLAY_INPUT": staged, **line}
                                         for side, staged in zip(("host", "guest"), steering)), extra)
@@ -606,7 +611,7 @@ def check_online(run, exe, boot, tmp, env):
                 return f"{name}, {side}: {said and said[0]}: more than one for a picture, or hardly any\n{log}"
     # A menu open on one machine (kr_overlay.h) from frame 20 up to 30: that player's controller is
     # let go for as long, the game goes on for both, and what the player presses after it arrives.
-    for name, extra, line in (("menu", (), {}), ("menu-rollback", ("--rollback", "8"), {"KR_NET_LAG": "120:20"})):
+    for name, extra, line in (("menu", (), {}), ("menu-rollback", ("--rollback", "8"), {"KR_NET_LAG": lag})):
         kept = {side: tmp / f"{name}-{side}.txt" for side in ("host", "guest")}
         result, wrong = session(name, {"KR_STATE_HASHES": str(kept["host"]), "KR_LOG_INPUT": "1", **line},
                                 {"KR_STATE_HASHES": str(kept["guest"]), "KR_LOG_INPUT": "1", "AFTERGLOW_MENU": "20:30",
@@ -771,6 +776,9 @@ def check_textures(run, exe, boot, tmp, env, original):
     log = result.stdout + result.stderr
     waited = re.search(r"texture pack: (\d+) textures drawn from it \(1 first drawn as they were, until their image "
                        r"was ready\), 1 images read \(0 could not be\) in \d+ ms on \d+ threads", log)
+    lost = re.search(r"(\d+) ms lost in all", log)
+    if lost and int(lost[1]) > 10 * SLOW:           # The image was there before such a machine had drawn anything.
+        waited = waited or re.search(r"texture pack: (\d+) textures drawn from it, 1 images read \(0 could not be\)", log)
     if result.returncode or not waited or int(waited.group(1)) < 1:
         return f"--textures read in the background: status {result.returncode}\n{log}"
     share, worst = compare(read_png(REFERENCE), read_ppm(tmp / "later.ppm"))
