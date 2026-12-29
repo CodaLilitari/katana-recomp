@@ -309,16 +309,25 @@ static uint64_t lane(uint64_t h, uint64_t w) {
     return h ^ (h >> 29);
 }
 
+/* 0/0 is FFC00000 on x86 and 7FC00000 on ARM: a number that is none, with a sign and without.
+ * No arithmetic tells the two apart, so they count as the same: w without the sign, in each
+ * half that is one of them. */
+static uint64_t signless(uint64_t w) {
+    const uint64_t rest = UINT64_C(0x7FFFFFFF7FFFFFFF);
+    uint64_t others = ((w & rest) ^ UINT64_C(0x7FC000007FC00000)) + rest;  /* the top bit of a half that is none */
+    return w & (others | rest);
+}
+
 static uint64_t mix(uint64_t h, const uint8_t *p, size_t n) {
     uint64_t a = h, b = h ^ UINT64_C(0x243F6A8885A308D3), c = h ^ UINT64_C(0x13198A2E03707344),
              d = h ^ UINT64_C(0xA4093822299F31D0);
     while (n >= 32u) {
         uint64_t w[4];
         memcpy(w, p, 32);
-        a = lane(a, w[0]);
-        b = lane(b, w[1]);
-        c = lane(c, w[2]);
-        d = lane(d, w[3]);
+        a = lane(a, signless(w[0]));
+        b = lane(b, signless(w[1]));
+        c = lane(c, signless(w[2]));
+        d = lane(d, signless(w[3]));
         p += 32;
         n -= 32;
     }
@@ -326,9 +335,14 @@ static uint64_t mix(uint64_t h, const uint8_t *p, size_t n) {
     while (n >= 8u) {
         uint64_t w;
         memcpy(&w, p, 8);
-        h = lane(h, w);
+        h = lane(h, signless(w));
         p += 8;
         n -= 8;
+    }
+    if (n >= 4u) {
+        h = lane(h, signless(get32(p)));
+        p += 4;
+        n -= 4;
     }
     while (n--) h = lane(h, *p++);
     return h;

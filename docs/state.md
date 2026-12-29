@@ -48,6 +48,8 @@ A snapshot is `KRSTATE1`, a version, the number of parts, then the context (`cpu
 
 `kr_state_hash(c, KR_STATE_GAME)` is a 64-bit fingerprint of the context and the GAME parts, in four interleaved multiply-and-shift lanes so that hashing 26 MB a frame costs a few milliseconds. Words are read in the host's order, which is little-endian on every host this runs on.
 
+**One thing is not the same on every host, and does not count.** 0/0, and whatever else has no result, is `FFC00000` on x86 and `7FC00000` on ARM: a number that is none, with a sign and without. A game that keeps one in memory would seem to go another way on an Apple chip than on a PC, and an online match between them would end. No arithmetic tells the two apart, so in a fingerprint they are the same. That costs a millisecond or two.
+
 ### What a routine may read
 
 `kr_state_hash_live` takes the same fingerprint as a routine is entered, without what no routine can read then: the registers it need not keep, what the last interrupt left in its own, and 32 KB of stack below the stack pointer. Two builds that compute the same with other code in between, such as a [port](port.md) and the recompiled game, agree on it. Other parts of main memory can be left out by offset.

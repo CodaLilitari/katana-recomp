@@ -292,6 +292,27 @@ static void test_parts(kr_ctx *c) {
     c->r[7] = 77;
     CHECK(kr_state_hash(c, KR_STATE_GAME) == game);
 
+    /* 0/0 has a sign on x86 and none on ARM. That is no difference, in either half of a word, nor in one that a part
+     * has left over at its end. Every other bit is one, and so is the sign of any other number. */
+    uint32_t *const places[] = {(uint32_t *)(void *)(kr_ram + 0x3000), (uint32_t *)(void *)(kr_ram + 0x3004), &list[2]};
+    static const uint32_t others[] = {0x7FC00001u, 0xFFC00001u, 0x7F800000u, 0xFF800000u, 0x7F400000u, 0xFFFFFFFFu, 0x80000000u, 0};
+    for (unsigned i = 0; i < sizeof places / sizeof places[0]; i++) {
+        uint32_t before = *places[i];
+        *places[i] = 0xFFC00000u;
+        uint64_t with_sign = kr_state_hash(c, KR_STATE_GAME);
+        *places[i] = 0x7FC00000u;
+        CHECK(kr_state_hash(c, KR_STATE_GAME) == with_sign && with_sign != game);
+        for (unsigned k = 0; k < sizeof others / sizeof others[0]; k++) {
+            *places[i] = others[k];
+            uint64_t one = kr_state_hash(c, KR_STATE_GAME);
+            CHECK(one != with_sign && (others[k] == before) == (one == game));
+            *places[i] = others[k] ^ 0x80000000u;
+            CHECK(kr_state_hash(c, KR_STATE_GAME) != one);
+        }
+        *places[i] = before;
+    }
+    CHECK(kr_state_hash(c, KR_STATE_GAME) == game);
+
     /* As it enters a routine the game can no longer read what the last one left in the registers it need not
      * keep, nor what is below the stack pointer. Anything else still counts, and so does the first word above. */
     kr_state_range without[2] = {{0x2000, 0x2010}, {0x1800, 0x1900}};
