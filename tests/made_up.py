@@ -1,8 +1,8 @@
 """An SH-4 executable of made-up functions, for comparing two ways of translating one (check_translator in tools/test_runtime.py).
 
-Each function is a random sequence of all the instructions there are but rte, sleep, trapa and the two that load SR, which need
-a system around them. Between them are branches, loops, calls and tables as compilers write them. It always ends, and what it
-loads and stores is in memory that the test has set up.
+Each function is a random sequence of all the instructions there are but rte, sleep and trapa, which need a system around them.
+Between them are branches, loops, calls and tables as compilers write them. It always ends, and what it loads and stores is in
+memory that the test has set up.
 
 SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
 """
@@ -19,10 +19,10 @@ ENTRY = {e.template: e for e in ENTRIES}
 LOOP, CALL = 14, 13                                     # registers with a use of their own, besides r15
 
 # Not chosen like the others: branches, what needs a system around it, and what has a literal.
-LEFT_OUT = {"trapa #{i8u:#x}", "sleep", "ldc r{m},sr", "ldc.l @r{m}+,sr", "mov.w @({lit:#x}),r{n}", "mov.l @({lit:#x}),r{n}",
-            "mova @({lit:#x}),r0"}
+LEFT_OUT = {"trapa #{i8u:#x}", "sleep", "mov.w @({lit:#x}),r{n}", "mov.l @({lit:#x}),r{n}", "mova @({lit:#x}),r0"}
 TO_PR = {"lds r{m},pr", "lds.l @r{m}+,pr"}
 TO_MODE = {"lds r{m},fpscr", "lds.l @r{m}+,fpscr"}
+NOT_IN_A_SLOT = {e.template for e in ENTRIES if "nodelay" in e.flags}
 PLAIN = [e for e in ENTRIES if not e.flags & {"branch"} and e.template not in LEFT_OUT]
 
 
@@ -115,6 +115,17 @@ class Function:
                 first.append((0, lambda: words("mov #{i8s},r{n}", n=0, imm=rnd.randrange(16) * 8)))
         if t == "ldc r{m},gbr":
             first.append((m, 0x8C000000 + WORK + 0x1000))
+        elif t in ("ldc r{m},sr", "ldc.l @r{m}+,sr"):   # any flags and either bank of registers, but no interrupts
+            value = 0x500000F0 | rnd.randrange(2) << 29 | rnd.randrange(4) << 8 | rnd.randrange(4)
+            if t == "ldc r{m},sr":
+                first.append((m, value))
+            else:
+                other = m % 12 + 1
+                first += [(other, value), (0, lambda: words("mov.l r{m},@r{n}", n=m, m=other))]
+        elif t == "cmp/str r{m},r{n}" and n != m and rnd.randrange(2):      # one byte the same, or all but one
+            first.append((0, lambda: words("extu.b r{m},r{n}", n=n, m=m)))
+            if rnd.randrange(2):
+                first += [(0, lambda: words("mov r{m},r{n}", n=n, m=m)), (0, lambda: words("add #{i8s},r{n}", n=n, imm=1))]
         elif t == "lds r{m},fpscr":
             first.append((m, 0x00040000 | rnd.choice((0, 0x80000, 0x100000, 0x180000, 0x200000)) | rnd.randrange(2)))
         return first, encode(e, n=n, m=m, b=b, imm=imm, disp=disp), t
@@ -146,7 +157,7 @@ class Function:
         """With something in its slot if it has one"""
         has_slot = "delay" in ENTRY[template].flags
         first, word, t = self.plain() if has_slot else ([], None, None)
-        while t in ("ldc.l @r{m}+,gbr", *TO_PR, *TO_MODE) or t and reg and any(r == reg for r, _ in first):
+        while t in ("ldc.l @r{m}+,gbr", *TO_PR, *TO_MODE, *NOT_IN_A_SLOT) or t and reg and any(r == reg for r, _ in first):
             first, word, t = self.plain()
         self.ready(first)
         self.literals.append((len(self.code), label, None)) if label is not None else None
@@ -412,3 +423,53 @@ def executable(seed, count):
         code = f.settled()
         head += code + b"\t\0" * ((room - len(code)) // 2)
     return head + body, entries
+
+
+def scattered(seed):
+    """(bytes, address): a small program of functions that often nothing calls, with padding, numbers and pointers in between. Only
+    their looks tell where they are, so this is for comparing how they are found, not for running."""
+    rnd = random.Random(seed)
+    base = rnd.choice((BASE, 0x0C010000, 0x10000))
+    code, starts, pointers = [], [], []
+    begin = (words("sts.l pr,@-r{n}", n=15), words("mov.l r{m},@-r{n}", n=15, m=8), words("add #{i8s},r{n}", n=15, imm=0xF8))
+    for number in range(rnd.randrange(2, 12)):
+        what = rnd.randrange(8) if number else 0
+        if what < 4:                                    # a function, or something like it
+            starts.append(len(code))
+            code += rnd.sample(begin, rnd.choice((0, 0, 1, 1, 2)))
+            for _ in range(rnd.choice((0, 1, 3, 9, 11, 13))):
+                e = rnd.choice(PLAIN)
+                code.append(encode(e, n=rnd.randrange(15), m=rnd.randrange(15), imm=rnd.randrange(256), disp=rnd.randrange(16)))
+            if rnd.randrange(6) == 0:                   # exception handlers are at three places behind this address
+                far = rnd.choice((0x100, 0x400, 0x600))
+                pointers.append((len(code), None, base + 2 * rnd.choice(starts) - far))
+                code += [words("mov.l @({lit:#x}),r{n}", n=0), words("ldc r{m},vbr", m=0)]
+            if rnd.randrange(3) == 0 and starts:
+                pointers.append((len(code), rnd.choice(("bsr {target:#x}", "bra {target:#x}")), None))
+                code += [0, 9]
+            code += rnd.choice(((0x000B, 9), (0x000B, 9), (0x002B, 9), (0x412B, 9), (0x0123, 9), (0x000B, 0x7004), ()))
+        elif what == 4:
+            code += [rnd.choice((0, 9))] * rnd.randrange(1, 5)
+        elif what == 5:
+            code += [rnd.randrange(0x10000) for _ in range(rnd.randrange(1, 6))]
+        else:                                           # pointers to what may be the beginning of a function
+            code += [0] * (len(code) & 1)
+            for _ in range(rnd.randrange(1, 4)):
+                pointers.append((len(code), "a word", rnd.choice((0, 0, 0, 0x20000000, 1, 2))))
+                code += [0, 0]
+    if rnd.randrange(8) == 0:
+        code += [9] * rnd.choice((0x90, 0x210))
+    pool = []
+    code += [0] * (len(code) & 1)
+    for place, what, more in pointers:
+        if what is None:                                # a literal behind everything
+            at, pc = 2 * (len(code) + len(pool)), 2 * place
+            far = (at - (pc & ~3) - 4) // 4
+            code[place] |= far if 0 <= far < 256 else 0
+            pool += [more & 0xFFFF, more >> 16 & 0xFFFF]
+        elif what == "a word":
+            to = base + 2 * rnd.choice(starts) + more
+            code[place:place + 2] = [to & 0xFFFF, to >> 16 & 0xFFFF]
+        else:
+            code[place] = words(what) | (rnd.choice(starts) - place - 2) & 0xFFF
+    return struct.pack(f"<{len(code) + len(pool)}H", *code, *pool), base

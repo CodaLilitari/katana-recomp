@@ -4,7 +4,7 @@
 
 #include "kr/kr.h"
 
-/* Does what the instruction `word` at pc does. Not for branches, sleep, trapa and pref. */
+/* Does what the instruction `word` at pc does, if it is one of those that the translator leaves to this. */
 void kr_step(kr_ctx *c, uint32_t word, uint32_t pc);
 
 #endif

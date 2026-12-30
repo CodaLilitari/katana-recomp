@@ -5,9 +5,9 @@
  *
  * ENTRIES is a file with their addresses, FIRST the lowest of them, and OTHER the one that native_other stands for.
  *
- *     translate_run EXECUTABLE BASE
+ *     translate_run EXECUTABLES
  *
- * says which functions the translator finds in one.
+ * says which functions the translator finds in each of them. The file has the address of one, its size and its bytes, and so on.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
@@ -73,10 +73,14 @@ void native_other(kr_ctx *c) {
 
 static kr_ctx context;
 static void prepare(uint64_t number) {
+    static const uint32_t limits[] = {0, 1, 0xFFFFFFFFu, 0x80000000u, 0x7FFFFFFFu, 0x8000u, 0xFFFF7FFFu, 0xFFFFFFE0u};
     kr_ctx *c = &context;
     seed = number;
     memset(c, 0, sizeof *c);
-    for (int i = 0; i < 16; i++) c->r[i] = any() % 8u ? any() : any() % 64u;
+    for (int i = 0; i < 16; i++) {
+        uint32_t v = any();
+        c->r[i] = v % 8u == 0 ? limits[any() % 8u] : v % 8u == 1 ? any() % 64u : any();
+    }
     for (int i = 0; i < 8; i++) c->rbank[i] = any();
     c->r[14] = 1u + any() % 5u;                         /* It counts in loops. */
     c->r[15] = 0x8D000000u - 0x100u;
@@ -136,10 +140,10 @@ static void tell(uint32_t entry, long time, uint64_t before) {
 
 #ifdef KR_TRANSLATES
 /* The functions of an executable, as tools/test_runtime.py has them from recomp/sh4/analysis.py */
-static int tell_functions(FILE *f, uint32_t base) {
-    static uint8_t data[1u << 20];
+static int tell_functions(const uint8_t *data, uint32_t bytes, uint32_t base) {
     kr_sh4_program p;
-    if (!kr_sh4_discover(&p, data, (uint32_t)fread(data, 1, sizeof data, f), base)) return 1;
+    if (!kr_sh4_discover(&p, data, bytes, base)) return 0;
+    printf("executable at %x\n", base);
     for (uint32_t i = 0; i < p.function_count; i++) {
         const kr_sh4_function *g = &p.functions[i];
         printf("%08x", g->entry);
@@ -155,6 +159,15 @@ static int tell_functions(FILE *f, uint32_t base) {
     for (uint32_t i = 0; i < p.bytes; i++)
         if (p.written[i]) printf("written %x\n", base + i);
     kr_sh4_forget(&p);
+    return 1;
+}
+static int tell_all(FILE *f) {
+    uint32_t head[2];
+    while (fread(head, sizeof head, 1, f) == 1) {
+        uint8_t *data = malloc(head[1]);                /* as large as it is, so that a tool can see what is read beside it */
+        if (!data || fread(data, 1, head[1], f) != head[1] || !tell_functions(data, head[1], head[0])) return 1;
+        free(data);
+    }
     return 0;
 }
 #endif
@@ -163,7 +176,7 @@ int main(int argc, char **argv) {
     FILE *f = argc > 1 ? fopen(argv[1], "rb") : NULL;
     if (!f) return 2;
 #ifdef KR_TRANSLATES
-    if (argc == 3) return tell_functions(f, (uint32_t)strtoul(argv[2], NULL, 16));
+    if (argc == 2) return tell_all(f);
 #endif
     if (argc != 7) return 2;
     others = (uint32_t)strtoul(argv[6], NULL, 16);

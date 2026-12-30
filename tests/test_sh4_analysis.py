@@ -52,6 +52,48 @@ class RegisterRelativeCalls(unittest.TestCase):
         self.assertEqual(fn.unresolved, [(0x1004, "bsrf")])
         self.assertEqual(entries, {0x1000})
 
+    def call_of(self, *steps):
+        """What `jsr` calls: r1 and r2 are loaded with literals, and then something is made of them. The function is at +0x40."""
+        code, literals = [], []
+        for step in steps:
+            if isinstance(step, tuple):                                 # (register, long literal)
+                literals.append(step[1])
+                step = 0xD000 | step[0] << 8 | (0x20 + 4 * (len(literals) - 1) - (2 * len(code) & ~3) - 4) // 4
+            code.append(step)
+        code += [9, 0x000B, 9]                                          # the slot, rts, nop
+        self.assertLessEqual(len(code), 16)
+        words = struct.unpack(f"<{2 * len(literals)}H", struct.pack(f"<{len(literals)}I", *literals))
+        ops = [*code, *[0] * (16 - len(code)), *words, *[0] * (16 - len(words)), 0x000B, 9]
+        return self.trace(ops)
+
+    def test_a_called_address_may_be_computed(self):
+        jsr_r1, jsr_r2, jsr_r3, jsr_r0 = 0x410B, 0x420B, 0x430B, 0x400B
+        for name, steps in {
+            "or": [(1, 0x1000), (2, 0x40), 0x212B, jsr_r1],
+            "and": [(1, 0x1077), (2, 0xFFFFFFC8), 0x2129, jsr_r1],
+            "xor": [(1, 0x1155), (2, 0x115), 0x212A, jsr_r1],
+            "add": [(1, 0xFFFFF000), (2, 0x2040), 0x312C, jsr_r1],
+            "add #": [(1, 0x1080), 0x71C0, jsr_r1],
+            "mov": [(1, 0x1040), 0x6313, jsr_r3],
+            "or #": [(0, 0x1000), 0xCB40, jsr_r0],
+            "xor #": [(0, 0x10C0), 0xCA80, jsr_r0],
+            "and #": [0xE07C, 0xC943, (2, 0x1000), 0x320C, jsr_r2],
+            "mova": [0xC70F, jsr_r0],
+        }.items():
+            with self.subTest(name=name):
+                fn, entries = self.call_of(*steps)
+                self.assertEqual((fn.calls, entries), ({0x1040}, {0x1000, 0x1040}))
+        # mov.w, with its literal at +0x20
+        fn, entries = self.trace([0x910E, jsr_r1, 9, 0x000B, 9, *[0] * 11, 0x1040, *[0] * 15, 0x000B, 9])
+        self.assertEqual((fn.calls, entries), ({0x1040}, {0x1000, 0x1040}))
+
+    def test_what_something_else_has_written_is_not_known(self):
+        # shll r1; mov.l @r4,r1; sts.l pr,@-r1; a sum with an unknown register; and dt r1
+        for ops in ([0x4100], [0x6142], [0x4122], [0x314C], [0x2149], [0x4110]):
+            with self.subTest(ops=ops):
+                fn, entries = self.call_of((1, 0x1040), *ops, 0x410B)
+                self.assertEqual((fn.calls, entries), (set(), {0x1000}))
+
     def test_call_just_before_constant_window_invalidates_slot_write(self):
         # The preceding JSR falls just outside the 48-instruction window.
         ops = [0x420B, 0xE104] + [9] * 47 + [0x0103, 9, 0x000B, 9, 0x000B, 9]

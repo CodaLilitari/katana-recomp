@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import io
 import os
 from pathlib import Path
 import random
@@ -11,6 +12,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -499,6 +502,24 @@ def check_toolchain(cc, tmp, env):
     print("Native replacement through the build helper passed")
 
 
+def programs_of_tests():
+    """[(bytes, address)]: the small programs in the tests of recomp/sh4"""
+    from recomp.sh4 import analysis
+
+    found, begin = {}, analysis.Binary.__init__
+
+    def note(self, data, base):
+        begin(self, data, base)
+        found[bytes(data), base] = None
+
+    with mock.patch.object(analysis.Binary, "__init__", note):
+        tests = unittest.defaultTestLoader.loadTestsFromNames(("test_sh4_analysis", "test_sh4_emit"))
+        said = io.StringIO()
+        if not unittest.TextTestRunner(stream=said).run(tests).wasSuccessful() or len(found) < 100:
+            raise RuntimeError(said.getvalue())
+    return list(found)
+
+
 def check_translator(cc, tmp, env, flags, libs):
     """Made-up functions by the C that tools/recompile.py writes and by the translator in the runtime (docs/translate.md)"""
     sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
@@ -539,18 +560,29 @@ def check_translator(cc, tmp, env, flags, libs):
     if differ or len(one) != len(two) or len(one) < 8 * len(entries):
         raise RuntimeError(f"{len(differ)} of {len(one)} and {len(two)} calls differ\n" + "\n".join(sum(differ[:4], ())))
 
-    # Both halves of the recompiler find the same functions, also where there is no sense in what they find.
-    for seed in range(24):
-        rnd = random.Random(seed)
+    # Both halves of the recompiler find the same functions: in this, in some that hardly anything calls, in what the tests of
+    # recomp/sh4 make up, each for something that it has to recognise, and in damaged ones, where there is no sense in what they find.
+    rnd, programs = random.Random(1), [(data, made_up.BASE), *(made_up.scattered(seed) for seed in range(1000))]
+
+    def damaged(part, base):
+        part = bytearray(part)
+        for _ in range(1 + len(part) // rnd.choice((30, 300))):
+            part[rnd.randrange(len(part))] ^= 1 << rnd.randrange(8)
+        return bytes(part), base
+
+    for _ in range(24):
         size = rnd.choice((2, 30, 300, 3000, 12000)) + rnd.randrange(8)
         start = rnd.randrange(0, len(data) - size) & ~1
-        part, base = bytearray(data[start:start + size]), rnd.choice((made_up.BASE + start, 0x0C010000, 0xAC010000, 0x10000))
-        for _ in range(size // rnd.choice((30, 300)) if seed % 4 else 0):
-            part[rnd.randrange(size)] ^= 1 << rnd.randrange(8)
-        (folder / "damaged.bin").write_bytes(part)
-        result = subprocess.run([exe, folder / "damaged.bin", f"{base:x}"], cwd=folder, env=env, capture_output=True, text=True, timeout=60)
-        found = discover(Binary(bytes(part), base), [base])
-        lines = []
+        part, base = data[start:start + size], rnd.choice((made_up.BASE + start, 0x0C010000, 0xAC010000, 0x10000))
+        programs += [(part, base), damaged(part, base)]
+    for part, base in programs_of_tests():
+        programs += [(part, base), *(damaged(part, base) for _ in range(8))]
+    (folder / "all.bin").write_bytes(b"".join(struct.pack("<II", base, len(part)) + part for part, base in programs))
+    result = subprocess.run([exe, folder / "all.bin"], cwd=folder, env=env, capture_output=True, text=True, timeout=120)
+    lists = result.stdout.split("executable at ")[1:]
+    for number, (part, base) in enumerate(programs):
+        found = discover(Binary(part, base), [base])
+        lines = [f"{base:x}"]
         for entry in sorted(found.functions):
             f = found.functions[entry]
             tables = {at: (0 if len(to) == 1 else -1, to) for at, to in f.braf_targets.items()} | {
@@ -559,9 +591,10 @@ def check_translator(cc, tmp, env, flags, libs):
                 f" {'whole' if kind == 4 else 'table'} {at:x}" + "".join(f" {t & 0xFFFFFFFF:x}" for t in to)
                 for at, (kind, to) in sorted(tables.items())))
         lines += [f"written {at:x}" for at in sorted(written_literals(found))]
-        if result.returncode or result.stdout.splitlines() != lines:
-            raise RuntimeError(f"damaged executable {seed}: the translator finds other functions ({result.returncode})")
-    print(f"Translator tests passed: {len(one) - 2} calls of made-up functions")
+        if number >= len(lists) or lists[number].splitlines() != lines:
+            raise RuntimeError(f"the translator finds other functions in executable {number} of {len(programs)} at {base:x} "
+                               f"({result.returncode}):\n{part[:400].hex()}")
+    print(f"Translator tests passed: {len(one) - 2} calls of made-up functions, and the functions of {len(programs)} executables")
 
 
 def main():

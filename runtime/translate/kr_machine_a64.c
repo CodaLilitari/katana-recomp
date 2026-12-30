@@ -124,10 +124,6 @@ static void do_number(m_op op, unsigned to, unsigned from, uint32_t v) {
             put(two(instruction | v << 10, to, from));
             return;
         }
-        if (!(v & 0xFFFu) && !(v >> 24)) {
-            put(two(instruction | 1u << 22 | v >> 12 << 10, to, from));
-            return;
-        }
     } else if (in_a_row(v)) {
         put(two(with_row[op] | (in_a_row(v) & 0x3FFFFFFFu), to, from));
         return;
