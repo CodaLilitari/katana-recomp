@@ -100,7 +100,8 @@ static void draw_it(uint32_t picture, uint32_t top, uint32_t right, uint32_t bot
 
 /* ---- the pictures ---- */
 
-/* More of the bars than there is room for, as in a menu's room, and two shadows. One reaches from edge to edge. */
+/* More of the bars than there is room for, as in a menu's room, and three shadows. One reaches from edge to edge, and one from the first
+ * column to the last one, which it leaves out. */
 static void draw_menu(kr_ctx *c, uint32_t picture) {
     kr_picture_pass(picture, 1, WIDTH / 32, HEIGHT / 32, 1);
     begin_list(c, SOLID);
@@ -109,6 +110,7 @@ static void draw_menu(kr_ctx *c, uint32_t picture) {
     begin_list(c, SEE_THROUGH);
     box(c, 0, 400, WIDTH, HEIGHT, 0x80000000u);
     box(c, 0, 300, 600, 340, 0x80000000u);
+    box(c, 0, 370, WIDTH - 1, 390, 0x80000000u);
     end_list(c);
 }
 

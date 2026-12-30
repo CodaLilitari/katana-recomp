@@ -1180,12 +1180,12 @@ static int add_sprite(const kr_triangle *t, vertex *out) {
 }
 
 /* What has no texture and covers the game's picture from its left edge to its right one, as when the screen goes dark, covers what is
- * beside it as well. */
+ * beside it as well. The game may count to its last column and not to the end of that. */
 static void go_on_beside(vertex *corners) {
     float right = (float)g.grid_width, more = (float)g.beside;
     for (unsigned k = 0; k < 3; k++)
-        if (corners[k].x != 0.0f && corners[k].x != right) return;
-    for (unsigned k = 0; k < 3; k++) corners[k].x += corners[k].x == right ? more : -more;
+        if (corners[k].x != 0.0f && !(corners[k].x >= right - 1.0f && corners[k].x <= right)) return;
+    for (unsigned k = 0; k < 3; k++) corners[k].x = corners[k].x == 0.0f ? -more : right + more;
 }
 
 /* Append one list of one segment to the frame's vertex and batch arrays. */

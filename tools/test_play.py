@@ -650,7 +650,8 @@ def bars_pixel(kind, wide, x, y):
         return tuple(v * 127 // 255 for v in (240, 90, 0)) if kind == "kept" else (240, 90, 0)
     level = 40 + (x // 32 + 20 + (halves and y >= 240) + (2 * (number & 1) if halves else number & 3)) * 29 % 200
     if kind in ("menu", "unfit") or not wide:
-        colour, dark = (level, 0, 60), not halves and (y >= 400 or kind == "menu" and 300 <= y < 340 and 0 <= x < 600)
+        shadows = kind == "menu" and (300 <= y < 340 and 0 <= x < 600 or 370 <= y < 390 and (wide or x != 639))
+        colour, dark = (level, 0, 60), not halves and (y >= 400 or shadows)
     else:
         colour, dark = (0, 200, level), kind == "match" and y >= 400 and 0 <= x < 640
     dark = dark or kind == "kept"
