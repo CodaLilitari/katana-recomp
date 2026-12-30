@@ -52,10 +52,10 @@ To see whether this test would notice a mistake, about 490 small faults were put
 
 **With a real game**, Star Wars: Demolition, on 29 and 30 December 2026:
 
-- [OpenDemolition's scripted runs](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/port.md) in a runner made from the C and in one that translates: the same [fingerprint](state.md#fingerprints) at every safe point and the same sound in all 49 that have been compared so far, of up to 17,600 frames. They are matches for one to four players, menus, options, films and saves.
+- [OpenDemolition's scripted runs](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/port.md) in a runner made from the C and in one that translates: the same [fingerprint](state.md#fingerprints) at every safe point and the same sound in all 88, together 686,632 frames. They are matches for one to four players, menus, options, films and saves.
 - A whole match of 9,800 frames and a walk through the menus of 5,600, as a Windows program (under Wine) and as ARM code (under QEMU): the same fingerprints and sound as on Linux with an x86 processor.
 - In the window with every frame played again three times (`--rollback-check 3`), and two players online over a bad line, with 7,000 fingerprints the same.
 
 **How fast.** Playing one frame of a match again takes 1.46 ms, and 1.36 ms with the C, compiled with GCC 13 at `-O2` (a server with two cores, no other work). Translating takes 0.2 to 0.3 seconds and makes 9.6 MB of code.
 
-**Not tried yet:** a whole game on a real ARM processor.
+**Not tried yet:** a whole game on a real ARM processor. The made-up functions ran on one, an Apple chip at GitHub.
