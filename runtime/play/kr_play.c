@@ -206,6 +206,10 @@ static uint8_t *boot_image;              /* the boot file, from the disc */
 static uint32_t boot_size;
 
 /* Say what stops the program: in the log, and in a box when nobody may be reading the log. */
+static void show_box(const char *text) {
+    if (player_mode && !agent_stdio && !getenv("KR_PLAY_NO_BOXES"))
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, kr_play_name, text, window);
+}
 static void tell(const char *format, ...) {
     char text[1600];
     va_list args;
@@ -213,8 +217,7 @@ static void tell(const char *format, ...) {
     vsnprintf(text, sizeof text, format, args);
     va_end(args);
     fprintf(stderr, "katana-recomp: %s\n", text);
-    if (player_mode && !agent_stdio && !getenv("KR_PLAY_NO_BOXES"))
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, kr_play_name, text, window);
+    show_box(text);
 }
 
 /* Options that take a value, for finding the arguments that are not options; and those whose
@@ -1072,13 +1075,48 @@ static void hold_mouse(int hold) {
     if (!hold) kr_input_release_mouse();       /* keys held meanwhile stay held */
 }
 
+/* The bindings files, each with the time when it was written. A program that changes them may run beside the game, so they are looked at
+ * again when the player comes back to the window. */
+static struct { const char *path; SDL_Time written; } bindings_files[8];
+static int bindings_file_count;
+
+static SDL_Time written_at(const char *path) {
+    SDL_PathInfo info;
+    return SDL_GetPathInfo(path, &info) ? info.modify_time : 0;             /* It may be about to be replaced. */
+}
+
+static int load_bindings(const char *path) {
+    if (bindings_file_count == (int)SDL_arraysize(bindings_files)) return 0;
+    bindings_files[bindings_file_count].path = path;
+    bindings_files[bindings_file_count++].written = written_at(path);
+    if (kr_input_load(path)) return 1;                                      /* It has said what is wrong, and where, */
+    char text[2400];
+    snprintf(text, sizeof text, "%s\n\nCorrect that, or delete the file to have the usual controls again.", kr_input_problem());
+    show_box(text);                                                         /* but not everybody sees that. */
+    return 0;
+}
+
+static void look_at_bindings(void) {
+    const char *paths[SDL_arraysize(bindings_files)];
+    int changed = 0;
+    for (int i = 0; i < bindings_file_count; i++) {
+        SDL_Time now = written_at(paths[i] = bindings_files[i].path);
+        if (!now) return;
+        changed |= now != bindings_files[i].written;
+        bindings_files[i].written = now;
+    }
+    if (!changed || !kr_input_load_again(paths, bindings_file_count)) return;
+    fputs("katana-recomp: input: the bindings have changed\n", stderr);
+    hold_mouse(1);
+}
+
 /* KR_PLAY_INPUT: things a person would do, at given frames, put on SDL's own queue so that
  * they take the same way in as the real ones (docs/input.md). FRAME:WHAT, comma-separated,
  * frames not decreasing. A frame is numbered as KR_MAPLE_SCRIPT numbers it, the virtual
  * clock over the frame length, so an event and a script entry with the same number reach
  * the game on the same controller poll. WHAT is +KEY or -KEY (a key by its bindings-file name), m+N or m-N
- * (mouse button N), mxN (the mouse moved N counts right), wN (N wheel notches), f- (the
- * window lost the keyboard), p+ or p- (a gamepad plugged in or pulled out), b+N or b-N
+ * (mouse button N), mxN (the mouse moved N counts right), wN (N wheel notches), f- and f+ (the
+ * window lost the keyboard, or got it), p+ or p- (a gamepad plugged in or pulled out), b+N or b-N
  * (its button N) and aN=V (its axis N at V). Up to eight staged gamepads: P/ before p, b
  * or a names gamepad P, 1 to 8 (2/b+0); without it, gamepad 1. */
 static const char *staged;                  /* what is left of the script */
@@ -1145,6 +1183,9 @@ static void play_staged(void) {
         } else if (!strcmp(what, "f-")) {
             e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
             e.window.data1 = 1;                 /* the script's; the window's own says 0 */
+        } else if (!strcmp(what, "f+")) {
+            e.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+            e.window.data1 = 1;
         } else if (!strcmp(op, "p+") && !*joystick) {
             SDL_VirtualJoystickDesc desc;
             SDL_INIT_INTERFACE(&desc);
@@ -1534,6 +1575,10 @@ static void read_input(void) {
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED) {
             follow_display(0);
+            continue;
+        }
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+            if (!staged || e.window.data1) look_at_bindings();
             continue;
         }
         if (modal) {
@@ -2626,7 +2671,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--no-textures")) { texture_pack = NULL; saved_textures[0] = 0; }
         else if (!strcmp(a, "--print-bindings")) print_bindings = 1;
         else if (!strcmp(a, "--bindings") && value) {
-            if (!kr_input_load(value)) return 2;         /* it has said what is wrong, and where */
+            if (!load_bindings(value)) return 2;
             SDL_strlcpy(saved_bindings, value, sizeof saved_bindings);
             i++;
         }

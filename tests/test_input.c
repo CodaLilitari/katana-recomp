@@ -791,6 +791,122 @@ static void test_hands(void) {
     assert(kr_input_pad_in_hand(0) == -1 && kr_input_pad_in_hand(1) == -1);
 }
 
+/* What a program with a window for the bindings needs: what a line has, what something is called, and another value in a file. */
+static void test_values_and_names(void) {
+    kr_input_reset();
+    assert(kr_input_parse("up = key:T mouse:x1 pad:rstick-up\nfast =\nplayers = 3\npads = B A C\nmouse-steer = wheel\n"
+                          "mouse-turn = 7.25\n", "values"));
+    assert(!strcmp(kr_input_value("up"), "key:T mouse:x1 pad:rstick-up") && !strcmp(kr_input_value("UP"), kr_input_value("up")));
+    assert(!strcmp(kr_input_value("fast"), "") && !strcmp(kr_input_value("players"), "3") && !strcmp(kr_input_value("keyboard"), "A"));
+    assert(!strcmp(kr_input_value("pads"), "B A C") && !strcmp(kr_input_value("mouse-steer"), "wheel"));
+    assert(!strcmp(kr_input_value("mouse-turn"), "7.25"));
+    assert(!kr_input_value("") && !kr_input_value("u") && !kr_input_value("upper") && !kr_input_value("stick") && !kr_input_value("mouse"));
+    char *all = printed();
+    int lines = 0;
+    for (char *line = all, *end; (end = strchr(line, '\n')) != NULL; line = end + 1, lines++) {
+        char *equals = strstr(line, " =");
+        assert(equals && equals < end);
+        *equals = *end = 0;
+        assert(!strcmp(kr_input_value(line), equals[2] ? equals + 3 : ""));
+    }
+    assert(lines == 16 + 1 + 9 + 3);
+    free(all);
+
+    static const struct { enum kr_input_kind kind; int number; const char *name; } known[] = {
+        {KR_IS_KEY, K_W, "key:W"}, {KR_IS_KEY, K_ENTER, "key:Enter"}, {KR_IS_KEY, 53, "key:Grave"}, {KR_IS_KEY, 65, "key:F8"},
+        {KR_IS_KEY, KR_KEY_ESCAPE, NULL}, {KR_IS_KEY, KR_KEY_F5, NULL}, {KR_IS_KEY, KR_KEY_F12, NULL}, {KR_IS_KEY, 0, NULL},
+        {KR_IS_KEY, 50, NULL}, {KR_IS_KEY, 256, NULL}, {KR_IS_KEY, -1, NULL},
+        {KR_IS_MOUSE_BUTTON, 1, "mouse:left"}, {KR_IS_MOUSE_BUTTON, 2, "mouse:middle"}, {KR_IS_MOUSE_BUTTON, 3, "mouse:right"},
+        {KR_IS_MOUSE_BUTTON, 5, "mouse:x2"}, {KR_IS_MOUSE_BUTTON, 0, NULL}, {KR_IS_MOUSE_BUTTON, 6, NULL},
+        {KR_IS_WHEEL, 1, "mouse:wheel-up"}, {KR_IS_WHEEL, -1, "mouse:wheel-down"}, {KR_IS_WHEEL, 0, NULL},
+        {KR_IS_PAD_BUTTON, KR_PAD_SOUTH, "pad:south"}, {KR_IS_PAD_BUTTON, KR_PAD_DPAD_RIGHT, "pad:dpad-right"},
+        {KR_IS_PAD_BUTTON, -1, NULL}, {KR_IS_PAD_BUTTON, KR_PAD_BUTTONS, NULL},
+        {KR_IS_PAD_AXIS, KR_PAD_LEFT_X + 1, "pad:lstick-right"}, {KR_IS_PAD_AXIS, -(KR_PAD_LEFT_X + 1), "pad:lstick-left"},
+        {KR_IS_PAD_AXIS, -(KR_PAD_RIGHT_Y + 1), "pad:rstick-up"}, {KR_IS_PAD_AXIS, KR_PAD_RIGHT_TRIGGER + 1, "pad:right-trigger"},
+        {KR_IS_PAD_AXIS, -(KR_PAD_RIGHT_TRIGGER + 1), NULL}, {KR_IS_PAD_AXIS, 0, NULL}, {KR_IS_PAD_AXIS, KR_PAD_AXES + 1, NULL},
+    };
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++) {
+        const char *name = kr_input_name(known[i].kind, known[i].number);
+        assert(known[i].name ? name && !strcmp(name, known[i].name) : !name);
+    }
+    int named = 0;
+    for (int kind = KR_IS_KEY; kind <= KR_IS_PAD_AXIS; kind++)
+        for (int number = -300; number <= 300; number++) {   /* Whatever has a name can be bound by it. */
+            if (kind == KR_IS_WHEEL && abs(number) > 1) continue;
+            const char *name = kr_input_name((enum kr_input_kind)kind, number);
+            char line[80], is[40];
+            if (!name) continue;
+            named++;
+            snprintf(is, sizeof is, "%s", name);
+            snprintf(line, sizeof line, "fast = %s", is);
+            assert(kr_input_parse(line, "a name") && !strcmp(kr_input_value("fast"), is));
+        }
+    assert(named == 91 + 5 + 2 + KR_PAD_BUTTONS + 10);
+    kr_input_reset();
+}
+
+static void test_changing(void) {
+    static const struct { const char *text, *name, *value, *then; } files[] = {
+        {"a = key:J\nup = key:W  # mine\nb = key:K\n", "up", "key:T", "a = key:J\nup = key:T  # mine\nb = key:K\n"},
+        {"a = key:J\nup = key:W", "up", "key:T key:Z", "a = key:J\nup = key:T key:Z"},
+        {"a = key:J\nup = key:W\n", "up", "", "a = key:J\nup =\n"},
+        {"up =\na = key:J\n", "up", "key:T", "up = key:T\na = key:J\n"},
+        {"up = # nothing\n", "up", "key:T", "up = key:T # nothing\n"},
+        {"up = key:W# mine\n", "up", "key:T", "up = key:T# mine\n"},
+        {"\t UP=key:W key:Up \t \n", "up", "key:T", "\t UP= key:T \t \n"},
+        {"", "up", "key:T", "up = key:T\n"},
+        {"a = key:J", "up", "key:T", "a = key:J\nup = key:T\n"},
+        {"# up = key:W\n", "up", "key:T", "# up = key:W\nup = key:T\n"},
+        {"a = key:J # up = key:W\n", "up", "", "a = key:J # up = key:W\nup =\n"},
+        {"up = key:W\nup = key:Up\n", "up", "key:T", "up = key:W\nup = key:T\n"},                /* The last one counts. */
+        {"left = key:A\nleft-trigger = key:Q\nstick-left =\n", "left", "key:T", "left = key:T\nleft-trigger = key:Q\nstick-left =\n"},
+        {"a = key:J\r\nup = key:W # mine\r\nb = key:K\r\n", "up", "key:T", "a = key:J\r\nup = key:T # mine\r\nb = key:K\r\n"},
+        {"up = key:W\r\n", "up", "key:T", "up = key:T\r\n"},
+        {"a = key:J\r\nb = key:K", "up", "key:T", "a = key:J\r\nb = key:K\r\nup = key:T\r\n"},
+        {"# one line\n\n\nplayers = 1", "players", "4", "# one line\n\n\nplayers = 4"},
+        {"mouse-steer = turn\nmouse-turn = 30\n", "mouse-turn", "12.5", "mouse-steer = turn\nmouse-turn = 12.5\n"},
+    };
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        char *now = kr_input_change(files[i].text, files[i].name, files[i].value);
+        assert(now && !strcmp(now, files[i].then));
+        kr_input_reset();
+        assert(kr_input_parse(now, "a changed file") && !strcmp(kr_input_value(files[i].name), files[i].value));
+        free(now);
+    }
+    char *wrong = kr_input_change("up key:W\nb = key:K\n", "up", "key:T");                       /* a file with a mistake in that line */
+    assert(wrong && !strcmp(wrong, "up key:W\nb = key:K\nup = key:T\n"));
+    free(wrong);
+
+    kr_input_reset();                                        /* every line of a whole file, one after the other */
+    char *text = printed();
+    static const char *const buttons[] = {"a", "b", "x", "y", "start", "up", "down", "left", "right", "stick-left", "stick-right", "stick-up",
+                                          "stick-down", "left-trigger", "right-trigger", "fast"};
+    for (int i = 0; i < 16; i++) {
+        char value[40];
+        snprintf(value, sizeof value, "key:%c pad:rstick-up", 'A' + i);
+        char *next = kr_input_change(text, buttons[i], value);
+        assert(next);
+        free(text);
+        text = next;
+    }
+    assert(kr_input_parse(text, "all of them"));
+    for (int i = 0; i < 16; i++) {
+        char value[40];
+        snprintf(value, sizeof value, "key:%c pad:rstick-up", 'A' + i);
+        assert(!strcmp(kr_input_value(buttons[i]), value));
+    }
+    assert(!strcmp(kr_input_value("pad-deadzone"), "0.150000006"));
+    free(text);
+
+    kr_input_reset();
+    puts("two refusals:");
+    assert(!kr_input_parse("a = key:J\nup = key:Foo\n", "mine.txt"));
+    assert(!strcmp(kr_input_problem(), "mine.txt:2: no key, mouse button or pad control is called \"key:Foo\""));
+    assert(!kr_input_parse("players = 2\npads = A C\n", "mine.txt"));
+    assert(strstr(kr_input_problem(), "mine.txt: pads names port C, but players = 2"));
+    kr_input_reset();
+}
+
 int main(void) {
     kr_input_state first;                                    /* usable without a reset: the built-in bindings */
     kr_input_key(K_J, 1);
@@ -806,6 +922,8 @@ int main(void) {
     test_players();
     test_taps();
     test_hands();
+    test_values_and_names();
+    test_changing();
     puts("input binding tests passed");
     return 0;
 }

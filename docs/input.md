@@ -26,7 +26,7 @@ kr_play --bindings controls.txt --print-bindings   # check a file: prints what i
 python -B tools/bindings.py controls.txt       # the same check without a play build: needs only a C compiler
 ```
 
-A file changes the built-in table line by line, and `--bindings` can be given more than once. **A line for a button replaces everything that was bound to that button**; a line with nothing after the `=` leaves it unbound. Names ignore case and `#` starts a comment. A file with anything wrong in it is refused whole, with the line number, before a window opens.
+A file changes the built-in table line by line, and `--bindings` can be given more than once. **A line for a button replaces everything that was bound to that button**; a line with nothing after the `=` leaves it unbound. Names ignore case and `#` starts a comment. A file with anything wrong in it is refused whole, with the line number, before a window opens. A player who started the program without a terminal gets that in a message box.
 
 ```text
 # fire with the mouse, and look behind with R
@@ -43,7 +43,7 @@ mouse-steer   = turn
 
 | Kind | Names |
 | --- | --- |
-| `key:` | `A` to `Z`, `0` to `9`, `F1` to `F9`, `Enter` `Space` `Tab` `Backspace` `CapsLock`, `Up` `Down` `Left` `Right`, `Insert` `Delete` `Home` `End` `PageUp` `PageDown`, `LShift` `RShift` `LCtrl` `RCtrl` `LAlt` `RAlt`, `Minus` `Equals` `LeftBracket` `RightBracket` `Backslash` `Semicolon` `Apostrophe` `Grave` `Comma` `Period` `Slash`, and the keypad: `KP-0` to `KP-9`, `KP-Enter` `KP-Plus` `KP-Minus` `KP-Multiply` `KP-Divide` `KP-Period` |
+| `key:` | `A` to `Z`, `0` to `9`, `F1` to `F4`, `F6` to `F8`, `Enter` `Space` `Tab` `Backspace` `CapsLock`, `Up` `Down` `Left` `Right`, `Insert` `Delete` `Home` `End` `PageUp` `PageDown`, `LShift` `RShift` `LCtrl` `RCtrl` `LAlt` `RAlt`, `Minus` `Equals` `LeftBracket` `RightBracket` `Backslash` `Semicolon` `Apostrophe` `Grave` `Comma` `Period` `Slash`, and the keypad: `KP-0` to `KP-9`, `KP-Enter` `KP-Plus` `KP-Minus` `KP-Multiply` `KP-Divide` `KP-Period` |
 | `mouse:` | `left` `middle` `right` `x1` `x2` (the side buttons), `wheel-up` `wheel-down` |
 | `pad:` buttons | `south` `east` `west` `north` (the face buttons by position), `start` `back` `guide`, `left-shoulder` `right-shoulder`, `left-stick` `right-stick` (pressing a stick in), `dpad-up` `dpad-down` `dpad-left` `dpad-right` |
 | `pad:` sticks and triggers | `lstick-left` `lstick-right` `lstick-up` `lstick-down`, the same for `rstick-`, `left-trigger` `right-trigger` |
@@ -56,6 +56,21 @@ Keys are named by where they are on a US keyboard, so `key:W` is the same physic
 - **A press shorter than a frame still counts.** The game reads its controller once a frame. A key, mouse button or gamepad button that went down and came up again between two readings shows as pressed for one frame instead of not at all.
 - **Read at the last moment.** Alone, the controls are read after the frame's wait, right before the game asks for them. Until 22 December 2026 they were read before it, and on a quick PC, which waits most of a frame, that made every press some 14 ms older than it had to be. Online they are still read before the wait and sent at once, because the reading has a line to travel. Every run says at its end [how old they were](play.md#how-a-run-went).
 - **Losing the keyboard lets go of everything.** When the window stops being the one typed into, every key and mouse button counts as released, because no key-up arrives for a key let go somewhere else.
+
+### Changing them while the game runs
+
+**A file that has changed is read again when the window gets the keyboard back.** So controls can be tried at once: change them in an editor or in [a window made for it](#a-window-for-it), click on the game, and they count. The built-in table and all files that were given are read anew, as at the start. How many players there are and who drives which port stays as it was when the game started, because the controllers are plugged in then. A file with a mistake changes nothing, and stderr says what is wrong with it.
+
+### A window for it
+
+[`kr_input.c`](../runtime/play/kr_input.c) needs nothing else of Katana, so a start window or a settings program can be linked with it and lets players choose their controls without editing a file. [OpenDemolition's start window](https://github.com/CodaLilitari/OpenDemolition/blob/main/launcher/start.c) does that. Four functions in [`kr_input.h`](../runtime/play/kr_input.h) are there for it:
+
+| Function | What it does |
+| --- | --- |
+| `kr_input_value("up")` | what stands after the `=` in the line `up` now: `key:W key:Up pad:dpad-up`. For every line that `--print-bindings` prints |
+| `kr_input_name(KR_IS_KEY, code)` | what a file calls something that was just pressed, turned or pushed, or NULL if it cannot be bound. Keys, buttons and axes have SDL's numbers |
+| `kr_input_change(text, "up", "key:T")` | the text of a file with another value in that line, and everything else as it was, the player's own notes too |
+| `kr_input_problem()` | why the last file or text was refused, with its line number |
 
 ## The mouse
 
@@ -114,8 +129,8 @@ pads = A B         # a gamepad each; the keyboard plays alongside the first
 
 ## How it is checked
 
-- **[`tests/test_input.c`](../tests/test_input.c)** runs with the other suites in `tools/test_runtime.py`. It covers every built-in binding, the dead zone, several pads at once and a pad pulled out, the file format with 40 wrong files that must change nothing, the wheel's presses, both ways of steering with exact stick positions, one to four players with the keyboard and the pads on every kind of port (24 more wrong files), presses shorter than a frame, and which gamepad each player has in hand. 112 deliberate faults in `kr_input.c` each make it fail.
-- **[`tools/test_play.py`](../tools/test_play.py)** then checks the path through SDL. It builds the play program around the test scene and stages input on SDL's own event queue: key presses, mouse movement, buttons and wheel, losing the keyboard, and SDL virtual gamepads that are plugged in, used and pulled out, up to three at once for three players. It compares each controller the game would be given, frame by frame, with what is expected. 19 deliberate faults in the window's side of this each make it fail, among them counting frames by the window's own calls, every port reporting as B, and a gamepad taking the highest free number. It also has the scene run its controllers' motors, for a moment and for long, for one player and for two, with frames played again, in a game that stands still, and online, and compares what each virtual gamepad is told and when. 17 deliberate faults in that each make it fail.
+- **[`tests/test_input.c`](../tests/test_input.c)** runs with the other suites in `tools/test_runtime.py`. It covers every built-in binding, the dead zone, several pads at once and a pad pulled out, the file format with 40 wrong files that must change nothing, the wheel's presses, both ways of steering with exact stick positions, one to four players with the keyboard and the pads on every kind of port (24 more wrong files), presses shorter than a frame, and which gamepad each player has in hand, and what a window for the bindings needs: a value for every line, a name for all that can be bound and read back, and 18 files with one line changed. 136 deliberate faults in `kr_input.c` each make it fail.
+- **[`tools/test_play.py`](../tools/test_play.py)** then checks the path through SDL. It builds the play program around the test scene and stages input on SDL's own event queue: key presses, mouse movement, buttons and wheel, losing the keyboard, and SDL virtual gamepads that are plugged in, used and pulled out, up to three at once for three players. It compares each controller the game would be given, frame by frame, with what is expected, also after it has changed the bindings file while the program ran. 19 deliberate faults in the window's side of this each make it fail, among them counting frames by the window's own calls, every port reporting as B, and a gamepad taking the highest free number. It also has the scene run its controllers' motors, for a moment and for long, for one player and for two, with frames played again, in a game that stands still, and online, and compares what each virtual gamepad is told and when. 17 deliberate faults in that each make it fail.
 - **[`tools/bindings.py`](../tools/bindings.py)**, the checker that needs no play build, is tested by `tests/test_bindings.py` with the other Python tests.
 - **Stick positions do not depend on the game.** A recompiled program sets the processor's rounding as its own arithmetic needs, often towards zero, and that reaches host code called from it. `kr_input_frame` puts rounding to nearest for itself and restores what it found.
 
@@ -139,7 +154,7 @@ KR_LOG_INPUT=1 KR_PLAY_INPUT="60:+Enter,66:-Enter,120:mx40,130:m+1,140:m-1" kr_p
 | `m+N`, `m-N` | mouse button N going down or up (1 left, 2 middle, 3 right) |
 | `mxN` | the mouse moving N counts to the right (negative: left) |
 | `wN` | N wheel notches away from you (negative: towards you) |
-| `f-` | the window losing the keyboard |
+| `f-`, `f+` | the window losing the keyboard, or getting it back |
 | `p+`, `p-` | a gamepad plugged in or pulled out |
 | `b+N`, `b-N` | that gamepad's button N, in [SDL's numbering](https://wiki.libsdl.org/SDL3/SDL_GamepadButton) |
 | `aN=V` | its axis N at V, −32768 to 32767 |
@@ -157,4 +172,3 @@ Nor does a staged key come up because the window really loses the keyboard; only
 - **Two people on one keyboard.** The keyboard plays one port; giving some of its keys to another player needs bindings per port.
 - **Vibration in somebody's hands.** What a gamepad is told is tested, and what it feels like is not.
 - **Analog face buttons, a second stick and the controller's other buttons** (C, Z, D) are not modelled. No standard Dreamcast pad has them.
-- **Changing bindings while the game runs.** A file is read at start-up only.

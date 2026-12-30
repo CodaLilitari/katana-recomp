@@ -13,8 +13,10 @@
 #include "kr_input.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fenv.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -221,11 +223,24 @@ static void source_name(unsigned source, char *out, size_t size) {
     }
 }
 
-static int complain(const char *name, unsigned line, const char *what, const char *at, size_t n) {
-    fprintf(stderr, "katana-recomp: %s:%u: %s", name, line, what);
-    if (at) fprintf(stderr, " \"%.*s\"", (int)n, at);
-    fputc('\n', stderr);
+static char problem[300];
+
+/* Says why it is refused, there and to whoever asks later. Returns 0. */
+#ifdef __GNUC__
+__attribute__((format(printf, 1, 2)))
+#endif
+static int refuse(const char *what, ...) {
+    va_list values;
+    va_start(values, what);
+    vsnprintf(problem, sizeof problem, what, values);
+    va_end(values);
+    fprintf(stderr, "katana-recomp: %s\n", problem);
     return 0;
+}
+const char *kr_input_problem(void) { return problem; }
+
+static int complain(const char *name, unsigned line, const char *what, const char *at, size_t n) {
+    return at ? refuse("%s:%u: %s \"%.*s\"", name, line, what, (int)n, at) : refuse("%s:%u: %s", name, line, what);
 }
 
 static int blank(char ch) { return ch == ' ' || ch == '\t' || ch == '\r'; }
@@ -281,9 +296,8 @@ static int check_ports(const bindings *b, const char *name) {
     for (unsigned i = 0; !who && i < b->pad_count; i++)
         if (b->pad_port[i] >= b->players) who = "pads", port = b->pad_port[i];
     if (!who) return 1;
-    fprintf(stderr, "katana-recomp: %s: %s names port %c, but players = %u gives controllers to %s only\n",
-            name, who, 'A' + port, (unsigned)b->players, have[b->players - 1]);
-    return 0;
+    return refuse("%s: %s names port %c, but players = %u gives controllers to %s only", name, who, 'A' + port, (unsigned)b->players,
+                  have[b->players - 1]);
 }
 
 /* One line into b. Returns 0 with a message when it is wrong. */
@@ -317,11 +331,9 @@ static int parse_line(bindings *b, const char *s, size_t n, const char *name, un
             memcpy(text, s + v, n - v);
             text[n - v] = 0;
             double value = strtod(text, &end);
-            if (*end || !(value >= (double)settings[i].low && value <= (double)settings[i].high)) {
-                fprintf(stderr, "katana-recomp: %s:%u: %s is a number from %g to %g, not \"%s\"\n", name, line,
-                        settings[i].name, (double)settings[i].low, (double)settings[i].high, text);
-                return 0;
-            }
+            if (*end || !(value >= (double)settings[i].low && value <= (double)settings[i].high))
+                return refuse("%s:%u: %s is a number from %g to %g, not \"%s\"", name, line, settings[i].name,
+                              (double)settings[i].low, (double)settings[i].high, text);
             *(float *)(void *)((char *)b + settings[i].at) = (float)value;
             return 1;
         }
@@ -404,42 +416,133 @@ int kr_input_parse(const char *text, const char *name) {
 
 int kr_input_load(const char *path) {
     FILE *f = fopen(path, "rb");
-    if (!f) { perror(path); return 0; }
+    if (!f) return refuse("%s: %s", path, strerror(errno));
     static char text[16384];
     size_t n = fread(text, 1, sizeof text, f);
     int bad = ferror(f) || n == sizeof text;
     fclose(f);
-    if (bad) {
-        fprintf(stderr, "katana-recomp: %s: unreadable, or larger than a bindings file can be\n", path);
-        return 0;
-    }
-    if (memchr(text, 0, n)) {
-        fprintf(stderr, "katana-recomp: %s: not a text file\n", path);
-        return 0;
-    }
+    if (bad) return refuse("%s: unreadable, or larger than a bindings file can be", path);
+    if (memchr(text, 0, n)) return refuse("%s: not a text file", path);
     text[n] = 0;
     return kr_input_parse(text, path);
 }
 
-void kr_input_print(FILE *out) {
+int kr_input_load_again(const char *const *paths, int count) {
     ensure();
-    for (int t = 0; t < T_COUNT; t++) {
-        fprintf(out, "%s =", targets[t].name);
-        for (unsigned i = 0; i < bound.count[t]; i++) {
-            char name[40];
-            source_name(bound.source[t][i], name, sizeof name);
-            fprintf(out, " %s", name);
-        }
-        fputc('\n', out);
+    bindings before = bound;
+    memset(&bound, 0, sizeof bound);
+    int fine = parse_into(&bound, defaults, "built-in bindings");
+    for (int i = 0; fine && i < count; i++) fine = kr_input_load(paths[i]);
+    if (!fine) {
+        bound = before;
+        return 0;
     }
-    fprintf(out, "mouse-steer = %s\n", steer_names[bound.steer]);
-    for (size_t i = 0; i < SETTINGS; i++)
-        fprintf(out, "%s = %.9g\n", settings[i].name,
-                (double)*(const float *)(const void *)((const char *)&bound + settings[i].at));
-    fprintf(out, "players = %u\nkeyboard = %c\npads =", (unsigned)bound.players, 'A' + bound.keyboard);
-    if (!bound.pad_count) fputs(" auto", out);
-    for (unsigned i = 0; i < bound.pad_count; i++) fprintf(out, " %c", 'A' + bound.pad_port[i]);
-    fputc('\n', out);
+    bound.players = before.players;
+    bound.keyboard = before.keyboard;
+    bound.pad_count = before.pad_count;
+    memcpy(bound.pad_port, before.pad_port, sizeof bound.pad_port);
+    return 1;
+}
+
+/* ---- writing bindings ------------------------------------------------------------------------------------- */
+
+static char value[MAX_SOURCES * 24];                         /* what stands after an =. The longest name has 20 letters. */
+
+/* One more word of it */
+static void add(const char *word) {
+    size_t have = strlen(value);
+    snprintf(value + have, sizeof value - have, "%s%s", have ? " " : "", word);
+}
+
+const char *kr_input_value(const char *name) {
+    size_t n = strlen(name);
+    char word[40];
+    ensure();
+    value[0] = 0;
+    for (int t = 0; t < T_COUNT; t++) {
+        if (!same(name, targets[t].name, n)) continue;
+        for (unsigned i = 0; i < bound.count[t]; i++) {
+            source_name(bound.source[t][i], word, sizeof word);
+            add(word);
+        }
+        return value;
+    }
+    for (size_t i = 0; i < SETTINGS; i++) {
+        if (!same(name, settings[i].name, n)) continue;
+        snprintf(value, sizeof value, "%.9g", (double)*(const float *)(const void *)((const char *)&bound + settings[i].at));
+        return value;
+    }
+    if (same(name, "mouse-steer", n)) add(steer_names[bound.steer]);
+    else if (same(name, "players", n)) snprintf(value, sizeof value, "%u", (unsigned)bound.players);
+    else if (same(name, "keyboard", n)) snprintf(value, sizeof value, "%c", 'A' + bound.keyboard);
+    else if (same(name, "pads", n)) {
+        if (!bound.pad_count) add("auto");
+        for (unsigned i = 0; i < bound.pad_count; i++) add((char[]){(char)('A' + bound.pad_port[i]), 0});
+    } else return NULL;
+    return value;
+}
+
+void kr_input_print(FILE *out) {
+    static const char *const last[] = {"players", "keyboard", "pads"};
+    for (int t = 0; t < T_COUNT; t++) {
+        const char *v = kr_input_value(targets[t].name);
+        fprintf(out, "%s =%s%s\n", targets[t].name, *v ? " " : "", v);
+    }
+    fprintf(out, "mouse-steer = %s\n", kr_input_value("mouse-steer"));
+    for (size_t i = 0; i < SETTINGS; i++) fprintf(out, "%s = %s\n", settings[i].name, kr_input_value(settings[i].name));
+    for (size_t i = 0; i < 3; i++) fprintf(out, "%s = %s\n", last[i], kr_input_value(last[i]));
+}
+
+const char *kr_input_name(enum kr_input_kind kind, int number) {
+    static char name[40];
+    int source = -1;
+    if (kind == KR_IS_KEY && number > 0 && number < SRC_MOUSE) source = SRC_KEY + number;
+    if (kind == KR_IS_MOUSE_BUTTON && number >= 1 && number <= 5) source = SRC_MOUSE + number - 1;
+    if (kind == KR_IS_WHEEL && number) source = SRC_MOUSE + (number > 0 ? 5 : 6);
+    if (kind == KR_IS_PAD_BUTTON && number >= 0 && number < KR_PAD_BUTTONS) source = SRC_PAD_BUTTON + number;
+    for (int i = 0; kind == KR_IS_PAD_AXIS && i < 10; i++)
+        if (number == (pad_half[i].axis + 1) * pad_half[i].sign) source = SRC_PAD_HALF + i;
+    if (source < 0) return NULL;
+    source_name((unsigned)source, name, sizeof name);
+    return source_named(name, strlen(name)) == source ? name : NULL;        /* not the window's own keys, nor those without a name */
+}
+
+/* The line NAME of a text, where it is, from its beginning to where a note or the line ends; 0 if this is another one. */
+static size_t is_line(const char *s, size_t n, const char *name) {
+    size_t begin = 0, key, end = 0;
+    while (end < n && s[end] != '#') end++;
+    while (begin < end && blank(s[begin])) begin++;
+    for (key = begin; key < end && s[key] != '=' && !blank(s[key]); key++) {}
+    if (key == begin || !same(s + begin, name, key - begin)) return 0;
+    while (key < end && blank(s[key])) key++;
+    return key < end && s[key] == '=' ? end : 0;
+}
+
+char *kr_input_change(const char *text, const char *name, const char *to) {
+    size_t length = strlen(text), at = length, until = length;                      /* what is replaced: the last such line */
+    for (size_t i = 0; i < length;) {
+        size_t n = strcspn(text + i, "\n"), end = is_line(text + i, n, name);
+        if (end) at = i, until = i + end;
+        i += n + 1;
+    }
+    int is_new = at == length, returns = strstr(text, "\r\n") != NULL;
+    size_t space = length + strlen(name) + strlen(to) + 16;
+    char *out = malloc(space);
+    if (!out) return NULL;
+    memcpy(out, text, at);
+    size_t have = at;
+    if (is_new) {
+        if (length && text[length - 1] != '\n') have += (size_t)snprintf(out + have, space - have, "%s", returns ? "\r\n" : "\n");
+        snprintf(out + have, space - have, "%s =%s%s%s", name, *to ? " " : "", to, returns ? "\r\n" : "\n");
+        return out;
+    }
+    size_t equals = at + strcspn(text + at, "=") + 1, note = until;
+    while (note > equals && blank(text[note - 1])) note--;                          /* the space before a note, or the end of the line */
+    memcpy(out + have, text + at, equals - at);
+    have += equals - at;
+    have += (size_t)snprintf(out + have, space - have, "%s%s", *to ? " " : "", to);
+    snprintf(out + have, space - have, "%s", text + note);
+    return out;
 }
 
 /* ---- reports from the front end ------------------------------------------------------------------------- */

@@ -26,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
@@ -127,6 +128,32 @@ def check_focus(run, exe, boot, tmp, env):
     got = [(int(m[1]), int(m[2], 16)) for m in INPUT_LINE.finditer(log)]
     if result.returncode or got != [(5, 0x0010), (150, 0)]:
         return f"a staged key and the window's focus: status {result.returncode}, {got}\n{log}"
+
+
+def check_changed_bindings(run, exe, boot, tmp, env):
+    """Bindings that another program changes while the game runs count from when the window gets the keyboard again (f+), but for how
+    many players there are. A file with a mistake changes nothing."""
+    path, log = tmp / "changing.txt", []
+    path.write_text("up = key:T\nb = key:B\n", encoding="ascii")
+    staged = "20:+T,30:-T,150:f+,160:+T,170:-T,180:+Z,190:-Z,200:+B,210:-B,320:f+,330:+Z,340:-Z,350:f+,360:+K,370:-K"
+    player = subprocess.Popen([*run, exe, boot, "--scale", "1", "--mute", "--frames", "380", "--bindings", path], cwd=tmp, text=True,
+                              env={**env, "KR_LOG_INPUT": "1", "KR_PLAY_INPUT": staged}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    late = threading.Timer(120, player.kill)
+    late.start()
+    for line in player.stdout:
+        log.append(line)
+        if "input: frame 30 " in line:
+            path.write_text("up = key:Z\nplayers = 3\n", encoding="ascii")    # The B button has its usual key again.
+        elif "input: frame 190 " in line:
+            path.write_text("up = key:Nothing\n", encoding="ascii")
+    late.cancel()
+    status, log = player.wait(), "".join(log)
+    got = [(int(m[1]), int(m[2], 16)) for m in INPUT_LINE.finditer(log)]
+    want = [(20, 0x10), (30, 0), (180, 0x10), (190, 0), (330, 0x10), (340, 0), (360, 2), (370, 0)]
+    if (status or got != want or log.count("input: the bindings have changed\n") != 1 or PORT_LINE.search(log)
+            or 'changing.txt:1: no key, mouse button or pad control is called "key:Nothing"' not in log):
+        return f"bindings that change: status {status}, {got}\n{log}"
+    return None
 
 
 def check_input(run, exe, boot, tmp, env):
@@ -1148,7 +1175,8 @@ def main(argv=None):
         if args.keep:
             shutil.copy2(frame, args.keep / "frame.ppm")
         wrong_textures = check_textures(wrapper, exe, boot, tmp, env, frame)
-        wrong_input = check_input(wrapper, exe, boot, tmp, env) or check_focus(wrapper, exe, boot, tmp, env)
+        wrong_input = (check_input(wrapper, exe, boot, tmp, env) or check_changed_bindings(wrapper, exe, boot, tmp, env)
+                       or check_focus(wrapper, exe, boot, tmp, env))
         wrong_vibration = check_vibration(wrapper, exe, boot, tmp, env)
         wrong_states = check_states(wrapper, exe, boot, tmp, env)
         wrong_read_back = check_read_back(wrapper, exe, boot, tmp, env)

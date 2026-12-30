@@ -48,11 +48,35 @@ void kr_input_reset(void);
 int kr_input_load(const char *path);
 int kr_input_parse(const char *text, const char *name);
 
+/* While the game runs, after a file has changed: the built-in bindings and these files over them, in place of those in force. How many
+ * players there are and who drives which port stays as it was when the game started. Returns 0, and changes nothing, when a file is
+ * refused. */
+int kr_input_load_again(const char *const *paths, int count);
+
 /* The bindings in force, as a file kr_input_load reads back to the same bindings. */
 void kr_input_print(FILE *out);
 
 /* A key's number by the name bindings files use for it, the window's own keys included; -1 if there is none. */
 int kr_input_key_named(const char *name);
+
+/* For a program in which players change their controls (docs/input.md#a-window-for-it).
+ *
+ * kr_input_value: what is after the = in the line NAME of such a file now, "key:W key:Up pad:dpad-up" for "up". NULL if no line has
+ * that name. It holds until the next call. */
+const char *kr_input_value(const char *name);
+
+/* What a file calls something that was just used, "key:W" or "pad:lstick-left". NULL if it cannot be bound, as the window's own keys.
+ * The number is a key's, a mouse button's, 1 or -1 for a wheel turned away or towards, a pad button's, or that of a pad's axis
+ * with a direction, KR_PAD_LEFT_X + 1 for right and -(KR_PAD_LEFT_X + 1) for left. */
+enum kr_input_kind { KR_IS_KEY, KR_IS_MOUSE_BUTTON, KR_IS_WHEEL, KR_IS_PAD_BUTTON, KR_IS_PAD_AXIS };
+const char *kr_input_name(enum kr_input_kind kind, int number);
+
+/* A file's text with VALUE in the line NAME, and everything else as it was, notes too. Without such a line there is one more at the
+ * end. The caller frees it. NULL if there is no memory. */
+char *kr_input_change(const char *text, const char *name, const char *value);
+
+/* Why the last file or text was refused, "controls.txt:7: no key, mouse button or pad control is called \"key:Foo\"". */
+const char *kr_input_problem(void);
 
 /* What happened. A press is held until it is let go, and shows in at least the next frame,
  * so a tap shorter than a frame still counts. A key is its USB keyboard usage number, which
