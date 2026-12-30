@@ -15,7 +15,7 @@ Each game includes its own graphical one-time setup and a matching copy of Katan
 
 ## About the toolkit
 
-A clean-room toolkit for native PC ports of Sega Dreamcast games built with Sega’s Katana SDK. A [complete C port](docs/standalone.md) builds directly from source without a disc or translator. The SH-4 recompiler remains available for reference builds and [incremental ports](docs/port.md). Both run headless for tests or in a [window with GPU rendering](docs/play.md).
+A clean-room toolkit for native PC ports of Sega Dreamcast games built with Sega’s Katana SDK. A [complete C port](docs/standalone.md) builds directly from source without a disc or translator. The SH-4 recompiler remains available for reference builds and [incremental ports](docs/port.md). A program that is to be handed out can [have it inside](docs/translate.md) and translate the player's own disc as it starts. Both run headless for tests or in a [window with GPU rendering](docs/play.md).
 
 **First project** · [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) is a native PC port of the Dreamcast version of *Star Wars: Demolition*. Its [GitLab mirror](https://gitlab.com/codalilitari/opendemolition) fetches this toolkit from GitLab too. Its [21 headless checks](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/startup.md#check-the-build) produced matching summaries on Windows and Linux. The [arena report](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/arenas.md#cross-platform-retest) covers all eight level loops. The [Desert graph](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/motion.md#reading-the-graph) shows how controller input changes vehicle positions. You can [inspect an individual render request](docs/preview.md) offline or [run the game in a window](docs/play.md) with keyboard, mouse or gamepad, with its sound mixed natively, [HD texture packs](docs/play.md#texture-packs), [save states](docs/state.md), and [online play](docs/online.md) for two to four players in lockstep or with rollback.
 
@@ -25,7 +25,7 @@ A clean-room toolkit for native PC ports of Sega Dreamcast games built with Sega
 
 ## Why
 
-- **A port, not an emulator.** No interpreter, no JIT, no BIOS, and no model of the graphics or sound chips wherever the game goes through its libraries.
+- **A port, not an emulator.** Nothing is interpreted or compiled while a game runs. There is no BIOS, and no model of the graphics or sound chips wherever the game goes through its libraries.
 - **Permissive.** The public Dreamcast recompilers are GPL-2.0. This one is Apache-2.0, written from documentation and observed behaviour.
 - **Reusable.** Most Katana games link the same libraries, so the replacements and the signature sets that find them carry over from game to game.
 - **Built for features.** The library boundary is where HD texture packs, keyboard and mouse, widescreen and online play hook in.

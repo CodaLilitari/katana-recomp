@@ -163,6 +163,17 @@ typedef struct kr_fn_entry {
     kr_fn fn;
 } kr_fn_entry;
 
+/* Every function that can be called by its address, and every place in the middle of one where it can go on, in order of
+ * addresses. Generated code has these tables in it, and a native build has its bindings there (runtime/standalone). A program
+ * that translates the executable itself makes them as it starts (runtime/translate). */
+#ifdef KR_TRANSLATES
+extern const kr_fn_entry *kr_fn_table, *kr_continuation_table;
+extern uint32_t kr_fn_count, kr_continuation_count;
+#else
+extern const kr_fn_entry kr_fn_table[], kr_continuation_table[];
+extern const uint32_t kr_fn_count, kr_continuation_count;
+#endif
+
 /* The executable the generated code was made from, as tools/recompile.py writes it into
  * dispatch.c: its SHA-256, size and load address. A program that boots from a disc checks
  * that the disc's boot file is this one before it runs it. */

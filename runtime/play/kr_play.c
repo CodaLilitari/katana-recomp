@@ -75,6 +75,9 @@
 #include "kr/kr_mixer.h"
 #include "kr/kr_overlay.h"
 #include "kr/kr_state.h"
+#ifdef KR_TRANSLATES
+#include "kr_translate.h"
+#endif
 #include "kr_gl.h"
 #include "kr_input.h"
 #include "kr_net.h"
@@ -2361,13 +2364,6 @@ static int usage(const char *program) {
 }
 
 /* What two machines must share to play together: the code, as the dispatch tables give it. */
-extern const kr_fn_entry kr_fn_table[];
-extern const uint32_t kr_fn_count;
-#ifndef KR_STANDALONE
-extern const kr_fn_entry kr_continuation_table[];
-extern const uint32_t kr_continuation_count;
-#endif
-
 static uint64_t net_revision;
 static uint8_t (*net_probe)(void);
 
@@ -2890,6 +2886,52 @@ int main(int argc, char **argv) {
     kr_files_register_state();
     kr_backup_register_state();
     own_stack = kr_stack_register_state();
+    uint32_t executable = kr_boot_bytes;                    /* how long it is */
+    if (player_mode) {
+        if (!base_given) base = kr_boot_base;
+        if ((base & 0x00FFFFFFu) + (uint64_t)boot_size > (16u << 20)) {
+            tell("the boot file does not fit in memory at %08x", (unsigned)base);
+            close_window();
+            return 1;
+        }
+        memcpy(kr_ram + (base & 0x00FFFFFFu), boot_image, boot_size);
+        free(boot_image);
+        boot_image = NULL;
+    } else {
+        FILE *f = fopen(boot, "rb");
+        if (!f) { perror(boot); close_window(); return 1; }
+        size_t n = fread(kr_ram + (base & 0x00FFFFFFu), 1, (16u << 20) - (base & 0x00FFFFFFu), f);
+        int bad_image = !n || fgetc(f) != EOF || ferror(f);
+        fclose(f);
+        if (bad_image) {
+            fprintf(stderr, "katana-recomp: empty, unreadable or oversized boot executable\n");
+            close_window();
+            return 1;
+        }
+        uint8_t digest[32];
+        kr_sha256(kr_ram + (base & 0x00FFFFFFu), n, digest);
+        if (n != kr_boot_bytes || memcmp(digest, kr_boot_sha256, sizeof digest)) {
+#ifdef KR_STANDALONE
+            fprintf(stderr, "native: %s does not match the required game data\n", boot);
+            close_window();
+            return 1;
+#else
+            fprintf(stderr, "katana-recomp: warning: %s is not the executable this build was made from\n", boot);
+#endif
+        }
+        executable = (uint32_t)n;
+    }
+    (void)executable;
+#ifdef KR_TRANSLATES
+    /* The tables of this say which code two players have, so it comes before they meet. */
+    uint64_t began = SDL_GetTicksNS();
+    if (!kr_translate(kr_ram + (base & 0x00FFFFFFu), executable, base, kr_replaced, kr_replaced_count)) {
+        tell("The game could not be translated for this computer: %s.", kr_translate_error());
+        close_window();
+        return 1;
+    }
+    fprintf(stderr, "katana-recomp: %u functions translated in %.0f ms\n", kr_fn_count, (double)(SDL_GetTicksNS() - began) / 1e6);
+#endif
     kr_state_block("play-frames", &frame, sizeof frame, KR_STATE_HOST);
     kr_state_block("play-requests", &requests, sizeof requests, KR_STATE_HOST);
     kr_state_block("play-safe-points", &safe_points, sizeof safe_points, KR_STATE_HOST);
@@ -2939,40 +2981,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "katana-recomp: %d controllers, in ports %s; the keyboard and mouse drive port %c\n",
                 players, ports[players - 1], 'A' + kr_input_keyboard_port());
     }
-    if (player_mode) {
-        if (!base_given) base = kr_boot_base;
-        if ((base & 0x00FFFFFFu) + (uint64_t)boot_size > (16u << 20)) {
-            tell("the boot file does not fit in memory at %08x", (unsigned)base);
-            close_window();
-            return 1;
-        }
-        memcpy(kr_ram + (base & 0x00FFFFFFu), boot_image, boot_size);
-        free(boot_image);
-        boot_image = NULL;
-    } else {
-        FILE *f = fopen(boot, "rb");
-        if (!f) { perror(boot); close_window(); return 1; }
-        size_t n = fread(kr_ram + (base & 0x00FFFFFFu), 1, (16u << 20) - (base & 0x00FFFFFFu), f);
-        int bad_image = !n || fgetc(f) != EOF || ferror(f);
-        fclose(f);
-        if (bad_image) {
-            fprintf(stderr, "katana-recomp: empty, unreadable or oversized boot executable\n");
-            close_window();
-            return 1;
-        }
-        uint8_t digest[32];
-        kr_sha256(kr_ram + (base & 0x00FFFFFFu), n, digest);
-        if (n != kr_boot_bytes || memcmp(digest, kr_boot_sha256, sizeof digest)) {
-#ifdef KR_STANDALONE
-            fprintf(stderr, "native: %s does not match the required game data\n", boot);
-            close_window();
-            return 1;
-#else
-            fprintf(stderr, "katana-recomp: warning: %s is not the executable this build was made from\n", boot);
-#endif
-        }
-    }
-
     kr_ctx *c = &ctx;
     c->r[15] = 0x8D000000u;          /* the same entry state as the headless runner */
     c->vbr = 0x8C00F400u;

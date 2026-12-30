@@ -38,6 +38,11 @@ def inputs(args, work, run):
             sys.path.insert(0, str(ROOT / "tools"))
         import standalone
         return standalone.prepare(args, work), [], standalone.runtime(ROOT)
+    if getattr(args, "translate", False):
+        if str(ROOT / "tools") not in sys.path:
+            sys.path.insert(0, str(ROOT / "tools"))
+        import translate
+        return translate.prepare(args, work)
     gen = work / "generated"
     cmd = [sys.executable, "-I", "-B", ROOT / "tools/recompile.py", args.binary,
            "--out", gen, "--base", hex(args.base), "--per-file", str(args.per_file)]
@@ -109,6 +114,9 @@ def main(argv=None):
     parser.add_argument("binary", nargs="?", type=input_file, help="local SH-4 boot executable for recompilation")
     parser.add_argument("--standalone", action="store_true",
                         help="build only the port's C code and native services, without a boot file or recompiler")
+    parser.add_argument("--translate", action="store_true",
+                        help="a runner that has nothing of the game in it, and translates the boot executable it is given as it starts "
+                             "(docs/translate.md)")
     parser.add_argument("--scratch", type=Path, help="external build parent (default: system temp)")
     parser.add_argument("--cc", default=os.environ.get("CC", "clang" if os.name == "nt" else "cc"),
                         help="GCC or Clang executable name or path (default: CC, then clang or cc)")
@@ -128,8 +136,10 @@ def main(argv=None):
                         help="CHD or GDI image or track directory containing disc.toc (default: KR_DISC)")
     parser.add_argument("--run-timeout", type=positive, help="external deadline in seconds for the run")
     args = parser.parse_args(argv)
-    if args.standalone == (args.binary is not None):
+    if args.standalone and (args.binary or args.translate):
         parser.error("choose either a local boot executable or --standalone")
+    if not args.standalone and not args.binary and not (args.translate and args.build_only):
+        parser.error("name a local boot executable. Only --standalone and a build of --translate that is not run need none")
     if not 0 <= args.base <= 0xFFFFFFFF:
         parser.error("--base must be a 32-bit address")
     cc = shutil.which(args.cc)

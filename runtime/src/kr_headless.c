@@ -22,6 +22,9 @@
 #include "kr/kr_mixer.h"
 #include "kr_capture.h"
 #include "kr_host.h"
+#ifdef KR_TRANSLATES
+#include "kr_translate.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -856,6 +859,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     fprintf(stderr, "loaded %llu bytes at %08x\n", (unsigned long long)n, base);
+#endif
+#ifdef KR_TRANSLATES
+    if (!kr_translate(kr_ram + (base & 0x00FFFFFFu), (uint32_t)n, base, kr_replaced, kr_replaced_count)) {
+        fprintf(stderr, "katana-recomp: the executable could not be translated: %s\n", kr_translate_error());
+        return 1;
+    }
+    fprintf(stderr, "translated: %u functions\n", kr_fn_count);
 #endif
 
     kr_ctx *c = &ctx;

@@ -10,6 +10,13 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
+**The recompiler inside a program (Red, 29 December).** Andrei wants OpenDemolition's recompiled version to stay a choice in its start window. A program with generated code in it is made from the game and cannot be handed out. So [`--translate`](translate.md) builds one with the recompiler in it, which translates the executable from the player's disc as it starts.
+
+- **It is the second half of the recompiler,** in C: [`runtime/translate`](../runtime/translate). It finds the same functions and has the same places to go on at, so [both do the same to the cycle](translate.md#how-it-was-checked) and have the same fingerprints. **Whoever changes `recomp/sh4` has to change it as well.** `tools/test_runtime.py` compares the two with made-up functions, and makes no use of a game.
+- **Is that a JIT?** It makes machine code at run time, but all of it at once, before the game begins, and nothing is translated after that. It does what a compiler does with the generated C, at another time and on another computer. The sentences in [architecture.md](architecture.md) and the README that said "no JIT" say this now.
+- **What it cannot do:** the frame clock with its list of waiting loops, so a mixed build with part of a port in it cannot be made this way. And overlays that a game loads later, but `recomp/sh4` cannot do that either.
+- **Found on the way, in `emit.py`:** a branch into the slot behind a call or a conditional branch did that instruction twice. Demolition has no such place, and its generated code is the same as before.
+
 **Widescreen, and doing something aside (Red, 29 December).** The window can have [any shape](play.md#the-pictures-shape) now (`--aspect`), up to four times as wide as high. A native game can draw more for it. OpenDemolition does, in all its matches. For whoever works here next:
 
 - **The game's own run never changes.** `kr_state_aside` ([state.md](state.md#aside)) calls a function and puts everything back afterwards, for 0.03 ms and the pages that it wrote. `kr_picture_aside` is for a picture drawn that way. The renderer shows it in place of the game's next one, in the order in which they were begun, and takes the registers from the game's own. So comparing with the original, rewinding, snapshots and online play stay as they were, and each player may have a window of another shape.

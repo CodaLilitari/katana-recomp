@@ -101,6 +101,15 @@ class EntryBlocks(unittest.TestCase):
                 self.assertIn("KR_POLL_AT", source)
                 self.assertNotIn("KR_IDLE_AT", source)
 
+    def test_a_slot_that_something_goes_to_is_done_once_either_way(self):
+        # tst r4,r4; bt 1008; tst r5,r5; bf.s 100e; add #1,r6 (1008: the slot); add #2,r6; nop; rts; nop
+        source = self._source(0x2448, 0x8901, 0x2558, 0x8F02, 0x7601, 0x7602, 0x0009, 0x000B, 0x0009)
+        first, by_itself = source.split("L_00001008:;")
+        self.assertEqual((first.count("c->r[6] += 0x00000001u;"), by_itself.count("c->r[6] += 0x00000001u;")), (1, 1))
+        # Whoever does not take the branch has done the slot already, and goes on behind it.
+        self.assertIn("goto L_0000100a;", first[first.index("c->r[6] += 0x00000001u;"):])
+        self.assertLess(by_itself.index("c->r[6] += 0x00000001u;"), by_itself.index("L_0000100a:;"))
+
     def test_reserved_entry_emits_a_trap_instead_of_an_undefined_label(self):
         binary = Binary(b"\x00\x00", 0x1000)
         analysis = discover(binary, [binary.base], scan_pointers=False, scan_gaps=False)

@@ -43,9 +43,6 @@ uint8_t *kr_p4 = controls;
 #endif
 static uint32_t kr_holly[0x1000];   /* 0x005F6800-0x005F9FFF */
 
-extern const kr_fn_entry kr_fn_table[];
-extern const uint32_t kr_fn_count;
-
 #ifndef KR_STANDALONE
 /* device behaviour, kr_dev.c */
 int kr_dev_read(kr_ctx *c, uint32_t a, uint32_t size, uint32_t *v);
@@ -566,9 +563,6 @@ static kr_fn find_copy(uint32_t target) {
     }
     return found;
 }
-
-extern const kr_fn_entry kr_continuation_table[];
-extern const uint32_t kr_continuation_count;
 
 static kr_fn lookup_continuation(uint32_t target) {
     uint32_t lo = 0, hi = kr_continuation_count;

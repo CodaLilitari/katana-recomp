@@ -35,6 +35,7 @@ Every claim in `docs/` should point at something checkable: a manual section, an
 
 - Runtime and generated code: C11. The recompiler and the analysis tools: Python 3.10+, standard library preferred; name any extra dependency at the top of the script.
 - Tools that read game files must be read-only.
+- The recompiler is there twice, in Python for the C ([`recomp/sh4`](recomp/sh4)) and in C for [a program that translates by itself](docs/translate.md) ([`runtime/translate`](runtime/translate)). Both have to do the same to the cycle, or two players would not stay in step. Whoever changes one changes the other. `tools/test_runtime.py` compares them.
 - The runtime must stay deterministic for a given input stream (see architecture.md): no wall-clock time, host thread order or uninitialised memory may reach game-visible state.
 
 ## Credits

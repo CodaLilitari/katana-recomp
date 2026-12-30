@@ -15,7 +15,7 @@ katana-recomp makes native PC programs of Dreamcast games built on Sega's Katana
 
 ## 1. Game code, recompiled
 
-- The game's SH-4 machine code is translated ahead of time into C, one C function per game function, and compiled with the runtime. Nothing decodes SH-4 instructions at run time: there is no interpreter and no JIT.
+- The game's SH-4 machine code is translated ahead of time into C, one C function per game function, and compiled with the runtime. Nothing decodes SH-4 instructions while the game runs: there is no interpreter, and nothing is compiled along the way. The C is made from the game, so it cannot be handed out. A program that is to be handed out can have the recompiler in it instead, which then translates the executable on the player's own disc, [all of it once, before the game starts](translate.md).
 - Registers live in a context structure: `R0`–`R15` and the banked `R0`–`R7`, `SR` (with `T`, `S`, `M`, `Q`), `GBR`, `VBR`, `MACH`/`MACL`, `PR`, `FPSCR`, `FPUL`, and both floating-point banks.
 - Memory accesses to main RAM (16 MB, physical area 3 and its mirrors) take a fast path straight into a host array. Other addresses go through the runtime, which is where library-owned buffers and the hardware fallback are handled. In [operand cache RAM mode](graphics-trace.md), the virtual address selects one of two 4 KiB banks before the ordinary physical-address mask applies.
 - The FPU's meaning depends on `FPSCR.PR`, `SZ` and `FR`: the same opcode is a single- or double-precision operation, or a 32- or 64-bit move. The recompiler tracks the mode through each function and emits the right operation; where it cannot prove the mode, it emits a checked version and logs it.

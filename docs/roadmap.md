@@ -24,6 +24,7 @@ The design is in [architecture.md](architecture.md). The first game is Star Wars
 
 - [x] C emitter: delay slots, the `SR` flags, `MAC`, both FPU precisions and move sizes (checked at run time for now), store queues (`recomp/sh4/emit.py`, `tools/recompile.py`)
 - [x] Dispatch table for indirect jumps; hard errors with addresses for unknown targets
+- [x] [A program with the recompiler in it](translate.md), which can be handed out: it translates the executable from the player's disc as it starts, for x86-64 and 64-bit ARM, and does the same as the generated C (29 December)
 - [ ] Static FPU mode tracking, to drop the run-time PR/SZ checks
 - [ ] Ahead-of-time modules for code loaded at run time
 - [x] Compare [17 integer instruction forms](integer-tests.md) against an independent calculation using synthetic inputs

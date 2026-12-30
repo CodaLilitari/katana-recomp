@@ -19,6 +19,7 @@ PATH_TO/kr_play ../dc-work/boot/1ST_READ.BIN --disc ../dc-work/tracks
 - **Windows:** download an SDL3 development archive from the [SDL releases](https://github.com/libsdl-org/SDL/releases) (`SDL3-devel-…-VC.zip` for Clang, `…-mingw.zip` for GCC), unpack it outside the checkout and pass its folder with `--sdl`. The build copies `SDL3.dll` next to `kr_play.exe`.
 - **Windows from Linux:** `--cc x86_64-w64-mingw32-gcc --sdl DIR` with the unpacked `mingw` archive cross-compiles the same program.
 - The build is optimised (`-O2`) and has no tracing. On two cores Demolition's 30 MB of generated C takes a little over a minute.
+- **To hand it out:** a program with recompiled code in it is made from the game. [`--translate`](translate.md) builds one that has nothing of the game, and translates the player's own disc as it starts.
 
 For a **mixed** build on the [frame clock](port.md), pass `--define KR_FRAME_CLOCK` and the game’s waiting loops with `--waits PATH`. The latter can be repeated. Use the same `KR_PATIENCE` as in port checks. The [standalone build](standalone.md) selects the frame clock itself and has no translated waits. Changes to clock policy or program identity separate online sessions.
 

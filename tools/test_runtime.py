@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import random
 import re
 import struct
 import subprocess
@@ -498,6 +499,71 @@ def check_toolchain(cc, tmp, env):
     print("Native replacement through the build helper passed")
 
 
+def check_translator(cc, tmp, env, flags, libs):
+    """Made-up functions by the C that tools/recompile.py writes and by the translator in the runtime (docs/translate.md)"""
+    sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+    import made_up
+    from recomp.sh4.analysis import Binary, discover, written_literals
+
+    folder = Path(tmp) / "translator"
+    folder.mkdir()
+    data, entries = made_up.executable(1, 250)
+    native = {e: "native_one" for e in entries[7::23]}
+    other = entries[len(entries) // 2]
+    native[other] = "native_other"
+    (folder / "made up.bin").write_bytes(data)
+    (folder / "entries.txt").write_text("".join(f"{e:x}\n" for e in entries), encoding="ascii")
+    (folder / "native.csv").write_text("address,function\n" + "".join(f"{e:08x},{f}\n" for e, f in native.items()), encoding="ascii")
+    (folder / "kr_replaced.c").write_text(
+        '#include "kr_translate.h"\nvoid native_one(kr_ctx *c);\nvoid native_other(kr_ctx *c);\n'
+        "const kr_fn_entry kr_replaced[] = {" + ", ".join(f"{{0x{e:08x}u, {f}}}" for e, f in native.items()) +
+        f"}};\nconst uint32_t kr_replaced_count = {len(native)}u;\n", encoding="ascii")
+    subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/recompile.py", folder / "made up.bin", "--out", folder / "generated",
+                    "--per-file", "100", "--overrides", folder / "native.csv"], check=True, env=env, timeout=120, stdout=subprocess.PIPE)
+    (folder / "originals.c").write_text(f'#include "funcs.h"\nconst kr_fn_entry originals[] = {{{{0x{other:08x}u, f_{other:08x}}}}};\n')
+    runtime = [ROOT / "tests/translate_run.c", *(ROOT / "runtime/src" / f"kr_{m}.c" for m in CORE)]
+    said = {}
+    for name, sources, more in (
+            ("as C", [folder / "originals.c", *sorted((folder / "generated").glob("*.c"))], ["-fno-strict-aliasing", "-w", "-I", folder / "generated"]),
+            ("translated", [folder / "kr_replaced.c", *sorted((ROOT / "runtime/translate").glob("*.c"))],
+             ["-fno-strict-aliasing", "-DKR_TRANSLATES", "-I", ROOT / "runtime/translate"])):
+        exe = folder / (name + (".exe" if os.name == "nt" else ""))
+        subprocess.run([cc, *flags, *more, *runtime, *sources, *libs, "-o", exe], check=True, cwd=folder, timeout=600)
+        result = subprocess.run([exe, folder / "made up.bin", folder / "entries.txt", "1", "8", f"{entries[0]:x}", f"{other:x}"],
+                                cwd=folder, env=env, capture_output=True, text=True, timeout=300)
+        if result.returncode:
+            raise RuntimeError(f"made-up functions {name}: {result.returncode}\n{result.stderr[-2000:]}")
+        said[name] = result.stdout.splitlines()
+    one, two = said["as C"], said["translated"]
+    differ = [(a, b) for a, b in zip(one, two) if a != b]
+    if differ or len(one) != len(two) or len(one) < 8 * len(entries):
+        raise RuntimeError(f"{len(differ)} of {len(one)} and {len(two)} calls differ\n" + "\n".join(sum(differ[:4], ())))
+
+    # Both halves of the recompiler find the same functions, also where there is no sense in what they find.
+    for seed in range(24):
+        rnd = random.Random(seed)
+        size = rnd.choice((2, 30, 300, 3000, 12000)) + rnd.randrange(8)
+        start = rnd.randrange(0, len(data) - size) & ~1
+        part, base = bytearray(data[start:start + size]), rnd.choice((made_up.BASE + start, 0x0C010000, 0xAC010000, 0x10000))
+        for _ in range(size // rnd.choice((30, 300)) if seed % 4 else 0):
+            part[rnd.randrange(size)] ^= 1 << rnd.randrange(8)
+        (folder / "damaged.bin").write_bytes(part)
+        result = subprocess.run([exe, folder / "damaged.bin", f"{base:x}"], cwd=folder, env=env, capture_output=True, text=True, timeout=60)
+        found = discover(Binary(bytes(part), base), [base])
+        lines = []
+        for entry in sorted(found.functions):
+            f = found.functions[entry]
+            tables = {at: (0 if len(to) == 1 else -1, to) for at, to in f.braf_targets.items()} | {
+                at: (4, to) for at, (_, _, to) in f.absolute_tables.items()}
+            lines.append(f"{entry:08x}" + "".join(f" {a:x}" for a in sorted(f.instrs)) + "".join(
+                f" {'whole' if kind == 4 else 'table'} {at:x}" + "".join(f" {t & 0xFFFFFFFF:x}" for t in to)
+                for at, (kind, to) in sorted(tables.items())))
+        lines += [f"written {at:x}" for at in sorted(written_literals(found))]
+        if result.returncode or result.stdout.splitlines() != lines:
+            raise RuntimeError(f"damaged executable {seed}: the translator finds other functions ({result.returncode})")
+    print(f"Translator tests passed: {len(one) - 2} calls of made-up functions")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc", default=os.environ.get("CC", "clang" if os.name == "nt" else "cc"))
@@ -586,6 +652,7 @@ def main():
             else:
                 subprocess.run([exe], check=True, cwd=tmp, env=env, timeout=60)    # "stack" takes 7 s
         check_toolchain(args.cc, tmp, env)
+        check_translator(args.cc, tmp, env, flags, libs)
         # Run the full synthetic scene and pin the decoded RGB, independent
         # of host-specific PNG compression or stdout redirection.
         subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/preview.py", "demo", "--cc", args.cc],

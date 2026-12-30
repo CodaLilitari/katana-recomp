@@ -108,6 +108,8 @@ class FunctionEmitter:
                     edge(a, self.b.canon(static))
         self.continuations = sorted(continuations)
         self.labels.update(continuations)
+        # A slot that something goes to is emitted a second time, by itself. What follows it has to be reached without that.
+        self.labels.update(s + 2 for s in self.slots & self.labels if s + 2 in self.fn.instrs)
 
     def _works_near(self, a: int) -> bool:
         """Whether the instruction at a sends a store queue or loads an address in the cache's RAM."""
@@ -177,6 +179,8 @@ class FunctionEmitter:
             ends = ins.mnem in ("bra", "rts", "rte", "jmp", "braf")
             if not ends and nxt not in self.fn.instrs:
                 out.append("    " + self._fallthrough(nxt))
+            elif not ends and ins.has("delay") and a + 2 in self.labels:
+                out.append(f"    goto L_{nxt:08x};   /* past the slot, which is a label as well */")
             i += 1
         out.append("}")
         return "\n".join(out) + "\n"

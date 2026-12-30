@@ -156,6 +156,11 @@ def main(argv=None):
     parser.add_argument("binary", nargs="?", type=input_file, help="local SH-4 boot executable for recompilation")
     parser.add_argument("--standalone", action="store_true",
                         help="build only the port's C code and native services, without a boot file or recompiler")
+    parser.add_argument("--translate", action="store_true",
+                        help="a player that has nothing of the game in it, and translates the boot executable from the disc as it "
+                             "starts (docs/translate.md). Needs --boot-sha256 and --boot-bytes")
+    parser.add_argument("--boot-sha256", metavar="HEX", help="for --translate: the executable that it is made for")
+    parser.add_argument("--boot-bytes", type=positive, metavar="N", help="and its size")
     parser.add_argument("--scratch", type=Path, help="external build parent (default: system temp)")
     parser.add_argument("--cc", default=os.environ.get("CC", "clang" if os.name == "nt" else "cc"),
                         help="GCC or Clang executable name or path (default: CC, then clang or cc)")
@@ -188,8 +193,10 @@ def main(argv=None):
     parser.add_argument("--discard-intermediates", action="store_true",
                         help="only retain the executable after compiling in a fresh temporary subdirectory")
     args = parser.parse_args(argv)
-    if args.standalone == (args.binary is not None):
-        parser.error("choose either a local boot executable or --standalone")
+    if [args.standalone, args.translate, args.binary is not None].count(True) != 1:
+        parser.error("choose either a local boot executable, --translate or --standalone")
+    if args.translate and not (args.boot_bytes and re.fullmatch(r"[0-9a-fA-F]{64}", args.boot_sha256 or "")):
+        parser.error("--translate needs to know the boot executable: --boot-sha256 with its 64 digits, and --boot-bytes")
     if not 0 <= args.base <= 0xFFFFFFFF:
         parser.error("--base must be a 32-bit address")
     cc = shutil.which(args.cc)
