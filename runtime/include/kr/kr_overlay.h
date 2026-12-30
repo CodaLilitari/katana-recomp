@@ -101,7 +101,7 @@ void kr_overlay_register_view_key(void (*pressed)(void));
 typedef struct {
     float x, y;                      /* in the game's picture, 640 by 480. A wide window has more at both sides. */
     unsigned port;                   /* whose controller it is, 0 to 3 */
-    int moved;                       /* since the last time */
+    int moved;                       /* since the last time, by more than a mouse may tremble */
     unsigned pressed, held;          /* 1 the left button, 2 the right one, 4 the middle one: since the last time, and now */
     int notches;                     /* how far the wheel was turned since then, above 0 away from the player */
 } kr_pointer;

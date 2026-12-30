@@ -159,13 +159,15 @@ def check_changed_bindings(run, exe, boot, tmp, env):
 POINTER_LINE = re.compile(r"^pointer: (.*)$", re.M)
 # Steering at first, then a menu that one can point at from frame 20 up to 60, with another one of the overlay's over it for a while.
 POINTER_RUN = ("2:mp9/9,5:mx6,8:m+1,18:m+3,22:mp100/50.5,24:m+1,26:m-1,28:m+3,28:m-3,30:w2,30:w-1,32:w-1,34:m+2,37:m-2,39:mp-20/470,"
-               "41:+Escape,42:-Escape,46:mp300/200,47:m+1,48:m-1,49:+Escape,49:-Escape,58:m+1,62:mx-6,64:m-1,66:m+1,67:m-1,70:+F10,71:-F10,"
+               "40:mp-18/469,41:mp-20/471,41:+Escape,42:-Escape,43:mp-18/472,"                  # It trembles, but for the last time.
+               "46:mp300/200,47:m+1,48:m-1,49:+Escape,49:-Escape,58:m+1,62:mx-6,64:m-1,66:m+1,67:m-1,70:+F10,71:-F10,"
                "72:mx6,73:m+1,74:m-1,75:mx6,77:+Escape")
 POINTER_SAID = ["frame 22, port 0, at 100.0 50.5, moved, pressed 0, held 0, turned 0", "frame 24, port 0, at 100.0 50.5, pressed 1, held 1, turned 0",
                 "frame 25, port 0, at 100.0 50.5, pressed 0, held 1, turned 0", "frame 28, port 0, at 100.0 50.5, pressed 2, held 0, turned 0",
                 "frame 30, port 0, at 100.0 50.5, pressed 0, held 0, turned 1", "frame 32, port 0, at 100.0 50.5, pressed 0, held 0, turned -1",
                 "frame 34, port 0, at 100.0 50.5, pressed 4, held 4, turned 0", "frame 35, port 0, at 100.0 50.5, pressed 0, held 4, turned 0",
                 "frame 36, port 0, at 100.0 50.5, pressed 0, held 4, turned 0", "frame 39, port 0, at -20.0 470.0, moved, pressed 0, held 0, turned 0",
+                "frame 43, port 0, at -18.0 472.0, moved, pressed 0, held 0, turned 0",
                 "frame 58, port 0, at 300.0 200.0, pressed 1, held 1, turned 0", "frame 59, port 0, at 300.0 200.0, pressed 0, held 1, turned 0"]
 POINTER_PADS = [(5, 0, 0xC0, 0, 0), (6, 0, 0x80, 0, 0), (8, 0, 0x80, 0, 0xFF),      # What is held when the menu comes is let go of.
                 (18, 0, 0x80, 0xFF, 0xFF), (20, 0, 0x80, 0, 0), (24, 4, 0x80, 0, 0), (25, 0, 0x80, 0, 0), (28, 2, 0x80, 0, 0), (29, 0, 0x80, 0, 0),

@@ -1074,7 +1074,7 @@ static int pointer_free;                    /* It is the player's now. */
 static int pointer_wanted = 1;              /* The window may hold it else, unless F10 has let it go. */
 static Uint64 pointer_moved_at;
 static int pointer_comes_back;              /* for so many readings: SDL puts it where it was before the window held it. That is no movement. */
-enum { ARROW_STAYS_MS = 3000, COMES_BACK_IN = 3, STAGED_POINTER = 0x4B52 };
+enum { ARROW_STAYS_MS = 3000, COMES_BACK_IN = 3, TREMBLES = 4, STAGED_POINTER = 0x4B52 };
 
 void kr_overlay_register_pointer(int (*is_free)(void), uint16_t (*does)(const kr_pointer *p)) {
     pointer_is_free = is_free;
@@ -1137,15 +1137,20 @@ static void look_at_pointer(int modal) {
     arrow = shown;
 }
 
-/* Where it is in the game's picture. A script says that itself. */
-static void place_pointer(const SDL_Event *e) {
+/* Where it is in the game's picture. A script says that itself. Returns whether it has moved. One that only trembles has not, or it would
+ * choose something over and over while the player uses the keys. */
+static int place_pointer(const SDL_Event *e) {
+    static float counted_x, counted_y;
     int width = 0, height = 0;
     SDL_GetWindowSize(window, &width, &height);
     if (e->motion.which == STAGED_POINTER) pointer.x = e->motion.x, pointer.y = e->motion.y;
     else kr_gl_window_to_virtual(width, height, e->motion.x, e->motion.y, &pointer.x, &pointer.y);
-    if (pointer_comes_back && e->motion.which != STAGED_POINTER) return;
+    if (pointer_comes_back && e->motion.which != STAGED_POINTER) return 0;
+    if (SDL_fabsf(pointer.x - counted_x) + SDL_fabsf(pointer.y - counted_y) < TREMBLES) return 0;
+    counted_x = pointer.x, counted_y = pointer.y;
     pointer.moved = 1;
     pointer_moved_at = SDL_GetTicks() | 1u;
+    return 1;
 }
 static void press_pointer(unsigned button, int down) {
     unsigned bit = button == SDL_BUTTON_LEFT ? KR_POINTER_LEFT : button == SDL_BUTTON_RIGHT ? KR_POINTER_RIGHT :
@@ -1700,7 +1705,7 @@ static void read_input(void) {
                 SDL_strlcpy(ev.text, e.text.text, sizeof ev.text);
                 kr_overlay_dispatch_event(&ev);
             } else if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-                if (e.type == SDL_EVENT_MOUSE_MOTION) place_pointer(&e);
+                if (e.type == SDL_EVENT_MOUSE_MOTION && !place_pointer(&e)) continue;
                 kr_overlay_event ev = {
                     .type = e.type == SDL_EVENT_MOUSE_MOTION ? KR_EV_MOUSE_MOVE : KR_EV_MOUSE_DOWN,
                     .mouse_x = pointer.x, .mouse_y = pointer.y,
