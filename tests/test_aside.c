@@ -88,7 +88,13 @@ static void word_keep(void *user, uint8_t *out) { grows.kept++; word_save(user, 
 static void word_back(void *user, const uint8_t *in) { (void)user; grows.back++; memcpy(&kept_word, in, 4); }
 static void word_drop(void *user, const uint8_t *in) { (void)user; (void)in; grows.dropped++; }
 
-static uint32_t left_alone, only_rewound;
+static uint32_t left_alone, only_rewound, only_rewound_by_code;
+static size_t code_size(void *user) { (void)user; return 4; }
+static void code_save(void *user, uint8_t *out) { memcpy(out, user, 4); }
+static int code_load(void *user, const uint8_t *in, size_t size, int apply) {
+    if (apply && size == 4) memcpy(user, in, 4);
+    return 1;
+}
 
 static unsigned written;                    /* how often write_all has run */
 static void write_all(kr_ctx *c, void *user) {
@@ -130,6 +136,7 @@ static void write_all(kr_ctx *c, void *user) {
     grows.size = 300;
     memset(grows.bytes, 9, sizeof grows.bytes);
     kept_word = 8;
+    only_rewound = 9;
 
     for (unsigned i = 0; i < 16; i++) c->r[i] ^= 0x5A5A5A5Au, c->fr[i] = ~c->fr[i], c->xf[i] = 0;
     c->pr = c->macl = c->mach = c->gbr = 1;
@@ -145,6 +152,8 @@ static void check_memories(void) {
     kr_state_part_keep("kept-word", &(kr_state_keep){4, word_keep, word_back, word_drop});
     kr_state_block("left-alone", &left_alone, sizeof left_alone, KR_STATE_GAME | KR_STATE_NOT_ASIDE);
     kr_state_block("only-rewound", &only_rewound, sizeof only_rewound, KR_STATE_HOST | KR_STATE_REWIND_ONLY);
+    kr_state_part("rewound-by-code", &(kr_state_code){code_size, code_save, code_load, &only_rewound_by_code},
+                  KR_STATE_HOST | KR_STATE_REWIND_ONLY);
     fill();
     for (unsigned i = 0; i < 16; i++) game.r[i] = random_word(), game.fr[i] = random_word(), game.xf[i] = random_word();
     kr_write32(&game, 0xFF00001Cu, 0x21);                                       /* half of the operand cache is memory */
@@ -174,7 +183,7 @@ static void check_memories(void) {
     CHECK(!kr_aside && !memcmp(&context, &game, sizeof game) && fegetround() == FE_TONEAREST);
     CHECK(!memcmp(ram, kr_ram, 16u << 20) && !memcmp(vram, kr_vram_ptr(), 8u << 20));
     CHECK(!memcmp(pages, kr_ram_pages, sizeof pages));
-    CHECK(grows.size == 100 && !grows.bytes[0] && kept_word == 7);
+    CHECK(grows.size == 100 && !grows.bytes[0] && kept_word == 7 && !only_rewound);
     CHECK(grows.kept == 3 && grows.back == 2 && grows.dropped == 2);            /* one more is the checkpoint's */
     CHECK(kr_state_hash(&game, ALL) == before && !kr_state_unmarked());
 
@@ -190,12 +199,12 @@ static void check_memories(void) {
 
 /* The check of it finds what is not put back. */
 static void change_what_is_left_alone(kr_ctx *c, void *user) { (void)c; (void)user; left_alone++; }
-static void change_what_is_rewound(kr_ctx *c, void *user) { (void)c; (void)user; only_rewound++; }
+static void change_what_is_rewound(kr_ctx *c, void *user) { (void)c; (void)user; only_rewound_by_code++; }
 static void write_behind_its_back(kr_ctx *c, void *user) { (void)c; (void)user; kr_ram[0x123456] ^= 1; }
 static void check_the_check(void) {
     fprintf(stderr, "(Three changes that are not put back follow, on purpose.)\n");
     CHECK(kr_state_aside(&game, change_what_is_left_alone, NULL) && left_alone == 1 && kr_state_unmarked() == 1);
-    CHECK(kr_state_aside(&game, change_what_is_rewound, NULL) && only_rewound == 1 && kr_state_unmarked() == 2);
+    CHECK(kr_state_aside(&game, change_what_is_rewound, NULL) && only_rewound_by_code == 1 && kr_state_unmarked() == 2);
     CHECK(kr_state_aside(&game, write_behind_its_back, NULL) && kr_state_unmarked() == 3);
     kr_state_verify_pages(0);
     CHECK(kr_state_aside(&game, change_what_is_left_alone, NULL) && left_alone == 2 && kr_state_unmarked() == 3);

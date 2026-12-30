@@ -22,7 +22,8 @@
  * copied as it is, and a part with code saves and loads itself. Parts marked GAME are
  * what the game can observe, and are what kr_state_hash covers; HOST parts (the mixer's
  * voices, a front end's counters) are restored too but not hashed. A part that is only good for
- * going back in this very run is marked REWIND_ONLY: it is in no snapshot.
+ * going back in this very run is marked REWIND_ONLY: it is in no snapshot. C that stands for a game's own can keep something in a
+ * block like that which the game does not know of.
  *
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */

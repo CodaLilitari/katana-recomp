@@ -668,8 +668,10 @@ int kr_aside;
 int kr_core_begin_aside(void);
 unsigned kr_core_end_aside(void);
 
+/* One with code that is only for rewinding stands for something of the host's, which nothing done aside changes. */
 static int comes_back(const part *p) {
-    return !p->pages && !(p->flags & (KR_STATE_FILE_ONLY | KR_STATE_REWIND_ONLY | KR_STATE_NOT_ASIDE));
+    return !p->pages && !(p->flags & (KR_STATE_FILE_ONLY | KR_STATE_NOT_ASIDE)) &&
+           !(p->flags & KR_STATE_REWIND_ONLY && p->has_code);
 }
 
 /* What each part is now, to compare */
