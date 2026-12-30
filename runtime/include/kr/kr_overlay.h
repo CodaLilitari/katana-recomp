@@ -91,6 +91,34 @@ void kr_overlay_register_rumble(unsigned (*strength)(struct kr_ctx *c, unsigned 
  * for a player whose bindings use it (docs/input.md), and in a game that registers nothing. */
 void kr_overlay_register_view_key(void (*pressed)(void));
 
+/* Register at startup how a mouse is used in the menus of a game, as people expect it on a PC: with an arrow that points at things.
+ *
+ * `is_free` says whether the arrow is the player's now. If not, the window holds it as long as the bindings use the mouse, for steering
+ * and firing. `does` is asked for each reading of the controls while it is free, with what the mouse has done since the last one. It
+ * returns the buttons of a controller that this stands for, as in kr_input.h, and they are held for this reading along with whatever
+ * else the player holds. So it is the same as if the player had pressed them, online and in a rollback as well, and neither
+ * function may change anything in the game. What has been drawn where is best noted while the game draws. */
+typedef struct {
+    float x, y;                      /* in the game's picture, 640 by 480. A wide window has more at both sides. */
+    unsigned port;                   /* whose controller it is, 0 to 3 */
+    int moved;                       /* since the last time */
+    unsigned pressed, held;          /* 1 the left button, 2 the right one, 4 the middle one: since the last time, and now */
+    int notches;                     /* how far the wheel was turned since then, above 0 away from the player */
+} kr_pointer;
+enum { KR_POINTER_LEFT = 1, KR_POINTER_RIGHT = 2, KR_POINTER_MIDDLE = 4 };
+void kr_overlay_register_pointer(int (*is_free)(void), uint16_t (*does)(const kr_pointer *p));
+
+/* Register at startup what Esc does if it shall not quit wherever one is. `does` is asked when it is pressed. It returns 0 if the program
+ * shall end now. Else it puts the buttons of a controller into `buttons`, and they are held for two readings: the one that pauses, say,
+ * or the one that goes back. An overlay that has the keyboard gets Esc itself (KR_OVK_BACK). */
+void kr_overlay_register_escape(int (*does)(uint16_t *buttons));
+
+/* Register at startup that a player can write a name with the keyboard in a menu that was made for a pad. While `wants` says so, for the
+ * player with the keyboard (0 to 3), a key that writes something is not what it is bound to. `written` gets it instead: a letter in lower
+ * case, a digit, a sign or a space, as the keyboard's layout has it, or 8 for Backspace. Enter, Esc, the arrows and all others stay what
+ * they are. This does not go the way of the controllers, so nobody else online would know of it: want nothing there. */
+void kr_overlay_register_writing(int (*wants)(unsigned port), void (*written)(unsigned port, uint32_t character));
+
 /* Register game overlay callbacks (drawn after kr_gl_render into the internal FBO). */
 void kr_overlay_register(void (*on_draw)(void),
                          int (*on_event)(const kr_overlay_event *ev),

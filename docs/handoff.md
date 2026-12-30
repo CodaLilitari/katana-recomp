@@ -10,6 +10,13 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
+**Changing the controls, and a mouse for menus (Red, 30 December).** Andrei asked for keys that players can choose and for more use of the mouse. Both are in [input.md](input.md).
+
+- **A window can change bindings** without knowing what a file looks like: [four functions](input.md#a-window-for-it) say what something is bound to, name what was pressed, and put a line into a text. `kr_input.c` still needs nothing else of Katana, so a program can be linked with it alone. The player reads changed files again when its window gets the keyboard back.
+- **A game's menus can be pointed at** ([how](input.md#menus-that-can-be-pointed-at)). The game says when the arrow is free and which buttons the mouse stands for, and that is all. If something else ever wants to press buttons for the player, do it the same way: into the reading of the controls, before it is sent to the others and before the game sees it.
+- **Esc can do something else than quit**, and letters can be letters where a game asks for a name, if it registers that.
+- **SDL puts the pointer back where it was** when the window stops holding it, and reports that as a movement. The first three readings after that do not count as one. Without that a menu that comes up chooses whatever is there.
+
 **The recompiler inside a program (Red, 29 December).** Andrei wants OpenDemolition's recompiled version to stay a choice in its start window. A program with generated code in it is made from the game and cannot be handed out. So [`--translate`](translate.md) builds one with the recompiler in it, which translates the executable from the player's disc as it starts.
 
 - **It is the second half of the recompiler,** in C: [`runtime/translate`](../runtime/translate). It finds the same functions and has the same places to go on at, so [both do the same to the cycle](translate.md#how-it-was-checked) and have the same fingerprints. **Whoever changes `recomp/sh4` has to change it as well.** `tools/test_runtime.py` compares the two with made-up functions, and makes no use of a game.

@@ -919,6 +919,9 @@ void kr_overlay_register_net_features(uint64_t revision, uint8_t (*probe)(void))
 uint8_t kr_overlay_net_features(void) { return 0; }
 void kr_overlay_register_rumble(unsigned (*strength)(kr_ctx *c, unsigned port)) { (void)strength; }
 void kr_overlay_register_view_key(void (*pressed)(void)) { (void)pressed; }
+void kr_overlay_register_pointer(int (*is_free)(void), uint16_t (*does)(const kr_pointer *p)) { (void)is_free; (void)does; }
+void kr_overlay_register_escape(int (*does)(uint16_t *buttons)) { (void)does; }
+void kr_overlay_register_writing(int (*wants)(unsigned port), void (*written)(unsigned port, uint32_t character)) { (void)wants; (void)written; }
 void kr_overlay_register(void (*on_draw)(void),
                          int (*on_event)(const kr_overlay_event *ev),
                          int (*is_modal)(void)) {

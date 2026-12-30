@@ -35,7 +35,7 @@ For a **mixed** build on the [frame clock](port.md), pass `--define KR_FRAME_CLO
 | Tab (hold) | Fast forward |
 | F5, F9 | Save the game's state, load it back ([below](#save-states)) |
 | F8 | Another view, in a game that has one (`kr_overlay_register_view_key` in [kr_overlay.h](../runtime/include/kr/kr_overlay.h)), unless the bindings use the key |
-| F10, F11, F12, Esc | Let go of or take the mouse, full screen, save the frame as `katana-frame-NNN.ppm`, quit |
+| F10, F11, F12, Esc | Let go of or take the mouse, full screen, save the frame as `katana-frame-NNN.ppm`, quit, or [what the game wants there](input.md#menus-that-can-be-pointed-at) |
 
 That is the built-in table. `--bindings FILE` changes it and can give the mouse a part: buttons, the wheel, and steering. [Keyboard, mouse and gamepads](input.md) has the file format, how the mouse steers and how all of it is checked. A game project keeps the file that suits its game.
 

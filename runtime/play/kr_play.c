@@ -1065,14 +1065,99 @@ static void open_pads(void) {
     SDL_free(ids);
 }
 
-/* Take or let go of the pointer. Only bindings that use the mouse take it at all. */
-static void hold_mouse(int hold) {
-    hold = hold && kr_input_wants_mouse();
+/* The menus of a game that can be pointed at (kr_overlay.h) */
+static int (*pointer_is_free)(void);
+static uint16_t (*pointer_does)(const kr_pointer *p);
+static kr_pointer pointer;
+static float pointer_turned;                /* of a notch of its wheel */
+static int pointer_free;                    /* It is the player's now. */
+static int pointer_wanted = 1;              /* The window may hold it else, unless F10 has let it go. */
+static Uint64 pointer_moved_at;
+static int pointer_comes_back;              /* for so many readings: SDL puts it where it was before the window held it. That is no movement. */
+enum { ARROW_STAYS_MS = 3000, COMES_BACK_IN = 3, STAGED_POINTER = 0x4B52 };
+
+void kr_overlay_register_pointer(int (*is_free)(void), uint16_t (*does)(const kr_pointer *p)) {
+    pointer_is_free = is_free;
+    pointer_does = does;
+}
+
+static int (*escape_does)(uint16_t *buttons);
+static struct { uint16_t buttons; int readings; } escape;           /* what it holds, and for how many more */
+void kr_overlay_register_escape(int (*does)(uint16_t *buttons)) { escape_does = does; }
+static void press_escape(void) {
+    escape.buttons = 0;
+    if (!escape_does || !escape_does(&escape.buttons)) finish(0);
+    escape.readings = 2;
+}
+
+static int (*writing_wanted)(unsigned port);
+static void (*writing_goes_to)(unsigned port, uint32_t character);
+void kr_overlay_register_writing(int (*wants)(unsigned port), void (*written)(unsigned port, uint32_t character)) {
+    writing_wanted = wants;
+    writing_goes_to = written;
+}
+/* Returns whether a key was one that writes, and is done with. One that is held writes again and again, but not the one that has opened
+ * the menu. */
+static int write_with(const SDL_KeyboardEvent *key) {
+    static SDL_Scancode writes;
+    if (!key->repeat) writes = SDL_SCANCODE_UNKNOWN;
+    else if (key->scancode != writes) return 0;
+    unsigned port = net ? kr_net_port(net) : (unsigned)kr_input_keyboard_port();
+    if (!writing_wanted || !writing_wanted(port)) return 0;
+    SDL_Keycode character = SDL_GetKeyFromScancode(key->scancode, SDL_KMOD_NONE, false);
+    if (character != SDLK_BACKSPACE && (character < SDLK_SPACE || character >= SDLK_DELETE)) return 0;
+    writes = key->scancode;
+    writing_goes_to(port, character);
+    return 1;
+}
+
+/* Take the pointer or let it go. Only bindings that use the mouse take it at all. */
+static void hold_mouse(void) {
+    int hold = pointer_wanted && !pointer_free && kr_input_wants_mouse();
     if (hold == mouse_held) return;
     mouse_held = hold;
     if (!SDL_SetWindowRelativeMouseMode(window, hold) && hold)
         fprintf(stderr, "katana-recomp: the pointer cannot be held in the window: %s\n", SDL_GetError());
     if (!hold) kr_input_release_mouse();       /* keys held meanwhile stay held */
+    pointer_comes_back = hold ? 0 : COMES_BACK_IN;
+}
+static void want_mouse(int wanted) {
+    pointer_wanted = wanted;
+    hold_mouse();
+}
+
+/* Once for each reading: whose it is now, and whether the arrow is seen. One that does not move is soon in the way. */
+static void look_at_pointer(int modal) {
+    static int arrow = 1;
+    pointer_free = modal || (pointer_is_free && pointer_is_free());
+    if (pointer_comes_back) pointer_comes_back--;
+    hold_mouse();
+    int shown = !mouse_held && pointer_moved_at && SDL_GetTicks() - pointer_moved_at < ARROW_STAYS_MS;
+    if (shown != arrow) shown ? SDL_ShowCursor() : SDL_HideCursor();
+    arrow = shown;
+}
+
+/* Where it is in the game's picture. A script says that itself. */
+static void place_pointer(const SDL_Event *e) {
+    int width = 0, height = 0;
+    SDL_GetWindowSize(window, &width, &height);
+    if (e->motion.which == STAGED_POINTER) pointer.x = e->motion.x, pointer.y = e->motion.y;
+    else kr_gl_window_to_virtual(width, height, e->motion.x, e->motion.y, &pointer.x, &pointer.y);
+    if (pointer_comes_back && e->motion.which != STAGED_POINTER) return;
+    pointer.moved = 1;
+    pointer_moved_at = SDL_GetTicks() | 1u;
+}
+static void press_pointer(unsigned button, int down) {
+    unsigned bit = button == SDL_BUTTON_LEFT ? KR_POINTER_LEFT : button == SDL_BUTTON_RIGHT ? KR_POINTER_RIGHT :
+                   button == SDL_BUTTON_MIDDLE ? KR_POINTER_MIDDLE : 0;
+    if (down) pointer.pressed |= bit, pointer.held |= bit;
+    else pointer.held &= ~bit;
+}
+static void turn_pointer(float notches) {
+    pointer_turned += notches;
+    int whole = (int)pointer_turned;
+    pointer.notches += whole;
+    pointer_turned -= (float)whole;
 }
 
 /* The bindings files, each with the time when it was written. A program that changes them may run beside the game, so they are looked at
@@ -1107,7 +1192,7 @@ static void look_at_bindings(void) {
     }
     if (!changed || !kr_input_load_again(paths, bindings_file_count)) return;
     fputs("katana-recomp: input: the bindings have changed\n", stderr);
-    hold_mouse(1);
+    want_mouse(1);
 }
 
 /* KR_PLAY_INPUT: things a person would do, at given frames, put on SDL's own queue so that
@@ -1115,7 +1200,8 @@ static void look_at_bindings(void) {
  * frames not decreasing. A frame is numbered as KR_MAPLE_SCRIPT numbers it, the virtual
  * clock over the frame length, so an event and a script entry with the same number reach
  * the game on the same controller poll. WHAT is +KEY or -KEY (a key by its bindings-file name), m+N or m-N
- * (mouse button N), mxN (the mouse moved N counts right), wN (N wheel notches), f- and f+ (the
+ * (mouse button N), mxN (the mouse moved N counts right), mpX/Y (the arrow is at X, Y in the
+ * game's picture), wN (N wheel notches), f- and f+ (the
  * window lost the keyboard, or got it), p+ or p- (a gamepad plugged in or pulled out), b+N or b-N
  * (its button N) and aN=V (its axis N at V). Up to eight staged gamepads: P/ before p, b
  * or a names gamepad P, 1 to 8 (2/b+0); without it, gamepad 1. */
@@ -1167,9 +1253,12 @@ static void play_staged(void) {
         /* Keys and the mouse are matched on the whole of what, which cannot begin with a
          * number, so only a gamepad can be numbered. */
         if ((what[0] == '+' || what[0] == '-') && kr_input_key_named(what + 1) >= 0) {
+            static bool is_down[SDL_SCANCODE_COUNT];
             e.type = what[0] == '+' ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
             e.key.scancode = (SDL_Scancode)kr_input_key_named(what + 1);
             e.key.down = what[0] == '+';
+            e.key.repeat = e.key.down && is_down[e.key.scancode];        /* once more without having been let go, as SDL has it */
+            is_down[e.key.scancode] = e.key.down;
         } else if (what[0] == 'm' && (what[1] == '+' || what[1] == '-')) {
             e.type = what[1] == '+' ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
             e.button.button = (Uint8)atoi(what + 2);
@@ -1177,6 +1266,11 @@ static void play_staged(void) {
         } else if (what[0] == 'm' && what[1] == 'x') {
             e.type = SDL_EVENT_MOUSE_MOTION;
             e.motion.xrel = (float)atof(what + 2);
+        } else if (what[0] == 'm' && what[1] == 'p' && strchr(what, '/')) {
+            e.type = SDL_EVENT_MOUSE_MOTION;
+            e.motion.which = STAGED_POINTER;
+            e.motion.x = (float)atof(what + 2);
+            e.motion.y = (float)atof(strchr(what, '/') + 1);
         } else if (what[0] == 'w') {
             e.type = SDL_EVENT_MOUSE_WHEEL;
             e.wheel.y = (float)atof(what + 1);
@@ -1571,6 +1665,7 @@ static void read_input(void) {
         SDL_StopTextInput(window);
         modal_text_active = 0;
     }
+    look_at_pointer(modal);
     play_staged();
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED) {
@@ -1605,15 +1700,10 @@ static void read_input(void) {
                 SDL_strlcpy(ev.text, e.text.text, sizeof ev.text);
                 kr_overlay_dispatch_event(&ev);
             } else if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-                int ww = 0, wh = 0;
-                SDL_GetWindowSize(window, &ww, &wh);
-                float vx = 0, vy = 0;
-                kr_gl_window_to_virtual(ww, wh,
-                    e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.x : e.button.x,
-                    e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.y : e.button.y, &vx, &vy);
+                if (e.type == SDL_EVENT_MOUSE_MOTION) place_pointer(&e);
                 kr_overlay_event ev = {
                     .type = e.type == SDL_EVENT_MOUSE_MOTION ? KR_EV_MOUSE_MOVE : KR_EV_MOUSE_DOWN,
-                    .mouse_x = vx, .mouse_y = vy,
+                    .mouse_x = pointer.x, .mouse_y = pointer.y,
                     .mouse_btn = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? (int)e.button.button : 0
                 };
                 kr_overlay_dispatch_event(&ev);
@@ -1646,9 +1736,9 @@ static void read_input(void) {
             finish(0);
             break;
         case SDL_EVENT_KEY_DOWN:
-            if (e.key.repeat) break;
+            if (write_with(&e.key) || e.key.repeat) break;
             if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
-                finish(0);
+                press_escape();
             } else if (e.key.scancode == SDL_SCANCODE_F5) {
                 save_wanted = 1;                      /* at the next safe point */
             } else if (e.key.scancode == SDL_SCANCODE_F8 && view_key && !kr_input_wants_key(SDL_SCANCODE_F8)) {
@@ -1656,7 +1746,7 @@ static void read_input(void) {
             } else if (e.key.scancode == SDL_SCANCODE_F9) {
                 load_wanted = !net;                   /* online, every machine would have to load it */
             } else if (e.key.scancode == SDL_SCANCODE_F10) {
-                hold_mouse(!mouse_held);
+                want_mouse(!pointer_wanted);
             } else if (e.key.scancode == SDL_SCANCODE_F11) {
                 fullscreen = !fullscreen;
                 SDL_SetWindowFullscreen(window, fullscreen);
@@ -1674,23 +1764,31 @@ static void read_input(void) {
             break;
         case SDL_EVENT_MOUSE_MOTION:
             if (mouse_held) kr_input_mouse_motion(e.motion.xrel, e.motion.yrel);
+            else place_pointer(&e);
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            /* A click on a window that let the pointer go takes it back, and is not a press. */
+            /* A click on a window that let the pointer go takes it back, and is not a press, but in a menu that can be pointed at. */
             if (mouse_held) kr_input_mouse_button(e.button.button, 1);
-            else hold_mouse(1);
+            else if (pointer_free) press_pointer(e.button.button, 1);
+            else want_mouse(1);
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
             kr_input_mouse_button(e.button.button, 0);
+            press_pointer(e.button.button, 0);
             break;
-        case SDL_EVENT_MOUSE_WHEEL:
-            if (mouse_held)
-                kr_input_mouse_wheel(e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y);
+        case SDL_EVENT_MOUSE_WHEEL: {
+            float notches = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+            if (mouse_held) kr_input_mouse_wheel(notches);
+            else if (pointer_free) turn_pointer(notches);
             break;
+        }
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             /* No key-up comes for a key let go elsewhere. A staged run loses the keyboard only
              * where its script says so, whatever somebody does with the windows meanwhile. */
-            if (!staged || e.window.data1) kr_input_release_all();
+            if (!staged || e.window.data1) {
+                kr_input_release_all();
+                pointer.held = 0;
+            }
             break;
         case SDL_EVENT_GAMEPAD_ADDED:
             add_pad(e.gdevice.which);
@@ -1716,6 +1814,17 @@ static void read_input(void) {
 
     kr_input_state now[KR_INPUT_PORTS];
     kr_input_ports(now);
+    if (pointer_free && pointer_does && !modal) {
+        int whose = kr_input_keyboard_port();                /* Online it is A here, whoever the player is. */
+        pointer.port = net ? kr_net_port(net) : (unsigned)whose;
+        now[whose].buttons |= pointer_does(&pointer);
+    }
+    pointer.moved = pointer.notches = 0;
+    pointer.pressed = 0;
+    if (escape.readings) {
+        now[kr_input_keyboard_port()].buttons |= escape.buttons;
+        escape.readings--;
+    }
     if (modal && !net) {
         /* While modal overlay is open, keep game pads neutral so the menu behind stays still. */
         for (int port = 0; port < players; port++)
@@ -2928,7 +3037,7 @@ int main(int argc, char **argv) {
                                                        resident_count ? pack_resident : NULL});
     if (!agent_stdio) {
         open_pads();
-        hold_mouse(1);
+        hold_mouse();
     }
 
     kr_mixer_set_hd(hd_audio && !mute && !unthrottled);

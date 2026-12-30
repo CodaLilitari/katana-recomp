@@ -156,6 +156,59 @@ def check_changed_bindings(run, exe, boot, tmp, env):
     return None
 
 
+POINTER_LINE = re.compile(r"^pointer: (.*)$", re.M)
+# Steering at first, then a menu that one can point at from frame 20 up to 60, with another one of the overlay's over it for a while.
+POINTER_RUN = ("2:mp9/9,5:mx6,8:m+1,18:m+3,22:mp100/50.5,24:m+1,26:m-1,28:m+3,28:m-3,30:w2,30:w-1,32:w-1,34:m+2,37:m-2,39:mp-20/470,"
+               "41:+Escape,42:-Escape,46:mp300/200,47:m+1,48:m-1,49:+Escape,49:-Escape,58:m+1,62:mx-6,64:m-1,66:m+1,67:m-1,70:+F10,71:-F10,"
+               "72:mx6,73:m+1,74:m-1,75:mx6,77:+Escape")
+POINTER_SAID = ["frame 22, port 0, at 100.0 50.5, moved, pressed 0, held 0, turned 0", "frame 24, port 0, at 100.0 50.5, pressed 1, held 1, turned 0",
+                "frame 25, port 0, at 100.0 50.5, pressed 0, held 1, turned 0", "frame 28, port 0, at 100.0 50.5, pressed 2, held 0, turned 0",
+                "frame 30, port 0, at 100.0 50.5, pressed 0, held 0, turned 1", "frame 32, port 0, at 100.0 50.5, pressed 0, held 0, turned -1",
+                "frame 34, port 0, at 100.0 50.5, pressed 4, held 4, turned 0", "frame 35, port 0, at 100.0 50.5, pressed 0, held 4, turned 0",
+                "frame 36, port 0, at 100.0 50.5, pressed 0, held 4, turned 0", "frame 39, port 0, at -20.0 470.0, moved, pressed 0, held 0, turned 0",
+                "frame 58, port 0, at 300.0 200.0, pressed 1, held 1, turned 0", "frame 59, port 0, at 300.0 200.0, pressed 0, held 1, turned 0"]
+POINTER_PADS = [(5, 0, 0xC0, 0, 0), (6, 0, 0x80, 0, 0), (8, 0, 0x80, 0, 0xFF),      # What is held when the menu comes is let go of.
+                (18, 0, 0x80, 0xFF, 0xFF), (20, 0, 0x80, 0, 0), (24, 4, 0x80, 0, 0), (25, 0, 0x80, 0, 0), (28, 2, 0x80, 0, 0), (29, 0, 0x80, 0, 0),
+                (30, 0x10, 0x80, 0, 0), (31, 0, 0x80, 0, 0), (32, 0x20, 0x80, 0, 0), (33, 0, 0x80, 0, 0), (34, 0x400, 0x80, 0, 0), (37, 0, 0x80, 0, 0),
+                (41, 8, 0x80, 0, 0), (43, 0, 0x80, 0, 0), (58, 4, 0x80, 0, 0), (59, 0, 0x80, 0, 0),
+                (62, 0, 0x40, 0, 0), (63, 0, 0x80, 0, 0), (66, 0, 0x80, 0, 0xFF), (67, 0, 0x80, 0, 0),
+                (75, 0, 0xC0, 0, 0), (76, 0, 0x80, 0, 0)]
+
+
+def check_pointer(run, exe, boot, tmp, env):
+    """Menus that one can point at: who has the mouse when, what the game is told of it, what it presses, and Esc."""
+    path = tmp / "pointer.txt"
+    path.write_text("right-trigger = mouse:left\nleft-trigger = mouse:right\nmouse-steer = turn\nmouse-turn = 12\n", encoding="ascii")
+    result = subprocess.run([*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "90", "--bindings", path], cwd=tmp,
+                            env={**env, "KR_LOG_INPUT": "1", "KR_PLAY_INPUT": POINTER_RUN, "AFTERGLOW_POINTER": "20:60", "AFTERGLOW_MENU": "45:55"},
+                            capture_output=True, text=True, timeout=120)
+    log = result.stdout + result.stderr
+    said, got = POINTER_LINE.findall(log), [(int(m[1]), int(m[2], 16), int(m[3], 16), int(m[5], 16), int(m[6], 16)) for m in INPUT_LINE.finditer(log)]
+    if result.returncode or said != POINTER_SAID or got != POINTER_PADS or not re.search(r"\b78 frames", log):
+        return f"menus to point at: status {result.returncode},\n" + "\n".join(map(str, [*said, *got])) + f"\n{log}"
+    return None
+
+
+def check_writing(run, exe, boot, tmp, env):
+    """A menu that asks for a name from frame 20 up to 40, for the player on port B: letters are letters then, and what else a key does stays."""
+    path = tmp / "writing.txt"
+    path.write_text("players = 2\nkeyboard = B\n", encoding="ascii")
+    staged = ("10:+J,12:-J,18:+D,18:+Space,21:-D,22:+Space,23:+Space,24:-Space,25:+J,26:-J,27:+1,28:-1,29:+Backspace,30:+Backspace,31:-Backspace,"
+              "32:+Enter,33:-Enter,34:+Left,35:-Left,36:+F1,36:-F1,37:+W,41:-W,45:+J,47:-J")
+    result = subprocess.run([*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "60", "--bindings", path], cwd=tmp,
+                            env={**env, "KR_LOG_INPUT": "1", "KR_PLAY_INPUT": staged, "AFTERGLOW_WRITES": "20:40"}, capture_output=True, text=True, timeout=120)
+    log = result.stdout + result.stderr
+    said = [(int(f), int(p), int(c)) for f, p, c in re.findall(r"^written: frame (\d+), port (\d+), (\d+)$", log, re.M)]
+    got = [(int(m[1]), m[2], int(m[3], 16)) for m in PORT_LINE.finditer(log)]
+    # The space at 18 is A, and stays that until it is let go of, however long that takes.
+    pads = [(10, "B", 4), (12, "B", 0), (18, "B", 0x84), (21, "B", 4), (24, "B", 0), (32, "B", 8), (33, "B", 0), (34, "B", 0x40), (35, "B", 0),
+            (45, "B", 4), (47, "B", 0)]
+    if (result.returncode or got != pads or INPUT_LINE.search(log) or
+            said != [(frame, 1, ord(c)) for frame, c in ((25, "j"), (27, "1"), (29, "\b"), (30, "\b"), (37, "w"))]):
+        return f"a menu to write in: status {result.returncode},\n{said}\n{got}\n{log}"
+    return None
+
+
 def check_input(run, exe, boot, tmp, env):
     """Run the play build with staged input. Returns what is wrong, or None."""
     for name, bindings, staged, expected, expected_ports in INPUT_RUNS:
@@ -1176,6 +1229,7 @@ def main(argv=None):
             shutil.copy2(frame, args.keep / "frame.ppm")
         wrong_textures = check_textures(wrapper, exe, boot, tmp, env, frame)
         wrong_input = (check_input(wrapper, exe, boot, tmp, env) or check_changed_bindings(wrapper, exe, boot, tmp, env)
+                       or check_pointer(wrapper, exe, boot, tmp, env) or check_writing(wrapper, exe, boot, tmp, env)
                        or check_focus(wrapper, exe, boot, tmp, env))
         wrong_vibration = check_vibration(wrapper, exe, boot, tmp, env)
         wrong_states = check_states(wrapper, exe, boot, tmp, env)

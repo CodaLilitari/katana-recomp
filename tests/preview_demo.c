@@ -329,6 +329,29 @@ static int between(unsigned from, unsigned to) {
 
 static int menu_open(void) { return between(menu_from, menu_to); }
 
+/* Menus that one can point at, from one frame up to another: AFTERGLOW_POINTER=FROM:TO. The left button is A, the right one B, the middle
+ * one X for as long as it is down, and the wheel goes up and down. Esc is Start there, and quits elsewhere. */
+static unsigned pointer_from, pointer_to;
+static int pointer_is_free(void) { return between(pointer_from, pointer_to); }
+static uint16_t pointer_does(const kr_pointer *p) {
+    if (p->moved || p->pressed || p->held || p->notches)
+        fprintf(stderr, "pointer: frame %u, port %u, at %.1f %.1f%s, pressed %u, held %u, turned %d\n", (unsigned)(kr_cycles / KR_FRAME_CYCLES), p->port,
+                (double)p->x, (double)p->y, p->moved ? ", moved" : "", p->pressed, p->held, p->notches);
+    return (uint16_t)((p->pressed & KR_POINTER_LEFT ? 4u : 0) | (p->pressed & KR_POINTER_RIGHT ? 2u : 0) | (p->held & KR_POINTER_MIDDLE ? 0x400u : 0) |
+                      (p->notches > 0 ? 0x10u : p->notches < 0 ? 0x20u : 0));
+}
+static int escape_does(uint16_t *buttons) {
+    *buttons = 8;
+    return pointer_is_free();
+}
+
+/* A menu that asks for a name: AFTERGLOW_WRITES=FROM:TO */
+static unsigned writes_from, writes_to;
+static int writes(unsigned port) { (void)port; return between(writes_from, writes_to); }
+static void written(unsigned port, uint32_t character) {
+    fprintf(stderr, "written: frame %u, port %u, %u\n", (unsigned)(kr_cycles / KR_FRAME_CYCLES), port, (unsigned)character);
+}
+
 /* What a game does with its controllers' motors: AFTERGLOW_SHAKES=PORT:FROM:TO:STRENGTH, several with commas */
 static unsigned shakes(kr_ctx *c, unsigned port) {
     unsigned strongest = 0;
@@ -359,6 +382,13 @@ static void start(kr_ctx *c) {
     const char *menu = getenv("AFTERGLOW_MENU");
     if (menu && sscanf(menu, "%u:%u", &menu_from, &menu_to) == 2) kr_overlay_register(NULL, menu_event, menu_open);
     if (getenv("AFTERGLOW_SHAKES")) kr_overlay_register_rumble(shakes);
+    const char *writing = getenv("AFTERGLOW_WRITES");
+    if (writing && sscanf(writing, "%u:%u", &writes_from, &writes_to) == 2) kr_overlay_register_writing(writes, written);
+    const char *pointer = getenv("AFTERGLOW_POINTER");
+    if (pointer && sscanf(pointer, "%u:%u", &pointer_from, &pointer_to) == 2) {
+        kr_overlay_register_pointer(pointer_is_free, pointer_does);
+        kr_overlay_register_escape(escape_does);
+    }
 #endif
     kr_write32(c, 0xFF000038u, 0x10);
 #ifdef AFTERGLOW_AGAIN

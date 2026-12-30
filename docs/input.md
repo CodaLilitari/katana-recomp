@@ -15,7 +15,7 @@ The [play build](play.md) gives the game up to four Dreamcast controllers, one p
 
 **Every gamepad connected plays the one controller.** Pads can be plugged in and pulled out while the game runs, up to eight at once. Buttons held on any of them are held, and the stick pushed furthest wins. The mouse does nothing until a bindings file gives it a part, and a file can [give players 2 to 4 their own controllers](#two-to-four-players).
 
-The window keeps six keys for itself, and they cannot be bound: Esc quits, F5 saves the game's state and F9 loads it back ([save states](state.md)), F10 lets go of the mouse or takes it again, F11 switches full screen, and F12 saves the frame. In a game that has more than one view F8 changes it, unless the bindings use that key.
+The window keeps six keys for itself, and they cannot be bound: Esc quits, or does [what a game wants there](#menus-that-can-be-pointed-at), F5 saves the game's state and F9 loads it back ([save states](state.md)), F10 lets go of the mouse or takes it again, F11 switches full screen, and F12 saves the frame. In a game that has more than one view F8 changes it, unless the bindings use that key.
 
 ## A bindings file
 
@@ -90,6 +90,21 @@ A file that binds a mouse button or sets `mouse-steer` makes the window hold the
 
 Keys or a pad's stick and the mouse add up, and stop at the stick's end. Only sideways movement steers.
 
+### Menus that can be pointed at
+
+A console's menus are made for a pad. A game can have the mouse in them all the same, with an arrow and clicks, as people expect it on a PC. `kr_overlay_register_pointer` ([`kr_overlay.h`](../runtime/include/kr/kr_overlay.h)) takes two functions for that:
+
+- **`is_free`** says whether the arrow is the player's now. While it is, the window lets go of the mouse whatever the bindings say, and nothing that it does steers or fires. When it is not, a menu that has closed for a match, the window takes it again. What was held at that moment is let go of, so the click that begins a match is no shot, and the last shot no click.
+- **`does`** is asked for each reading of the controls while the arrow is free. It is told where that is in the game's picture, what is pressed and how far the wheel was turned, and returns the controller's buttons that this stands for. They reach the game as if the player had pressed them on a pad. So nothing of it has to be known to the other players online, and the game's own menus stay as they are.
+
+Neither may change anything in the game. How a game knows what is where is its own affair. OpenDemolition's port notes it as it draws ([`port/pointer.h`](https://github.com/CodaLilitari/OpenDemolition/blob/main/port/pointer.h)): the place of each line, and how many presses away from the chosen one it is.
+
+An arrow that has not moved for three seconds is hidden, in every game, until it moves again.
+
+**Esc** quits, which on a PC is rarely what somebody wants who is in the middle of a match. With `kr_overlay_register_escape` a game has it press a button there, Start or B say, and quit only from its first page.
+
+**Names.** On a console one goes through the alphabet for each letter. While a game that has called `kr_overlay_register_writing` asks for a name, the keys that write something do not do what they are bound to, and the game gets the characters. Enter, Esc and the arrows stay as they are. This is for menus that nobody else has part in: the characters do not go through a controller, so online nobody else would know of them.
+
 ## Vibration
 
 A game that says how strongly the motors in its controllers run has the player's gamepad shake. Its C registers a function for that when it starts, `kr_overlay_register_rumble` ([`kr_overlay.h`](../runtime/include/kr/kr_overlay.h)). The window asks it once for each frame it shows, for each port: 0 to 255. The game does not notice, so its state and [online play](online.md) stay as they are. Frames that are only [played again](online.md#rollback) shake nothing.
@@ -130,7 +145,7 @@ pads = A B         # a gamepad each; the keyboard plays alongside the first
 ## How it is checked
 
 - **[`tests/test_input.c`](../tests/test_input.c)** runs with the other suites in `tools/test_runtime.py`. It covers every built-in binding, the dead zone, several pads at once and a pad pulled out, the file format with 40 wrong files that must change nothing, the wheel's presses, both ways of steering with exact stick positions, one to four players with the keyboard and the pads on every kind of port (24 more wrong files), presses shorter than a frame, and which gamepad each player has in hand, and what a window for the bindings needs: a value for every line, a name for all that can be bound and read back, and 18 files with one line changed. 136 deliberate faults in `kr_input.c` each make it fail.
-- **[`tools/test_play.py`](../tools/test_play.py)** then checks the path through SDL. It builds the play program around the test scene and stages input on SDL's own event queue: key presses, mouse movement, buttons and wheel, losing the keyboard, and SDL virtual gamepads that are plugged in, used and pulled out, up to three at once for three players. It compares each controller the game would be given, frame by frame, with what is expected, also after it has changed the bindings file while the program ran. 19 deliberate faults in the window's side of this each make it fail, among them counting frames by the window's own calls, every port reporting as B, and a gamepad taking the highest free number. It also has the scene run its controllers' motors, for a moment and for long, for one player and for two, with frames played again, in a game that stands still, and online, and compares what each virtual gamepad is told and when. 17 deliberate faults in that each make it fail.
+- **[`tools/test_play.py`](../tools/test_play.py)** then checks the path through SDL. It builds the play program around the test scene and stages input on SDL's own event queue: key presses, mouse movement, buttons and wheel, losing the keyboard, and SDL virtual gamepads that are plugged in, used and pulled out, up to three at once for three players. It compares each controller the game would be given, frame by frame, with what is expected, also after it has changed the bindings file while the program ran. Then the scene pretends to have a menu that can be pointed at, for a while, and the test looks at what it is told of the mouse, what that presses, who has the mouse before and after, and what Esc does. 17 deliberate faults in that each make it fail. In another it asks for a name, with 9 faults more. 19 deliberate faults in the window's side of this each make it fail, among them counting frames by the window's own calls, every port reporting as B, and a gamepad taking the highest free number. It also has the scene run its controllers' motors, for a moment and for long, for one player and for two, with frames played again, in a game that stands still, and online, and compares what each virtual gamepad is told and when. 17 deliberate faults in that each make it fail.
 - **[`tools/bindings.py`](../tools/bindings.py)**, the checker that needs no play build, is tested by `tests/test_bindings.py` with the other Python tests.
 - **Stick positions do not depend on the game.** A recompiled program sets the processor's rounding as its own arithmetic needs, often towards zero, and that reaches host code called from it. `kr_input_frame` puts rounding to nearest for itself and restores what it found.
 
@@ -150,9 +165,10 @@ KR_LOG_INPUT=1 KR_PLAY_INPUT="60:+Enter,66:-Enter,120:mx40,130:m+1,140:m-1" kr_p
 
 | `WHAT` | Stages |
 | --- | --- |
-| `+KEY`, `-KEY` | a key going down or up, by its bindings-file name (the window's own keys too) |
+| `+KEY`, `-KEY` | a key going down or up, by its bindings-file name (the window's own keys too). `+KEY` for one that is still down is a repetition |
 | `m+N`, `m-N` | mouse button N going down or up (1 left, 2 middle, 3 right) |
 | `mxN` | the mouse moving N counts to the right (negative: left) |
+| `mpX/Y` | the arrow being at X, Y in the game's picture, for [menus that can be pointed at](#menus-that-can-be-pointed-at) |
 | `wN` | N wheel notches away from you (negative: towards you) |
 | `f-`, `f+` | the window losing the keyboard, or getting it back |
 | `p+`, `p-` | a gamepad plugged in or pulled out |
