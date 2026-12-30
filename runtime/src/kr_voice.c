@@ -123,6 +123,12 @@ void kr_voice_pitch(unsigned number, int octave, unsigned fraction) {
     now.voices[number].step = step_of(octave, fraction);
 }
 
+void kr_voice_pitch_heard(unsigned number, int octave, unsigned fraction) {
+    if (number >= KR_VOICES) return;
+    mix();
+    kr_mixer_pitch(number, (unsigned)octave, fraction);
+}
+
 void kr_voice_start(unsigned number, int loops, uint32_t from, uint32_t to) {
     if (number >= KR_VOICES) return;
     mix();

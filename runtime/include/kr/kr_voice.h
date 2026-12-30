@@ -35,6 +35,8 @@ void *kr_voice_edit(uint32_t at, uint32_t bytes);
 void kr_voice_open(unsigned voice, uint32_t at, uint32_t bytes, unsigned format, int octave, unsigned fraction);
 void kr_voice_close(unsigned voice);           /* has none any more */
 void kr_voice_pitch(unsigned voice, int octave, unsigned fraction);
+/* The same only for the ear, until the next of those: for the game the voice goes on as it does, and ends when it does. */
+void kr_voice_pitch_heard(unsigned voice, int octave, unsigned fraction);
 /* The two for a number of samples a second, with the rounding of the AUDIO64 library */
 void kr_voice_pitch_of(uint32_t rate, int *octave, unsigned *fraction);
 

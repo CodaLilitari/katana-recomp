@@ -110,6 +110,10 @@ static void pitches(void) {
     kr_voice_pitch(0, -1, 512);
     at(4000);
     CHECK(kr_voice_position(0) == 1000 + 2000 + 1500);
+    kr_voice_pitch_heard(0, 3, 7);                  /* The game does not hear that. */
+    kr_voice_pitch_heard(64, 3, 7);
+    at(6000);
+    CHECK(kr_voice_position(0) == 1000 + 2000 + 3000);
 }
 
 static void sound_memory(void) {
