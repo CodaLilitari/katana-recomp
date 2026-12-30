@@ -142,7 +142,8 @@ static char saved_boot[2048];                /* active boot path (non-player mod
 static char saved_bindings[2048];            /* active bindings path */
 static char saved_textures[2048];            /* active texture pack path */
 static unsigned saved_scale = 2, saved_msaa;
-static int saved_wide;
+static const char *aspect;                   /* --aspect: the shape of the picture. NULL is the console's own */
+static int follows_window;                   /* --aspect window: that of the window, whatever that is */
 static int online_relaunch_pending;
 static kr_online_launch_req online_relaunch_req;
 static int leave_online_pending;
@@ -217,7 +218,7 @@ static void tell(const char *format, ...) {
  * value is a path, which options.txt gives relative to the program's folder. */
 static int takes_value(const char *a) {
     static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
-        "--cdda", "--ramp", "--scale", "--msaa", "--frames", "--load-address", "--states", "--host", "--join",
+        "--cdda", "--ramp", "--scale", "--msaa", "--aspect", "--frames", "--load-address", "--states", "--host", "--join",
         "--relay", "--room", "--online-players", "--input-delay", "--rollback", "--rollback-check", "--load-state",
         "--save-state", "--probe", "--shot", "--present-shot"};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
@@ -868,6 +869,9 @@ static void finish(int status) {
             (unsigned long long)s->triangles, (unsigned long long)s->batches,
             (unsigned long long)s->texture_decodes, (unsigned long long)s->dropped,
             (unsigned long long)s->unsupported);
+    if (s->other_pictures || s->missed_pictures)
+        fprintf(stderr, "katana-recomp: %llu pictures drawn for the window's shape, %llu left as the game has them\n",
+                (unsigned long long)s->other_pictures, (unsigned long long)s->missed_pictures);
     if (cinema_lines)
         fprintf(stderr, "katana-recomp: HD cinematics: %llu movie draws, %llu reconstructions at %u lines\n",
                 (unsigned long long)s->cinema_draws, (unsigned long long)s->cinema_frames, cinema_lines);
@@ -1386,7 +1390,7 @@ static void execute_relaunch(const kr_online_launch_req *req) {
     argv_new[n++] = "--scale"; argv_new[n++] = scale_buf;
     snprintf(msaa_buf, sizeof msaa_buf, "%u", saved_msaa);
     argv_new[n++] = "--msaa"; argv_new[n++] = msaa_buf;
-    if (saved_wide) argv_new[n++] = "--wide";
+    if (aspect) { argv_new[n++] = "--aspect"; argv_new[n++] = (char *)aspect; }
     if (fullscreen) argv_new[n++] = "--fullscreen";
     if (!vsync) argv_new[n++] = "--no-vsync";
     if (mute) argv_new[n++] = "--mute";
@@ -2061,6 +2065,37 @@ static void on_safe_point(kr_ctx *c, void *user) {
     if (rollback_check) check_safe_point(c);         /* last: it may go back */
 }
 
+/* ---- the picture's shape ------------------------------------------------------------------------------ */
+
+/* --aspect: 16:9, 64:27 and so on, or the window's */
+static int read_aspect(void) {
+    unsigned width, height;
+    char more;
+    follows_window = !strcmp(aspect, "window");
+    if (follows_window) return 1;
+    if (sscanf(aspect, "%5u:%5u%c", &width, &height, &more) != 2 || !width || !height) return 0;
+    kr_gl_shape(width, height);
+    return 1;
+}
+
+static void follow_window(void) {
+    int w, h;
+    if (follows_window && SDL_GetWindowSizeInPixels(window, &w, &h) && w > 0 && h > 0) kr_gl_shape((unsigned)w, (unsigned)h);
+}
+
+/* As large as the picture is at this scale, if there is room for that. A window that decides about the picture is 16:9 at first. */
+static void first_size(unsigned scale, int *width, int *height) {
+    if (follows_window) kr_gl_shape(16, 9);
+    unsigned w = (640u + 2u * kr_gl_beside(640, 480)) * scale, h = 480u * scale;
+    SDL_Rect room;
+    if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &room) && room.w > 0 && w > (unsigned)room.w) {
+        h = h * (unsigned)room.w / w;
+        w = (unsigned)room.w;
+    }
+    *width = (int)w;
+    *height = (int)h;
+}
+
 /* ---- host hooks ------------------------------------------------------------------------------------- */
 
 /* Optional local test driver. Commands use only stdin and stdout from the
@@ -2159,6 +2194,7 @@ static void on_vblank(kr_ctx *c) {
     if (unthrottled) pace.deadline = 0;
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
+    follow_window();
     kr_gl_present(w, h);
     if (save_present) {
         char name[64];
@@ -2203,6 +2239,13 @@ static void on_vblank(kr_ctx *c) {
     if (frame_limit && frame >= frame_limit && !rollback) finish(0);   /* rollback: at its safe point, once final */
 }
 
+/* Nobody sees the pictures of frames that are played again, but the last of them may still be on their way when that is over. */
+#define ON_THEIR_WAY 3u
+static int on_picture_aside(int begins) {
+    return kr_gl_picture_aside(begins, !again || frame + ON_THEIR_WAY > head || shots_done < shot_count);
+}
+static void on_picture_keep(uint32_t to) { kr_gl_picture_keep(to, !again); }     /* It has it since the first time. */
+
 static void on_render(int incomplete) {
     requests++;
     int shooting = 0;
@@ -2243,7 +2286,7 @@ static void on_render(int incomplete) {
 }
 
 static const kr_host host = {on_vblank, on_render, kr_gl_pvr_write, kr_gl_ta_begin, kr_gl_picture_pass, kr_gl_ta_parameter,
-                             kr_gl_frame_read};
+                             kr_gl_frame_read, kr_gl_beside, on_picture_aside, on_picture_keep, kr_gl_picture_is_kept};
 
 static void *load_gl(const char *name) {
     return (void *)SDL_GL_GetProcAddress(name);
@@ -2256,7 +2299,8 @@ static int usage(const char *program) {
             "usage: %s [DISC | 1ST_READ.BIN --disc DISC] [--cdda AUDIO] [--ramp MS] [--hd-audio] [--bindings FILE]\n"
             "       [--memory FOLDER] [--textures FOLDER [--preload-textures] [--wait-for-textures]]\n"
             "       [--dump-textures FOLDER] [--preload-chd]\n"
-            "       [--scale N] [--msaa 0|2|4|8] [--hd-picture] [--wide] [--fullscreen] [--no-vsync] [--mute] [--unthrottled]\n"
+            "       [--scale N] [--msaa 0|2|4|8] [--hd-picture] [--aspect W:H|window | --wide] [--fullscreen] [--no-vsync]\n"
+            "       [--mute] [--unthrottled]\n"
             "       [--hd-cinematics | --4k-cinematics | --no-hd-cinematics]\n"
             "       [--agent-stdio]  (isolated offline driver, explicit disc required)\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--present-shot FRAME=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
@@ -2284,6 +2328,8 @@ static int usage(const char *program) {
             "in port A, made if missing; A2.bin to D2.bin are used if they are there.\n"
             "--textures draws a texture pack's PNG images in place of the game's textures;\n"
             "--hd-picture filters the completed picture as it fits the window;\n"
+            "--aspect 16:9 shows more at the left and the right than a console would, for that shape or any\n"
+            "other up to 4:1, and --aspect window for the window's own; --wide is --aspect 16:9;\n"
             "--hd-cinematics or --4k-cinematics filters movie surfaces at 1080 or 2160 lines before drawing;\n"
             "--no-hd-cinematics disables either movie option from options.txt.\n"
             "--present-shot captures that window before swap, by video frame instead of render request;\n"
@@ -2510,7 +2556,7 @@ int main(int argc, char **argv) {
     uint32_t relay_room = 1000u;
     uint32_t base = 0x8C010000u;
     unsigned scale = 2, msaa = 0;
-    int wide = 0, print_bindings = 0;
+    int print_bindings = 0;
     const char *classic_env = getenv("KR_CLASSIC_MODE");
     if (classic_env && classic_env[0] && classic_env[0] != '0') classic_mode = 1;
     if (argc > 0 && argv[0]) SDL_strlcpy(saved_exe, argv[0], sizeof saved_exe);
@@ -2547,10 +2593,11 @@ int main(int argc, char **argv) {
         }
         if (agent_stdio && a[0] == '-' && strcmp(a, "--agent-stdio") &&
             strcmp(a, "--mute") && strcmp(a, "--unthrottled") && strcmp(a, "--no-vsync") &&
-            strcmp(a, "--scale") && strcmp(a, "--wide")) return usage(argv[0]);
+            strcmp(a, "--scale") && strcmp(a, "--wide") && strcmp(a, "--aspect")) return usage(argv[0]);
         if (!strcmp(a, "--agent-stdio") && !in_file) continue;
         if (!strcmp(a, "--fullscreen")) fullscreen = 1;
-        else if (!strcmp(a, "--wide")) wide = 1;
+        else if (!strcmp(a, "--wide")) aspect = "16:9";
+        else if (!strcmp(a, "--aspect") && value) { aspect = value; i++; }
         else if (!strcmp(a, "--classic")) classic_mode = 1;
         else if (!strcmp(a, "--no-port")) {
 #ifdef KR_STANDALONE
@@ -2692,13 +2739,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (scale < 1 || scale > 8 || (hosting && join) || (relay && (hosting || join))) return usage(argv[0]);
+    if (aspect && !read_aspect()) return usage(argv[0]);
     if (rollback_check && (hosting || join || relay || rollback || agent_stdio)) {
         fprintf(stderr, "katana-recomp: --rollback-check is for playing alone, without --host or --join\n");
         return 2;
     }
     saved_scale = scale;
     saved_msaa = msaa;
-    saved_wide = wide;
     /* A memory unit is outside what a checkpoint holds: frames played again would write to it again. */
     if ((hosting || join || relay || rollback_check) && memory_from_file) {
         fprintf(stderr, "katana-recomp: %s: no memory units, whatever options.txt says\n",
@@ -2775,8 +2822,9 @@ int main(int argc, char **argv) {
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (agent_stdio) flags |= SDL_WINDOW_HIDDEN;
     if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
-    window = SDL_CreateWindow(kr_play_name, (int)((wide ? 854u : 640u) * (scale > 2 ? 2 : scale)),
-                              (int)(480u * (scale > 2 ? 2 : scale)), flags);
+    int width, height;
+    first_size(scale > 2 ? 2 : scale, &width, &height);
+    window = SDL_CreateWindow(kr_play_name, width, height, flags);
     context = window ? SDL_GL_CreateContext(window) : NULL;
     if (!context) {
         tell("cannot create an OpenGL 3.3 window: %s", SDL_GetError());
@@ -2786,7 +2834,8 @@ int main(int argc, char **argv) {
     /* Pacing follows the virtual clock. Waiting for the display as well only removes
      * tearing; the deadline below already accounts for the time a swap takes. */
     follow_display(0);
-    kr_gl_configure(msaa, wide);
+    kr_gl_configure(msaa);
+    follow_window();
     if (!kr_gl_init(load_gl, scale) || (texture_pack && !open_pack())) {
         close_window();
         return 1;

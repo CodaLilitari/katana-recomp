@@ -94,7 +94,8 @@ The step from a recompiled game to a port ([port.md](port.md)). Each game writes
 - [x] [Keyboard, mouse and gamepads](input.md) through a table of bindings: a built-in one, a file per game, mouse buttons, wheel and steering, and presses shorter than a frame. Checked by staged input on Linux, and on Windows by computer use; not yet tried by a person or with a physical gamepad
 - [x] [Frames a game reads back](play.md#the-gpu-renderer) from video memory: drawn again on the CPU and written there when the game reads it, the same on every machine
 - [x] [Two to four players](input.md#two-to-four-players): the [controller model](maple.md#ports-b-to-d) answers on ports A to D, and the bindings say which port the keyboard and each gamepad play
-- [ ] Vibration, changing bindings while the game runs, two people on one keyboard
+- [x] [Vibration](input.md#vibration) (29 December)
+- [ ] Changing bindings while the game runs, two people on one keyboard
 - [x] [Texture packs](play.md#texture-packs): textures written out as PNG images named by a digest of the decoded texture, and a pack's images, any size, drawn in their place with mipmaps
 - [x] A dump's list of how each texture is drawn, copies of read-back frames left out, images read in the background, and [a tool that makes a pack with an image model](play.md#upscaling-a-dump-with-a-model)
 - Resolution (an internal scale factor; above 1, [sprites keep the pixels they cover at scale 1](play.md#the-gpu-renderer)) and frame-pacing hooks
@@ -109,4 +110,4 @@ The step from a recompiled game to a port ([port.md](port.md)). Each game writes
 - [x] [Disc images](disc-images.md) read directly: CHD (libchdr) and GDI, the same disc as a track folder
 - [x] [Player mode](play.md#player-mode): start from just the disc, its boot file checked against the build's; options file, log file, message boxes
 - [x] Packages for players, made by each game's own repository: [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition/releases/latest) and [OpenMKGold](https://github.com/CodaLilitari/OpenMKGold/releases/latest) build the player on the player's computer, from their disc
-- [x] Widescreen (`--wide`) and multisampling (`--msaa`), and an overlay for a game's own menus ([`kr_overlay.h`](../runtime/include/kr/kr_overlay.h))
+- [x] [Pictures of any shape](play.md#the-pictures-shape) (`--aspect`), for which native code can draw more [aside](state.md#aside) (29 December), multisampling (`--msaa`), and an overlay for a game's own menus ([`kr_overlay.h`](../runtime/include/kr/kr_overlay.h))

@@ -39,6 +39,16 @@ typedef struct {
      * may write guest memory: a front end that drew the frame the game reads back writes
      * it there, as the console's renderer would have. */
     void (*frame_read)(uint32_t lo, uint32_t hi);
+    /* For native code that can draw more than its picture (kr/kr_picture.h): how many of the picture's pixels there are in the
+     * window at each side of one of this size, */
+    unsigned (*beside)(unsigned width, unsigned height);
+    /* and that it is about to draw one for the window alone, with begins 1. Returns 0 if nobody will see it, and that is all then.
+     * Else it comes through picture_pass and ta_parameter, one picture or several, and these stand in for those that the game
+     * begins afterwards, in the same order. vblank, render and pvr_write are not called meanwhile. With begins 0: it has. */
+    int (*picture_aside)(int begins);
+    /* That the window's picture of the frame buffer at this place is to be kept, and whether there is one (kr_picture_keep) */
+    void (*picture_keep)(uint32_t to);
+    int (*picture_is_kept)(void);
 } kr_host;
 
 /* The structure must outlive the run. Pass NULL to detach. */
@@ -58,6 +68,10 @@ void kr_host_vram_read(uint32_t offset, uint32_t size);
 void kr_dev_picture_pass(int continuation, uint32_t key, unsigned columns, unsigned rows, int presorted);
 void kr_dev_picture_set(uint32_t offset, uint32_t value);
 void kr_dev_render(void);
+unsigned kr_dev_picture_beside(unsigned width, unsigned height);
+int kr_dev_picture_aside(int begins);
+void kr_dev_picture_keep(uint32_t to);
+int kr_dev_picture_is_kept(void);
 
 /* Which revision of the system bus the game finds (0x005F689C). It is the production console's
  * unless a front end says something else before the run. Katana's peripheral library asks the

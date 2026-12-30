@@ -56,6 +56,33 @@ typedef struct {
  * Until then nothing that it is drawn from should change, but what is sent for another number is another picture. */
 void kr_picture_draw(unsigned picture, const kr_picture_look *look);
 
+/* ---- a window that can show more than the game's picture ----
+ * It can be wider, and it can have more pixels. If a game's code can draw what is to the left and to the right of a picture, or
+ * something sharper, it can do so for the window alone. The game itself goes on as ever, and so do a snapshot, a recording and a
+ * player elsewhere whose window has another shape.
+ *
+ * How many of the picture's pixels there are at each side of one of this size, besides it. 0: the window has the picture's shape,
+ * or there is none. This only changes between two frames. */
+unsigned kr_picture_beside(unsigned width, unsigned height);
+
+/* Has draw(c, user) do what the game is about to do up to the end of its next picture, aside (kr_state.h), so that nothing remains
+ * of it but this: the first picture that is begun there is what the window shows in place of the next one that the game begins, the
+ * second in place of the one after that, and so on. Places on them are the game's, so what lies between -beside and 0 is seen now,
+ * and what lies as far behind the right edge. All of kr_picture_look comes from the game's own picture.
+ *
+ * Returns 0 if it has not been done, and then the window shows the game's own: nobody is going to see this one, or kr_state_aside
+ * does nothing in this build. */
+int kr_picture_aside(kr_ctx *c, void (*draw)(kr_ctx *c, void *user), void *user);
+
+/* A game may copy the picture that the screen shows into a texture and draw with that. So this keeps what the window has of the
+ * picture in a frame buffer (`to` in kr_picture_look), as wide and as sharp as it is, until the next call. What is drawn aside can
+ * have it as a texture: KR_PICTURE_KEPT is the last word of the header then, and places go from 0 to 1 all the way from the left
+ * edge of the window to the right one, and from its top to its bottom. Whether there is one: not without a window, and not after a
+ * snapshot has been loaded. */
+void kr_picture_keep(uint32_t to);
+int kr_picture_is_kept(void);
+#define KR_PICTURE_KEPT 0x38000000u             /* a format that no texture has */
+
 #ifdef __cplusplus
 }
 #endif

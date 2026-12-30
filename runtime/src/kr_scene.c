@@ -9,7 +9,7 @@
 #include <string.h>
 
 #define HISTORY 4u
-#define MAX_PARAMETERS 65536u
+#define MAX_PARAMETERS 131072u              /* Console games stay far below half of that. One drawn for a very wide window can need more. */
 #define MAX_REGIONS 8192u
 #define LISTS 5u
 #define EMPTY_PTR 0x80000000u

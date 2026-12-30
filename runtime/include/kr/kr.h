@@ -182,8 +182,9 @@ void kr_sha256(const void *data, size_t size, uint8_t digest[32]);
 #endif
 extern uint8_t *KR_SETTLED kr_ram;   /* 16 MB main RAM */
 /* A byte per 4 KB page of main RAM, set when the page is written: every store below marks
- * it, and so does the runtime where it copies into RAM itself (kr_ram_written). A rewind
- * checkpoint copies only marked pages and clears them (kr_state.h, docs/state.md). */
+ * it, and so does the runtime where it copies into RAM itself (kr_ram_written, and in a native
+ * build before it does: see kr_aside below).
+ * A rewind checkpoint copies only marked pages and clears them (kr_state.h, docs/state.md). */
 extern uint8_t kr_ram_pages[4096];
 void kr_ram_written(uint32_t offset, size_t bytes);
 /* The same for video memory (offsets on the 32-bit path) and sound memory, which only the
@@ -195,6 +196,18 @@ void kr_vram_put(uint32_t address, const uint32_t *words, unsigned count);
 /* and moves one to another place, which may overlap the old one */
 void kr_vram_move(uint32_t to, uint32_t from, uint32_t bytes);
 void kr_sound_ram_written(uint32_t offset, size_t bytes);
+
+/* What a native build does aside is undone afterwards (kr_state_aside in kr_state.h). So while it does, each page is kept as
+ * it is before anything is written there. Stores of recompiled code do not look, for speed: a build with such code does
+ * nothing aside. */
+#ifdef KR_STANDALONE
+extern int kr_aside;
+void kr_keep_page(uint32_t page);                           /* of main RAM */
+#define KR_WRITES_PAGE(page) do { if (kr_aside) kr_keep_page(page); kr_ram_pages[page] = 1; } while (0)
+#else
+#define kr_aside 0
+#define KR_WRITES_PAGE(page) ((void)(kr_ram_pages[page] = 1))
+#endif
 
 uint8_t  kr_read8_slow(kr_ctx *c, uint32_t a);
 uint16_t kr_read16_slow(kr_ctx *c, uint32_t a);
@@ -235,17 +248,17 @@ static inline uint32_t kr_read32(kr_ctx *c, uint32_t a) {
 /* Aligned stores never cross a page: the SH-4 faults on a misaligned word. */
 static inline void kr_write8(kr_ctx *c, uint32_t a, uint8_t v) {
     uint32_t at;
-    if (KR_RAM_AT(a, at)) { kr_ram[at] = v; kr_ram_pages[at >> 12] = 1; return; }
+    if (KR_RAM_AT(a, at)) { KR_WRITES_PAGE(at >> 12); kr_ram[at] = v; return; }
     kr_write8_slow(c, a, v);
 }
 static inline void kr_write16(kr_ctx *c, uint32_t a, uint16_t v) {
     uint32_t at;
-    if (KR_RAM_AT(a, at)) { memcpy(kr_ram + at, &v, 2); kr_ram_pages[at >> 12] = 1; return; }
+    if (KR_RAM_AT(a, at)) { KR_WRITES_PAGE(at >> 12); memcpy(kr_ram + at, &v, 2); return; }
     kr_write16_slow(c, a, v);
 }
 static inline void kr_write32(kr_ctx *c, uint32_t a, uint32_t v) {
     uint32_t at;
-    if (KR_RAM_AT(a, at)) { memcpy(kr_ram + at, &v, 4); kr_ram_pages[at >> 12] = 1; return; }
+    if (KR_RAM_AT(a, at)) { KR_WRITES_PAGE(at >> 12); memcpy(kr_ram + at, &v, 4); return; }
     kr_write32_slow(c, a, v);
 }
 
@@ -288,7 +301,7 @@ KR_NEAR uint32_t kr_read32_near(kr_ctx *c, uint32_t a) {
 }
 KR_NEAR void kr_write32_near(kr_ctx *c, uint32_t a, uint32_t v) {
     uint32_t at;
-    if (KR_RAM_AT(a, at)) { memcpy(kr_ram + at, &v, 4); kr_ram_pages[at >> 12] = 1; return; }
+    if (KR_RAM_AT(a, at)) { KR_WRITES_PAGE(at >> 12); memcpy(kr_ram + at, &v, 4); return; }
     if (KR_IN_STORE_QUEUES(a)) { c->sq[kr_sq_index(a)] = v; return; }
     uint8_t *p = KR_IN_CACHE_RAM(a) ? kr_cache_ram(a, 4) : NULL;
     if (p) memcpy(p, &v, 4);

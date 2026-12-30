@@ -62,7 +62,7 @@ Here the first one has forgotten that it calls the second with five arguments. S
 
 **The end of a frame** may come in the middle of a routine in C, whether that waits for something or just works. Rewinding goes back there all the same, since the game has [a stack for itself](state.md#c-that-waits) that a checkpoint keeps. So a routine can wait for the disc, and a menu or the main loop can be in C too. Two things follow from it:
 
-- **Nothing may be kept anywhere but in the game's memory and in local variables.** A `static` variable or allocated memory is not part of a checkpoint, and after a rewind it would hold what has not happened yet.
+- **Nothing may be kept anywhere but in the game's memory and in local variables.** A `static` variable or allocated memory is not part of a checkpoint, and after a rewind it would hold what has not happened yet. Nor would it come back after something was done [aside](state.md#aside), as for a [picture that only the window shows](play.md#the-pictures-shape).
 - **Only one of the game's tasks can be in C at a time.** If a task in C is interrupted and another one runs, that one is on top of it on the same stack until it gives the CPU back.
 
 ### Saving the game while C runs

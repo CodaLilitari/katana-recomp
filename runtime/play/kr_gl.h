@@ -21,13 +21,28 @@ typedef struct {
     uint64_t unsupported;               /* triangles drawn without a feature: see docs/play.md */
     uint64_t frames_read_back;          /* frames the game read back, drawn again on the CPU */
     uint64_t frames_not_read_back;      /* and ones whose lists were gone: video memory left as it was */
+    uint64_t other_pictures;            /* render requests drawn as native code has made them for the window (kr_picture_aside) */
+    uint64_t missed_pictures;           /* and not, though it would have (kr_gl_picture_aside) */
     const char *last_error;             /* why the latest failed request had no scene */
 } kr_gl_stats;
 
 /* Optional rendering enhancements, called before kr_gl_init: msaa is 0 (off) or 2/4/8
- * multisample anti-aliasing; wide widens the horizontal render canvas to 16:9 around the
- * centred 4:3 coordinate space so 3D geometry fills widescreen while 2D HUD stays unstretched. */
-void kr_gl_configure(unsigned msaa, int wide);
+ * multisample anti-aliasing. */
+void kr_gl_configure(unsigned msaa);
+
+/* The shape that the window is to have, width to height: 16, 9 or a window's own size. The frame is then as high as the game's
+ * picture and as wide as that asks for, up to four times as wide as high, with the picture in the middle. What a game draws
+ * beside its picture is seen there: a menu's room goes on, and native code can draw more on purpose (kr/kr_picture.h). A shape
+ * that is narrower than the picture, and 0, 0, is the picture's own. It may change at any time, and holds from the next picture on. */
+void kr_gl_shape(unsigned width, unsigned height);
+/* How many of its pixels there are beside a picture of this size then, at each side */
+unsigned kr_gl_beside(unsigned width, unsigned height);
+
+/* The kr_host hooks picture_aside, picture_keep and picture_is_kept. seen: whether the window is going to show what comes, which it
+ * is not while frames are played again after a rollback. */
+int kr_gl_picture_aside(int begins, int seen);
+void kr_gl_picture_keep(uint32_t to, int seen);
+int kr_gl_picture_is_kept(void);
 
 /* Resolve OpenGL entry points with load (a wrapper around SDL_GL_GetProcAddress) on the
  * current context and create the renderer. scale multiplies the internal resolution,
@@ -113,7 +128,7 @@ void kr_gl_progress(int width, int height, float fraction);
 
 void kr_gl_texture_hooks_set(const kr_gl_texture_hooks *hooks);
 
-/* 2D overlay drawing into the internal FBO (virtual 640x480 space, centred in --wide). */
+/* 2D overlay drawing into the internal FBO (virtual 640x480 space, centred in a wider one). */
 void kr_gl_overlay_snapshot(void);
 void kr_gl_overlay_restore(void);
 void kr_gl_overlay_repack_vertical(float split_src_y, float top_dst_h, float bot_dst_y);

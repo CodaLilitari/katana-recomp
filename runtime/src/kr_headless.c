@@ -21,6 +21,7 @@
 #endif
 #include "kr/kr_mixer.h"
 #include "kr_capture.h"
+#include "kr_host.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,7 +54,10 @@ static kr_ctx ctx;
  *                        point gone through again must give the fingerprints it gave the
  *                        first time (docs/state.md#rewinding)
  * KR_STATE_VERIFY_PAGES=1  with KR_STATE_REWIND, check at every checkpoint that every page
- *                        written was marked as written (slow); the run fails if one was not
+ *                        written was marked as written (slow); the run fails if one was not.
+ *                        With KR_PICTURE_BESIDE, check that nothing is left of what is done aside
+ * KR_PICTURE_BESIDE=N    let native code draw its pictures once more with N pixels at each side,
+ *                        as for a window that is wider than they are (kr/kr_picture.h)
  * The number of a safe point is restored with a snapshot, so the lines of a run that loaded
  * one carry on from the run that saved it. */
 static struct {
@@ -230,9 +234,33 @@ static void state_safe_point(kr_ctx *c, void *user) {
     }
 }
 
-/* At the end of a run: what KR_STATE_REWIND did; 0 if a page was written and not marked. */
+/* KR_PICTURE_BESIDE: nobody looks at these pictures, but the game goes on as if there were none, and that can be seen. */
+static unsigned beside;
+static unsigned long long asides;
+static unsigned beside_all(unsigned width, unsigned height) { (void)width; (void)height; return beside; }
+static int want_aside(int begins) { asides += begins != 0; return 1; }
+static int one_is_kept;
+static void keep_one(uint32_t to) { (void)to; one_is_kept = 1; }
+static int is_one_kept(void) { return one_is_kept; }
+static int beside_configure(void) {
+    static const kr_host wide = {.beside = beside_all, .picture_aside = want_aside, .picture_keep = keep_one, .picture_is_kept = is_one_kept};
+    const char *e = getenv("KR_PICTURE_BESIDE");
+    char *end;
+    if (!e) return 1;
+    unsigned long n = strtoul(e, &end, 10);
+    if (*e < '0' || *e > '9' || *end || n > 1024) return 0;
+    beside = (unsigned)n;
+    if (beside) kr_host_attach(&wide);
+    return 1;
+}
+
+/* At the end of a run: what KR_STATE_REWIND and KR_PICTURE_BESIDE did; 0 if a page was written and not marked, or something was
+ * left of what was done aside. */
 static int state_report(void) {
-    if (!state.rewind_every) return 1;
+    if (beside)
+        fprintf(stderr, "katana-recomp: %llu times drawn aside, with %u pixels at each side%s\n", asides, beside,
+                !getenv("KR_STATE_VERIFY_PAGES") ? "" : kr_state_unmarked() ? "; not all is as it was before" : "; all was as before each time");
+    if (!state.rewind_every) return kr_state_unmarked() == 0;
     fprintf(stderr, "katana-recomp: state: %llu rewinds of %llu safe points; %llu safe points gone through again, "
             "each the same", (unsigned long long)state.rewinds, (unsigned long long)state.rewind_back,
             (unsigned long long)state.again);
@@ -276,8 +304,8 @@ static int state_configure(void) {
     kr_state_block("headless-safe-points", &state.at, sizeof state.at, KR_STATE_HOST);
     if (rewind) {                           /* after every part is registered: registering drops the ring */
         if (!kr_state_ring((unsigned)state.rewind_back + 2u)) return 0;
-        kr_state_verify_pages(getenv("KR_STATE_VERIFY_PAGES") != NULL);
     }
+    kr_state_verify_pages(getenv("KR_STATE_VERIFY_PAGES") != NULL);
     if (hashes || save || load || test || stop || rewind) kr_safe_points(state_safe_point, NULL);
     return 1;
 }
@@ -677,7 +705,7 @@ static void dump_trace(int sig) {
 /* Take the snapshot on the guest thread. A watchdog reading ctx or the trace
  * ring concurrently would race with the generated code that writes them. */
 void kr_trace_check_timeout(void) {
-    if (cycle_target && kr_cycles >= cycle_target) snapshot("cycle target", 0);
+    if (cycle_target && !kr_aside && kr_cycles >= cycle_target) snapshot("cycle target", 0);
     if (deadline_ms && monotonic_ms() >= deadline_ms) snapshot("timeout", 3);
 }
 #endif
@@ -735,6 +763,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "katana-recomp: invalid KR_STATE_HASHES (a file to write), KR_STATE_SAVE (N:FILE), "
                         "KR_STATE_LOAD (FILE), KR_STATE_TEST (N:M, M after N), KR_STATE_STOP (N) or "
                         "KR_STATE_REWIND (E:B, B from 1 to 1000 and E above it)\n");
+        return 2;
+    }
+    if (!beside_configure()) {
+        fprintf(stderr, "katana-recomp: invalid KR_PICTURE_BESIDE (a number of pixels, up to 1024)\n");
         return 2;
     }
     const char *no_port = getenv("KR_NO_PORT");         /* the recompiled routines instead of a port's C */

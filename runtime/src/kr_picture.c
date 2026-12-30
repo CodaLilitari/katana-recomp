@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr/kr_picture.h"
+#include "kr/kr_state.h"
 #include "kr_host.h"
 #include "kr_scene.h"
 
@@ -36,14 +37,18 @@ static uint32_t from_to(unsigned first, unsigned last) { return first | (uint32_
 static uint32_t put_plane(const kr_picture_look *look) {
     uint32_t at = look->plane_at & 0x007FFFFCu;
     if (look->plane_words < 3u + 3u * 4u || look->plane_words > (0x00800000u - at) / 4u) return 0;
-    memcpy(kr_vram_ptr() + at, look->plane, 4u * look->plane_words);
     kr_vram_written(at, 4u * look->plane_words);
+    memcpy(kr_vram_ptr() + at, look->plane, 4u * look->plane_words);
     uint32_t more = (look->plane_words - 3u) / 3u - 3u;
     kr_dev_picture_set(PARAM_BASE, at & 0x00F00000u);
     return more << 24 | (at & 0x000FFFFCu) << 1;
 }
 
 void kr_picture_draw(unsigned picture, const kr_picture_look *look) {
+    if (kr_aside) {                                             /* It takes as long, and that is all. */
+        kr_dev_render();
+        return;
+    }
     kr_dev_picture_set(FB_W_SOF1, look->to);
     kr_dev_picture_set(FB_W_LINESTRIDE, look->row_bytes / 8u);
     kr_dev_picture_set(FB_W_CTRL, look->format);
@@ -66,3 +71,17 @@ void kr_picture_draw(unsigned picture, const kr_picture_look *look) {
     kr_dev_picture_set(REGION_BASE, KR_SCENE_KEY | picture);
     kr_dev_render();
 }
+
+unsigned kr_picture_beside(unsigned width, unsigned height) { return kr_dev_picture_beside(width, height); }
+
+int kr_picture_aside(kr_ctx *c, void (*draw)(kr_ctx *c, void *user), void *user) {
+    if (kr_aside || !kr_dev_picture_aside(1)) return 0;
+    int is_drawn = kr_state_aside(c, draw, user);
+    kr_dev_picture_aside(0);
+    return is_drawn;
+}
+
+void kr_picture_keep(uint32_t to) {
+    if (!kr_aside) kr_dev_picture_keep(to & 0x007FFFFFu);
+}
+int kr_picture_is_kept(void) { return kr_dev_picture_is_kept(); }

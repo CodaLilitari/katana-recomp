@@ -358,6 +358,17 @@ static uint64_t mix_ram(uint64_t h, const uint8_t *ram, size_t size, const kr_st
     return mix(h, ram + at, size - at);
 }
 
+static uint8_t *scratch_of(size_t n) {
+    if (n <= scratch_size) return scratch;
+    uint8_t *grown = realloc(scratch, n);
+    if (!grown) {
+        fprintf(stderr, "katana-recomp: out of memory for a state fingerprint\n");
+        abort();
+    }
+    scratch_size = n;
+    return scratch = grown;
+}
+
 static uint64_t hash(const kr_ctx *c, unsigned flags, const kr_state_range *without, unsigned count) {
     uint64_t h = UINT64_C(0xCBF29CE484222325);
     if (flags & KR_STATE_GAME) h = mix(mix(h, (const uint8_t *)"cpu", 3), (const uint8_t *)c, sizeof *c);
@@ -371,16 +382,7 @@ static uint64_t hash(const kr_ctx *c, unsigned flags, const kr_state_range *with
             continue;
         }
         size_t n = p->code.size(p->code.user);
-        if (n > scratch_size) {
-            uint8_t *grown = realloc(scratch, n);
-            if (!grown) {
-                fprintf(stderr, "katana-recomp: out of memory for a state fingerprint\n");
-                abort();
-            }
-            scratch = grown;
-            scratch_size = n;
-        }
-        p->code.save(p->code.user, scratch);
+        p->code.save(p->code.user, scratch_of(n));
         h = mix(h, scratch, n);
     }
     return h;
@@ -656,3 +658,120 @@ int kr_state_rewind(kr_ctx *c, uint64_t id) {
     forget_from(target + 1u);
     return 1;
 }
+
+/* ---- aside ------------------------------------------------------------------------------------------------
+ * Main memory, video memory and sound memory keep each page before they change it (kr_core.c). The other parts are small and
+ * are copied, all of them, as a checkpoint has them. */
+
+#ifdef KR_STANDALONE
+int kr_aside;
+int kr_core_begin_aside(void);
+unsigned kr_core_end_aside(void);
+
+static int comes_back(const part *p) {
+    return !p->pages && !(p->flags & (KR_STATE_FILE_ONLY | KR_STATE_REWIND_ONLY | KR_STATE_NOT_ASIDE));
+}
+
+/* What each part is now, to compare */
+static void look(const kr_ctx *c, uint64_t *prints) {
+    prints[0] = mix(0, (const uint8_t *)c, sizeof *c);
+    for (unsigned i = 0; i < part_count; i++) {
+        const part *p = &parts[i];
+        size_t n = part_size(p);
+        prints[i + 1] = 0;
+        if (p->flags & KR_STATE_FILE_ONLY || !n) continue;
+        if (p->has_code) p->code.save(p->code.user, scratch_of(n));
+        prints[i + 1] = mix(0, p->has_code ? scratch : p->data, n);
+        if (p->pages) prints[i + 1] = mix(prints[i + 1], p->pages, p->size / KR_STATE_PAGE);
+    }
+}
+
+int kr_state_aside(kr_ctx *c, void (*fn)(kr_ctx *c, void *user), void *user) {
+    static uint8_t *copies;
+    static size_t room;
+    static uint64_t before[MAX_PARTS + 1], after[MAX_PARTS + 1];
+    static int times;
+    size_t need = 0;
+    if (kr_aside || kr_port_depth >= KR_PORT_DEEPEST) return 0;
+    for (unsigned i = 0; i < part_count; i++)
+        if (comes_back(&parts[i])) need += 8u + rest_size(&parts[i]);
+    if (need > room) {
+        uint8_t *grown = realloc(copies, need);
+        if (!grown) return 0;
+        copies = grown;
+        room = need;
+    }
+    if (!kr_core_begin_aside()) return 0;
+    if (verifying) look(c, before);
+
+    uint8_t *to = copies;
+    for (unsigned i = 0; i < part_count; i++) {
+        const part *p = &parts[i];
+        if (!comes_back(p)) continue;
+        size_t n = rest_size(p);
+        put64(to, n);
+        to += 8;
+        if (p->has_keep) p->keep.keep(p->code.user, to);
+        else if (p->has_code) p->code.save(p->code.user, to);
+        else memcpy(to, p->data, n);
+        to += n;
+    }
+    kr_ctx context = *c;
+    unsigned calls = kr_call_depth, here = kr_call_here, depth = kr_port_depth, shown = kr_port_shown, waits = kr_port_waits;
+    uint32_t outermost = kr_port_outermost, stack = kr_port_stack;
+    int due = kr_safe_point_due;
+
+    /* What fn gets to write to is its own, as if it were a routine: nobody writes there through a pointer from here later. */
+    kr_port_running[kr_port_depth++] = kr_port_next_entry();
+    kr_safe_point_due = 0;
+    kr_safe_point_held++;
+    kr_aside = times = times == 0x7FFFFFFF ? 1 : times + 1;
+    fn(c, user);
+    kr_aside = 0;
+    kr_safe_point_held--;
+    kr_safe_point_due = due;
+    kr_port_outermost = outermost;
+    kr_port_stack = stack;
+    kr_port_depth = depth;
+    kr_port_shown = shown;
+    kr_port_waits = waits;
+    kr_call_depth = calls;
+    kr_call_here = here;
+
+    kr_core_end_aside();
+    const uint8_t *at = copies;
+    for (unsigned i = 0; i < part_count; i++) {
+        const part *p = &parts[i];
+        if (!comes_back(p)) continue;
+        size_t n = (size_t)get64(at);
+        at += 8;
+        if (p->has_keep) {
+            p->keep.back(p->code.user, at);
+            p->keep.drop(p->code.user, at);
+        } else if (p->has_code) {
+            p->code.load(p->code.user, at, n, 1);
+        } else {
+            memcpy(p->data, at, n);
+        }
+        at += n;
+    }
+    *c = context;
+    fesetround((c->fpscr & KR_FPSCR_RM) == 1 ? FE_TOWARDZERO : FE_TONEAREST);
+
+    if (!verifying) return 1;
+    look(c, after);
+    for (unsigned i = 0; i <= part_count; i++) {
+        if (before[i] == after[i]) continue;
+        if (unmarked++ < 20u)
+            fprintf(stderr, "katana-recomp: state: something done aside has changed %s\n", i ? parts[i - 1].name : "the context");
+    }
+    return 1;
+}
+#else
+int kr_state_aside(kr_ctx *c, void (*fn)(kr_ctx *c, void *user), void *user) {
+    (void)c;
+    (void)fn;
+    (void)user;
+    return 0;
+}
+#endif

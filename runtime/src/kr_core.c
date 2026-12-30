@@ -64,20 +64,65 @@ uint8_t *kr_p4_ptr(uint32_t a) {
 uint32_t *kr_holly_ptr(uint32_t phys) { return &kr_holly[(phys - 0x005F6800u) >> 2]; }
 uint8_t *kr_vram_ptr(void) { return kr_vram; }
 
-/* Dirty pages (kr.h): a byte per 4 KB page, for rewind checkpoints. */
-static void mark(uint8_t *pages, size_t count, size_t offset, size_t bytes) {
-    if (!bytes) return;
-    for (size_t i = offset >> 12, last = (offset + bytes - 1u) >> 12; i <= last && i < count; i++) pages[i] = 1;
-}
-void kr_ram_written(uint32_t offset, size_t bytes) { mark(kr_ram_pages, sizeof kr_ram_pages, offset & 0x00FFFFFFu, bytes); }
-void kr_vram_written(uint32_t offset, size_t bytes) { mark(vram_pages, sizeof vram_pages, offset & 0x007FFFFFu, bytes); }
-void kr_sound_ram_written(uint32_t offset, size_t bytes) { mark(sound_pages, sizeof sound_pages, offset & 0x001FFFFFu, bytes); }
+#ifdef KR_STANDALONE
+/* ---- what is done aside (kr_state_aside in kr_state.h) ----
+ * Each page of the three memories that is about to be written goes here first, with its dirty byte, and comes back at the end.
+ * As many as there can be at most are asked for once. Only those that are used ever take up memory. */
+#define PAGE_BYTES 4096u
+enum { RAM_PAGE, VRAM_PAGE, SOUND_PAGE, PAGE_KINDS };
+#define PAGES_AT_MOST (sizeof kr_ram_pages + sizeof vram_pages + sizeof sound_pages)
+static struct { uint16_t kind, page; uint8_t dirty; } kept[PAGES_AT_MOST];
+static uint8_t is_kept[PAGE_KINDS][sizeof kr_ram_pages], *kept_bytes;
+static unsigned kept_count;
 
-/* A slow-path store went to p: mark it if p is in video or sound memory. */
+static uint8_t *memory_of(unsigned kind) { return kind == RAM_PAGE ? kr_ram : kind == VRAM_PAGE ? kr_vram : kr_aica_ram; }
+static uint8_t *dirty_of(unsigned kind) { return kind == RAM_PAGE ? kr_ram_pages : kind == VRAM_PAGE ? vram_pages : sound_pages; }
+
+static void keep_page(unsigned kind, size_t page) {
+    if (is_kept[kind][page]) return;
+    is_kept[kind][page] = 1;
+    kept[kept_count].kind = (uint16_t)kind;
+    kept[kept_count].page = (uint16_t)page;
+    kept[kept_count].dirty = dirty_of(kind)[page];
+    memcpy(kept_bytes + kept_count++ * (size_t)PAGE_BYTES, memory_of(kind) + page * PAGE_BYTES, PAGE_BYTES);
+}
+void kr_keep_page(uint32_t page) { keep_page(RAM_PAGE, page); }
+
+int kr_core_begin_aside(void) {
+    kept_count = 0;
+    return kept_bytes || (kept_bytes = malloc(PAGES_AT_MOST * (size_t)PAGE_BYTES)) != NULL;
+}
+unsigned kr_core_end_aside(void) {
+    for (unsigned i = 0; i < kept_count; i++) {
+        unsigned kind = kept[i].kind, page = kept[i].page;
+        memcpy(memory_of(kind) + page * (size_t)PAGE_BYTES, kept_bytes + i * (size_t)PAGE_BYTES, PAGE_BYTES);
+        dirty_of(kind)[page] = kept[i].dirty;
+        is_kept[kind][page] = 0;
+    }
+    return kept_count;
+}
+#define KEEP(kind, page) do { if (kr_aside) keep_page((kind), (page)); } while (0)
+#else
+#define KEEP(kind, page) ((void)0)
+#endif
+
+/* Dirty pages (kr.h): a byte per 4 KB page, for rewind checkpoints */
+#define MARK(kind, pages, offset, bytes) do { \
+    size_t from = (offset), size = (bytes); \
+    if (!size) break; \
+    for (size_t i = from >> 12, last = (from + size - 1u) >> 12; i <= last && i < sizeof (pages); i++) { \
+        KEEP(kind, i); \
+        (pages)[i] = 1; \
+    } \
+} while (0)
+void kr_ram_written(uint32_t offset, size_t bytes) { MARK(RAM_PAGE, kr_ram_pages, offset & 0x00FFFFFFu, bytes); }
+void kr_vram_written(uint32_t offset, size_t bytes) { MARK(VRAM_PAGE, vram_pages, offset & 0x007FFFFFu, bytes); }
+void kr_sound_ram_written(uint32_t offset, size_t bytes) { MARK(SOUND_PAGE, sound_pages, offset & 0x001FFFFFu, bytes); }
+
+/* A slow-path store goes to p: mark it if p is in video or sound memory. */
 static void stored(const uint8_t *p, size_t bytes) {
-    if (p >= kr_vram && p < kr_vram + (8u << 20)) mark(vram_pages, sizeof vram_pages, (size_t)(p - kr_vram), bytes);
-    else if (p >= kr_aica_ram && p < kr_aica_ram + (2u << 20))
-        mark(sound_pages, sizeof sound_pages, (size_t)(p - kr_aica_ram), bytes);
+    if (p >= kr_vram && p < kr_vram + (8u << 20)) MARK(VRAM_PAGE, vram_pages, (size_t)(p - kr_vram), bytes);
+    else if (p >= kr_aica_ram && p < kr_aica_ram + (2u << 20)) MARK(SOUND_PAGE, sound_pages, (size_t)(p - kr_aica_ram), bytes);
 }
 
 #ifdef KR_TRACE
@@ -283,8 +328,8 @@ static void texture_written(uint32_t address, uint32_t count) {
 void kr_vram_put(uint32_t address, const uint32_t *words, unsigned count) {
     address &= 0x007FFFFCu;
     if (!count || count > (0x00800000u - address) / 4u) return;
-    for (unsigned i = 0; i < count; i++) memcpy(kr_vram + kr_vram64_to_32(address + 4u * i), &words[i], 4);
     texture_written(address, count);
+    for (unsigned i = 0; i < count; i++) memcpy(kr_vram + kr_vram64_to_32(address + 4u * i), &words[i], 4);
 }
 
 void kr_vram_move(uint32_t to, uint32_t from, uint32_t bytes) {
@@ -292,11 +337,11 @@ void kr_vram_move(uint32_t to, uint32_t from, uint32_t bytes) {
     to &= 0x007FFFFCu;
     from &= 0x007FFFFCu;
     if (!count || to == from || count > (0x00800000u - (to > from ? to : from)) / 4u) return;
+    texture_written(to, count);
     for (uint32_t i = 0; i < count; i++) {
         uint32_t at = 4u * (to < from ? i : count - 1u - i);
         memcpy(kr_vram + kr_vram64_to_32(to + at), kr_vram + kr_vram64_to_32(from + at), 4);
     }
-    texture_written(to, count);
 }
 
 /* Map an address outside main RAM to backing storage, or NULL. */
@@ -366,10 +411,10 @@ static void write_elsewhere(kr_ctx *c, uint32_t a, uint32_t size, uint32_t v, co
 #endif
     else p = backing(a, size);
     if (!p) { warn_once(what, a); return; }
+    stored(p, size);
     if (size == 1) *p = (uint8_t)v;
     else if (size == 2) { uint16_t half = (uint16_t)v; memcpy(p, &half, 2); }
     else memcpy(p, &v, 4);
-    stored(p, size);
 }
 
 uint8_t kr_read8_slow(kr_ctx *c, uint32_t a) {

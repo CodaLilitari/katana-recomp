@@ -319,6 +319,28 @@ static void trace_polygon_vertex(uint32_t pcw) {
     if (pcw & (1u << 28)) finish_strip(1);
 }
 
+/* What a parameter's first block says that is needed at its end */
+static void trace_block(const uint32_t d[8]) {
+    uint32_t pcw = d[0];
+    stats.first_word = pcw;
+    if ((pcw >> 29 == 4 || pcw >> 29 == 5) && (pcw & 8u)) {
+        stats.tsp[0] = d[2];
+        stats.tcw[0] = d[3];
+        stats.tsp[1] = d[4];
+        stats.tcw[1] = d[5];
+    }
+    if (pcw >> 29 == 7 && stats.polygon) {
+        /* Reject NaNs and infinities before evaluating any guest floats. */
+        strip.current.bad_xyz = 0;
+        for (unsigned i = 1; i <= 3; i++)
+            if ((d[i] & 0x7F800000u) == 0x7F800000u) strip.current.bad_xyz = 1;
+        if (!strip.current.bad_xyz) {
+            strip.current.x = kr_bits_f(d[1]);
+            strip.current.y = kr_bits_f(d[2]);
+        }
+    }
+}
+
 /* Record from the same boundaries as the interrupt and counter logic.
  * With no preview requested the tracker still retains no block payloads. */
 static void trace_parameter(void) {
@@ -368,19 +390,26 @@ static void trace_parameter(void) {
 #define trace_parameter() ((void)0)
 #endif
 
+/* What is counted and drawn without a window is the game's own, not what is done aside (kr_state.h). */
+#ifdef KR_TRACE
+static int is_traced(void) { return kr_capture && !kr_aside; }
+#endif
+
 /* A complete parameter: 8 words, or 16 once the second block has arrived. */
 static void complete_parameter(void) {
     if (host && host->ta_parameter) host->ta_parameter(packet, packet_words, ta.open ? ta.list : 0);
-    trace_parameter();
+    if (!kr_aside) trace_parameter();
 }
 
 void kr_ta_reset(void) {
     if (host && host->ta_parameter && (ta.skip || ta.open)) host->ta_parameter(NULL, 0, 0);
 #ifdef KR_TRACE
-    if (kr_capture && (ta.skip || ta.open)) kr_scene_submit(kr_capture, NULL, 0, 0);
-    if (ta.skip) stats.partial++;
-    stats.has_vertices = stats.polygon = 0;
-    finish_strip(0);
+    if (is_traced() && (ta.skip || ta.open)) kr_scene_submit(kr_capture, NULL, 0, 0);
+    if (!kr_aside) {
+        if (ta.skip) stats.partial++;
+        stats.has_vertices = stats.polygon = 0;
+        finish_strip(0);
+    }
 #endif
     memset(&ta, 0, sizeof ta);
 }
@@ -389,7 +418,7 @@ void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
     (void)c;
     int recording = host && host->ta_parameter;
 #ifdef KR_TRACE
-    if (kr_capture) recording = 1;
+    if (is_traced()) recording = 1;
 #endif
     if (recording) {
         memcpy(packet + (ta.skip ? 8 : 0), d, 8 * sizeof *d);
@@ -402,23 +431,7 @@ void kr_ta_track(kr_ctx *c, const uint32_t d[8]) {
     }
     uint32_t pcw = d[0];
 #ifdef KR_TRACE
-    stats.first_word = pcw;
-    if ((pcw >> 29 == 4 || pcw >> 29 == 5) && (pcw & 8u)) {
-        stats.tsp[0] = d[2];
-        stats.tcw[0] = d[3];
-        stats.tsp[1] = d[4];
-        stats.tcw[1] = d[5];
-    }
-    if (pcw >> 29 == 7 && stats.polygon) {
-        /* Reject NaNs and infinities before evaluating any guest floats. */
-        strip.current.bad_xyz = 0;
-        for (unsigned i = 1; i <= 3; i++)
-            if ((d[i] & 0x7F800000u) == 0x7F800000u) strip.current.bad_xyz = 1;
-        if (!strip.current.bad_xyz) {
-            strip.current.x = kr_bits_f(d[1]);
-            strip.current.y = kr_bits_f(d[2]);
-        }
-    }
+    if (!kr_aside) trace_block(d);
 #endif
     switch (pcw >> 29) {
     case 0: {                                        /* end of list */
@@ -463,11 +476,13 @@ static void tell_renderers(uint32_t p, uint32_t v) {
 }
 
 void kr_dev_render(void) {
-    COUNT_EVENT(render_requests);
+    if (!kr_aside) {
+        COUNT_EVENT(render_requests);
 #ifdef KR_TRACE
-    if (kr_capture) kr_capture_render(render_requests, ta.skip || ta.open);
+        if (kr_capture) kr_capture_render(render_requests, ta.skip || ta.open);
 #endif
-    if (host && host->render) kr_on_host_stack(host_render, &(int){ta.skip || ta.open});
+        if (host && host->render) kr_on_host_stack(host_render, &(int){ta.skip || ta.open});
+    }
     render_done_at = kr_cycles + CYCLES_PER_FRAME / 4;
     if (render_done_at < kr_next_event) kr_next_event = render_done_at;
 }
@@ -477,10 +492,21 @@ void kr_dev_render(void) {
 void kr_dev_picture_pass(int continuation, uint32_t key, unsigned columns, unsigned rows, int presorted) {
     kr_ta_reset();
 #ifdef KR_TRACE
-    if (kr_capture) kr_scene_pass(kr_capture, continuation, key, columns, rows, presorted);
+    if (is_traced()) kr_scene_pass(kr_capture, continuation, key, columns, rows, presorted);
 #endif
     if (host && host->picture_pass) host->picture_pass(continuation, key, columns, rows, presorted);
 }
+
+unsigned kr_dev_picture_beside(unsigned width, unsigned height) {
+    return host && host->beside ? host->beside(width, height) : 0;
+}
+int kr_dev_picture_aside(int begins) { return host && host->picture_aside && host->picture_aside(begins); }
+
+static void host_picture_keep(void *to) { host->picture_keep(*(uint32_t *)to); }
+void kr_dev_picture_keep(uint32_t to) {
+    if (host && host->picture_keep) kr_on_host_stack(host_picture_keep, &to);
+}
+int kr_dev_picture_is_kept(void) { return host && host->picture_is_kept && host->picture_is_kept(); }
 
 void kr_dev_picture_set(uint32_t offset, uint32_t value) {
     uint32_t p = 0x005F8000u + offset;

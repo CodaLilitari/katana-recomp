@@ -22,7 +22,7 @@ PATH_TO/kr_play ../dc-work/boot/1ST_READ.BIN --disc ../dc-work/tracks
 
 For a **mixed** build on the [frame clock](port.md), pass `--define KR_FRAME_CLOCK` and the game’s waiting loops with `--waits PATH`. The latter can be repeated. Use the same `KR_PATIENCE` as in port checks. The [standalone build](standalone.md) selects the frame clock itself and has no translated waits. Changes to clock policy or program identity separate online sessions.
 
-`--scale N` multiplies the internal resolution (default 2, so 1280 × 960 for a 640 × 480 game). `--msaa 0|2|4|8` enables multisample anti-aliasing on an offscreen renderbuffer resolved cleanly to the frame texture (default 0, off). `--wide` widens the horizontal render frustum to 16:9 (854 × 480 times `--scale`, i.e. 1708 × 960 at scale 2) around the centred 4:3 coordinate space so 3D scenes fill widescreen while 2D HUD and menus remain unstretched; neither option affects game state, save states or online hashes. `--fullscreen` starts full screen. `--no-port` runs the recompiled routines where the game has [its own code in C](port.md).
+`--scale N` multiplies the internal resolution (default 2, so 1280 × 960 for a 640 × 480 game). `--msaa 0|2|4|8` enables multisample anti-aliasing on an offscreen renderbuffer resolved cleanly to the frame texture (default 0, off). `--aspect 16:9` gives the picture [another shape](#the-pictures-shape), and `--aspect window` that of the window. `--fullscreen` starts full screen. None of these affect the game's state, snapshots or online play. `--no-port` runs the recompiled routines where the game has [its own code in C](port.md).
 
 | Input | Controller |
 | --- | --- |
@@ -36,6 +36,19 @@ For a **mixed** build on the [frame clock](port.md), pass `--define KR_FRAME_CLO
 | F10, F11, F12, Esc | Let go of or take the mouse, full screen, save the frame as `katana-frame-NNN.ppm`, quit |
 
 That is the built-in table. `--bindings FILE` changes it and can give the mouse a part: buttons, the wheel, and steering. [Keyboard, mouse and gamepads](input.md) has the file format, how the mouse steers and how all of it is checked. A game project keeps the file that suits its game.
+
+### The picture's shape
+
+A console's picture is 4:3. `--aspect W:H` makes it wider, up to four times as wide as high. It is as high as before, and there is more to the left and to the right: for 16:9 a picture of 640 by 480 pixels becomes one of 854 by 480, and nothing is stretched. With `--aspect window` it always has the window's shape, or the screen's. `--wide` is `--aspect 16:9`. A shape that is narrower than the picture's own leaves that as it is.
+
+**What is seen beside the picture** depends on the game.
+
+- *Whatever it draws there anyway.* Games leave the edges to the graphics chip, so a room often goes on behind them. What covers the picture from its left edge to its right one and has no texture, as when the screen goes dark, covers the rest as well. Things that a game leaves out because they lie outside its picture are missing, and films and still pictures have black at both sides.
+- *What it draws for this.* The C of a [native build](standalone.md) can draw a picture twice: once as ever and once for the window, with all that belongs there ([`kr_picture_aside`](../runtime/include/kr/kr_picture.h)). The second time is [undone](state.md#aside), so the game never finds out, two players online can have windows of different shapes, and a snapshot can be loaded in another one. OpenDemolition draws its matches like that.
+
+`kr_picture_keep` is for a game that copies the screen into a texture, for the next screen to begin with. What the window has at that moment is kept, and what is drawn aside can have it as a texture: as wide as it was, and as sharp.
+
+In the renderer, pictures that are drawn aside go into a recorder of their own and are numbered. Those that the game begins next have these in their place, one for one, and take everything else from the game's own: registers, palette, fog, the plane behind it all. After a snapshot has been loaded nobody has drawn anything aside for the pictures that are on their way. So they are left out until the next one comes, or for a tenth of a second if none does. The program says at the end how many pictures it drew for the window's shape, and how many it had to leave as they were. Only those of frames that are played again unseen are not drawn aside, so the second number should be 0.
 
 ### Optional picture and sound
 
@@ -105,6 +118,9 @@ A front end attaches a [`kr_host`](../runtime/src/kr_host.h) before calling the 
 | `ta_begin`, `ta_parameter` | tile accelerator initialised or continued; each completed parameter | records the scene ([kr_scene.c](../runtime/src/kr_scene.c)) |
 | `pvr_write` | writes to `PT_ALPHA_REF` and `HALF_OFFSET` | tells a written zero from the reset value |
 | `render` | a write to `STARTRENDER` | draws the recorded scene on the GPU |
+| `picture_pass` | [native code](../runtime/include/kr/kr_picture.h) begins a pass of a picture | records it under the picture's number |
+| `beside`, `picture_aside` | native code wants to know how much wider the window is, and draws [a picture for it](#the-pictures-shape) | answers, and records that one apart from the game's |
+| `picture_keep`, `picture_is_kept` | native code copies the screen, and draws with it | keeps the window's picture as a texture |
 
 With no host attached every hook is skipped, so headless runs behave exactly as before. A host must not change anything the game can observe except through the controller ([kr_maple.h](../runtime/include/kr/kr_maple.h)), which is sampled once per vertical blank. A run therefore stays a pure function of the disc and the per-frame input, which is what save states and online play will rely on. `KR_MAPLE_SCRIPT` ([maple.md](maple.md)) still works and is combined with live input.
 
@@ -123,7 +139,7 @@ This came from Andrei's PC on 22 December 2026. At 30 Hz nearly every frame of e
 - **Lists and passes.** Each pass draws opaque, punch-through, then translucent polygons. The k-th region header for a tile belongs to pass k, and a pass draws, per list, the segment most of its tiles point at; depth is cleared between passes when the headers ask.
 - **Shading, blending, fog, colour clamp** follow `kr_shade`, `kr_blend` and `kr_fog` in the reference, including the fog table.
 - **Textures** are decoded with the runtime's own reader ([kr_texture.c](../runtime/src/kr_texture.c)) into RGBA and cached. A hash of the source bytes (and the palette entries, for paletted formats), checked once per frame in use, catches uploads and movie frames.
-- **Internal resolution** is the tile grid's size times `--scale`; the window shows it letterboxed.
+- **Internal resolution** is the tile grid's size times `--scale`, and wider if the [picture's shape](#the-pictures-shape) is. The window shows it letterboxed. A clip that leaves out only the grid's last column or row, as Demolition's does, counts as one that goes up to the edge if there is something beside it.
 - **Frame buffers and parts of a picture.** The renderer keeps an image for each frame buffer the game draws into, up to three. A render only writes inside the frame buffer's clip (`FB_X_CLIP`, `FB_Y_CLIP`), and the rest of that image stays. Demolition draws the four views of three or four players in two renders, one for each half of the screen. Until 23 December 2026 each of them was taken for a whole picture, so the window showed the two halves by turns with nothing in the other one. On the console neither is seen before both are done. Nothing says after the first render that a second one follows, so a picture is expected to have as many parts as the one before it, and until they are there, or a tenth of a second has gone by, the last whole one stays in the window. `KR_LOG_SHOWN=1` prints at every frame which render's picture that is.
 
 Known differences from the reference:
@@ -206,6 +222,8 @@ A frame is late when its picture comes that much more than 1/60 s after the one 
 It then checks [save states](#save-states): in one run F9 with nothing saved, a state written at the tenth safe point, F5 at frame 20 and F9 at frame 30; in a second process the tenth safe point's state loaded at its start; a state saved two seconds in by a run without sound, loaded with sound and none of the two seconds heard; and a state cut short refused. Every safe point that comes twice, in either run, has the same fingerprints both times.
 
 Last it has the scene read its frame back, at `--scale 1` and `--scale 3`, and finds exactly the CPU preview in video memory both times ([state.md](state.md#checks)). It draws the scene in two parts, into two frame buffers by turns: with the second part it is the picture drawn at once, at two scales and with anti-aliasing, no half picture gets into the window, and it is read back whole. And it plays the scene [online](online.md#checks) between two processes on this machine.
+
+The [picture's shape](#the-pictures-shape) has a small native game of its own, [`tests/wide_demo.c`](../tests/wide_demo.c), whose bars have known colours at every place. In ten windows, from narrower than 4:3 to 4:1, at two scales, with anti-aliasing and with `--rollback-check`, each kind of picture is compared column by column: what the game draws beside its own, what it draws aside, a picture in two parts, one that does not fit, and one that was kept. The game's fingerprints are the same in all of them. Snapshots are loaded in other shapes, and a window is made larger while the game runs. Of 38 deliberate faults in the renderer and the front end each makes it fail.
 
 For a game, `--shot REQUEST=FILE.ppm` saves the frame drawn for a given render request, and `--unthrottled` removes the pacing; with the same `KR_MAPLE_SCRIPT` the request numbers match the headless runner's, so a GPU frame can be compared with the CPU preview of the same request. `--probe X,Y` with `--shot` lists the polygons that cover one pixel of that frame, in drawing order, with their state words, depth and texture coordinates. OpenDemolition's [play guide](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/play.md) has the measured comparisons.
 

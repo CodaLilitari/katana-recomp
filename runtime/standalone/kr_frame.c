@@ -28,8 +28,10 @@ void kr_event_at(kr_ctx *c, uint32_t pc) {
         kr_mixer_render(kr_audio_tick());
         kr_spent = 0;
         next_vblank_in += CYCLES_PER_FRAME;
-        if (host && host->vblank) kr_on_host_stack(host_vblank, c);
-        kr_safe_point_due = 1;
+        if (!kr_aside) {                            /* Else it is only a blank for what is done aside. */
+            if (host && host->vblank) kr_on_host_stack(host_vblank, c);
+            kr_safe_point_due = 1;
+        }
         if (native) to_tell |= KR_AT_BLANK;
     }
     if (kr_cycles >= next_vblank_out) next_vblank_out += CYCLES_PER_FRAME;
@@ -60,7 +62,7 @@ _Noreturn void kr_leave(void) {
 void kr_ta_write(kr_ctx *c, uint32_t phys, const uint32_t data[8]) {
     uint32_t dest = phys & 0x01FFFFFFu;
     if (dest < 0x00800000u) {
-        COUNT_EVENT(ta_blocks);
+        if (!kr_aside) COUNT_EVENT(ta_blocks);
         kr_ta_track(c, data);
     } else if (dest >= 0x01000000u) {
         kr_vram_put(dest & 0x007FFFE0u, data, 8);

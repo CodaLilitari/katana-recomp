@@ -566,12 +566,25 @@ static int store_block(struct memory_unit *m, unsigned block) {
 uint8_t *kr_maple_memory_image(unsigned port, unsigned socket) {
     if (port >= MAPLE_PORTS || socket < 1 || socket > MEMORY_SOCKETS) return NULL;
     struct memory_unit *m = &memory[port][socket - 1u];
-    return m->file && kr_maple_connected(port) ? m->image : NULL;
+    if (!m->file || !kr_maple_connected(port)) return NULL;
+#ifdef KR_STANDALONE
+    /* What is done aside (kr_state_aside) has a copy to work on, the same one all the time. Nobody else sees it. */
+    static struct { uint8_t image[MEMORY_IMAGE]; int whose; } *copies;
+    if (kr_aside) {
+        unsigned which = port * MEMORY_SOCKETS + socket - 1u;
+        if (!copies && !(copies = calloc(MAPLE_PORTS * MEMORY_SOCKETS, sizeof *copies))) return NULL;
+        if (copies[which].whose != kr_aside) memcpy(copies[which].image, m->image, MEMORY_IMAGE);
+        copies[which].whose = kr_aside;
+        return copies[which].image;
+    }
+#endif
+    return m->image;
 }
 
 int kr_maple_memory_store(unsigned port, unsigned socket, unsigned block) {
     if (port >= MAPLE_PORTS || socket < 1 || socket > MEMORY_SOCKETS || block >= MEMORY_BLOCKS) return -1;
     struct memory_unit *m = &memory[port][socket - 1u];
+    if (kr_aside && m->file) return 0;
     return m->file ? store_block(m, block) : -1;
 }
 

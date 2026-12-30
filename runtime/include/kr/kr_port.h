@@ -38,7 +38,7 @@ static inline void *kr_port_edit(uint32_t address, uint32_t bytes) {
     if (KR_IN_CACHE_RAM(address)) return kr_port_cache(address, bytes);
     uint32_t first = address & 0x00FFFFFFu, page = first >> 12, last = (first + bytes - 1u) >> 12;
     for (;; page++) {
-        kr_ram_pages[page & 4095u] = 1;
+        KR_WRITES_PAGE(page & 4095u);
         kr_port_hold(page & 4095u);
         if (page >= last) return kr_ram + first;
     }

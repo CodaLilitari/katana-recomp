@@ -22,6 +22,10 @@ For the windowed build see [SDL3 and compiler choices](play.md#build-and-run). T
 - [The native clock](../runtime/standalone/kr_frame.c) delivers vertical blanks and completed pictures directly to C. The two builds share [presentation](../runtime/src/kr_present.inc), geometry, media, files and the front ends. The native target omits `kr_dev.c`, `kr_bios.c` and `kr_aica.c`. It uses the native disc and controller services without the GD command and Maple frame handlers. It retains storage for game buffers and operations the game itself uses.
 - This target selects `KR_FRAME_CLOCK` and a `KR_CPU_HZ` patience limit. A wait list belongs to translated loops and is rejected here. Engine identity for peers includes the native tag, initial data identity, port revision, bindings, supplied C units and timing. Both ends need the same port and stack support. [The network code](../runtime/play/kr_play.c) refuses an incompatible connection before play.
 
+## More than the console drew
+
+A native port can draw a picture a second time for a [wider window](play.md#the-pictures-shape), with `kr_picture_aside` in [kr_picture.h](../runtime/include/kr/kr_picture.h). It is called where the game has begun its own picture, once for each. Whatever the second drawing changes in the game's memory is [undone](state.md#aside), so the port needs neither a second set of variables nor another identity for online play. `kr_picture_beside` says how much more there is to see at each side. Only code that runs aside (`kr_aside`) may go by it, because the game must not know what window somebody has.
+
 ## Two ways to resume
 
 For process-local rollback the game keeps its C stack. A checkpoint can be taken while a routine waits across frames. That continuation must stay in the same process.

@@ -109,6 +109,19 @@ The renderer's two large parts do this (`kr_scene.c`, `kr_gl.c`):
 
 **Missing marks.** A writer that changes memory without marking it would leave the shadow wrong, and a rewind would put back the wrong bytes. `kr_state_verify_pages(1)` compares every unmarked page at each checkpoint, which takes a full copy's time: a page found changed is reported with its offset and counted (`kr_state_unmarked`), and kept as if marked. The sparse parts are scanned whole too, for a page not zero that was never touched. The headless runner's `KR_STATE_VERIFY_PAGES=1` fails a run that finds either.
 
+## Aside
+
+`kr_state_aside(c, fn, user)` calls a function and then leaves the game as it was before: the three memories, all other parts and the context. A native game can draw a picture a second time with it, for a window that shows [more than the game's own](play.md#the-pictures-shape). Its routines write to memory all over the place while they draw, they count and sort and remember, and none of that may be felt later: not by the game, not in a snapshot, and not by another player whose window has another shape.
+
+- **Memory.** Whoever writes to one of the three memories marks the page ([above](#rewinding)). The mark comes before the write, and aside the page is copied first (`KR_WRITES_PAGE` in [`kr.h`](../runtime/include/kr/kr.h)). At the end these pages come back, with their marks. A store costs one comparison more.
+- **The other parts** are copied before and come back after, the way a rewind checkpoint has them. The renderer's lists are left out (`KR_STATE_NOT_ASIDE`), because what is drawn aside is recorded elsewhere.
+- **Time goes by in it.** Blanks come and a picture gets done, as the game's own routine hears, so whoever waits for these goes on. But nobody else hears of them. The window shows nothing, there is no safe point, no sound is mixed, and what is stored to a memory unit stays out of its file. Then it is as early as before.
+- **`kr_aside`** says whether something is being done aside, for code that draws more then. In a recompiled build it is always 0 and `kr_state_aside` returns 0 without calling anything, since generated code marks a page only after it has written to it.
+
+On OpenDemolition a picture of a match writes to some 150 pages, and there are 38 KB of other parts. Copying both there and back takes 35 microseconds, of 0.8 milliseconds for the whole picture (29 December 2026, a cloud workspace).
+
+`kr_state_verify_pages(1)` also compares everything after each time, and counts what is not as before. The headless runner does it with `KR_PICTURE_BESIDE=107 KR_STATE_VERIFY_PAGES=1`: it draws aside as for a window of 16:9, and fails if anything is left of that.
+
 ## Checks
 
 `tests/test_state.c` (in `tools/test_runtime.py`) builds synthetic generated functions with their continuation tables and checks:
@@ -124,6 +137,8 @@ Five deliberate faults in `kr_state.c` (no call-depth test, no continuation test
 For rewinding it checks that three checkpoints, with main, video and sound memory, a block, a part with code and the context changed between them and after the newest, come back exactly at the second and the first, again at the first, and give the first's fingerprints; that an id not kept is refused and changes nothing, that ids must rise and a checkpoint needs a safe point, and that a ring of four keeps the newest four; that a page written past the write functions is reported when pages are checked, and still put back; that loading a snapshot or registering a part drops what is kept; and that a loop writing all three memories, rewound three times (by 3, 6 and 3 safe points) through checkpoints, goes through the 12 safe points again with the same fingerprints, marks every page it writes, and ends as a run without rewinds. Seven deliberate faults each fail it: no mark in the 32-bit store, none in the slow path, the pages written since the newest checkpoint left as they are, undo pages applied oldest first, no undo pages kept, the other parts not put back, and the newer checkpoints kept after a rewind. It passes under AddressSanitizer and UndefinedBehaviorSanitizer.
 
 A part that keeps itself is told of every checkpoint that goes, by whichever way it goes, once each, and nothing is held at the end; a snapshot and a fingerprint are as if it did not.
+
+`tests/test_aside.c` writes aside to all three memories in every way there is, to the operand cache, the store queues, a voice, registers and parts of all kinds, and finds everything as it was, marks included, also for the checkpoints around it. A game that does something aside in each of 60 frames, waiting three blanks and drawing, ends at the same cycle with the same fingerprint, the same sound sample for sample, 60 pictures shown and 60 safe points. A memory unit that is written to aside has the same bytes afterwards, and so has its file. And the check itself finds what is not put back. Some thirty deliberate faults in the runtime each make it fail.
 
 `tools/test_play.py` also has the Afterglow scene read its frame back, at `--scale 1` and `--scale 3`: both times video memory holds exactly the committed CPU preview, in the frame buffer's 0555 format.
 

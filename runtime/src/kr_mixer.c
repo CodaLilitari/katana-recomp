@@ -383,7 +383,7 @@ static void mix(voice *v, int32_t *out, unsigned count) {
 }
 
 void kr_mixer_render(uint64_t tick) {
-    if (!kr_mixer_active()) return;
+    if (!kr_mixer_active() || kr_aside) return;         /* Nobody hears what is done aside (kr_state.h). */
     while (rendered < tick) {
         unsigned count = tick - rendered > CHUNK ? CHUNK : (unsigned)(tick - rendered);
         int32_t sum[2u * CHUNK];

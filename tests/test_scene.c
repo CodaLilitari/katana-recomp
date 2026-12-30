@@ -287,13 +287,13 @@ static void limits(void) {
     CHECK(r);
     for (unsigned i = 0; i < 8; ++i) {
         kr_scene_begin(r, i != 0, 32 * i, 0, 1);
-        for (unsigned j = 0; j < 8192; ++j) submit(r, 8192 * i + j);
+        for (unsigned j = 0; j < 16384; ++j) submit(r, 16384 * i + j);
     }
     const kr_scene *s = one(r, 224, NULL);
     CHECK(s->segment_count == 8 && s->regions[0].segment[0] == 7);
-    CHECK(s->segments[7].count == 8192);
-    CHECK(s->segments[7].parameters[8191].data[1] == 65535);
-    submit(r, 65536);
+    CHECK(s->segments[7].count == 16384);
+    CHECK(s->segments[7].parameters[16383].data[1] == 131071);
+    submit(r, 131072);
     one(r, 0, "parameter_limit");
     for (unsigned i = 0; i < 9; ++i) {
         kr_scene_begin(r, i != 0, 32 * i, 0, 1);

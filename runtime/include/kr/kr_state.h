@@ -35,9 +35,10 @@
 #include <stdint.h>
 
 /* FILE_ONLY is for presentation data in a disk snapshot. It participates
- * in neither per-frame hashing nor the in-memory checkpoint ring. */
+ * in neither per-frame hashing nor the in-memory checkpoint ring.
+ * NOT_ASIDE: what is done aside (kr_state_aside) leaves this alone, so it need not be put back. */
 enum { KR_STATE_GAME = 1u, KR_STATE_HOST = 2u, KR_STATE_REWIND_ONLY = 4u, KR_STATE_MEMORY = 8u,
-       KR_STATE_FILE_ONLY = 16u };
+       KR_STATE_FILE_ONLY = 16u, KR_STATE_NOT_ASIDE = 32u };
 
 /* A block: size bytes at data, fixed for the run. Registering a name again replaces it. */
 void kr_state_block(const char *name, void *data, size_t size, unsigned flags);
@@ -128,7 +129,8 @@ uint64_t kr_state_hash_live(const kr_ctx *c, const kr_state_range *without, unsi
  * load would, dropping the newer ones (1 if done; 0 if it is not kept, and then nothing
  * changes). kr_state_verify_pages(1) makes each checkpoint compare every page that was not
  * marked as written, which is slow: kr_state_unmarked() counts those found changed, a
- * missing mark in some writer (they are still kept correctly). */
+ * missing mark in some writer (they are still kept correctly). It also has everything that was done
+ * aside looked at afterwards: a part that is not as it was before is counted there too. */
 int kr_state_ring(unsigned depth);
 int kr_state_checkpoint(const kr_ctx *c, uint64_t id);
 int kr_state_rewind(kr_ctx *c, uint64_t id);
@@ -140,6 +142,19 @@ unsigned long kr_state_unmarked(void);
  * checked, and a place found written without being noted, to count. */
 int kr_state_verifying(void);
 void kr_state_unmarked_found(const char *where, size_t offset);
+
+/* Aside (docs/state.md#aside): fn(c, user) runs, and then everything is as it was before, the context, the memories and all
+ * other parts, to the last byte. So a port can draw a picture once more in another way than the game does (kr_picture.h), or
+ * see what comes of something, and neither the game nor a snapshot nor another player can tell.
+ *
+ * fn may do whatever the game does at that point. If it waits, time goes by for it and what happens by itself happens
+ * (kr_console.h), but the host hears nothing of that: no frame is shown, nothing sounds, no safe point comes, and what is saved
+ * to a memory unit is not there afterwards. kr_aside (kr.h) says meanwhile which time this is, counted from 1, for whoever keeps
+ * something outside the state.
+ *
+ * Returns 1 if it has been done. 0: something is being done aside already, there is not enough memory, or this is not a native
+ * build. The stores of recompiled code do not look whether they have to keep a page first. */
+int kr_state_aside(kr_ctx *c, void (*fn)(kr_ctx *c, void *user), void *user);
 
 /* For the runtime. The core says how to tell a place to stop: whether a continuation
  * resumes exactly at a guest address. A vertical blank asks for a safe point; an event at a

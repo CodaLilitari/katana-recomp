@@ -30,6 +30,7 @@ import time
 import zlib
 
 import play
+import standalone
 
 ROOT = play.ROOT
 REFERENCE = ROOT / "docs/images/afterglow.png"
@@ -532,6 +533,143 @@ def check_rollback_check(run, exe, boot, tmp, env):
     return None
 
 
+# Runs a command, and gives its window another size.
+RESIZE = """
+import ctypes as c, subprocess, sys, time
+player, x = subprocess.Popen(sys.argv[3:]), c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype, x.XDefaultRootWindow.restype = c.c_void_p, c.c_ulong
+display = c.c_void_p(x.XOpenDisplay(None))
+root, count, windows = c.c_ulong(x.XDefaultRootWindow(display)), c.c_uint(), c.POINTER(c.c_ulong)()
+go_on = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p)(lambda *_: 0)
+x.XSetErrorHandler(go_on)
+while player.poll() is None:
+    x.XQueryTree(display, root, c.byref(c.c_ulong()), c.byref(c.c_ulong()), c.byref(windows), c.byref(count))
+    for i in range(count.value):
+        x.XResizeWindow(display, c.c_ulong(windows[i]), int(sys.argv[1]), int(sys.argv[2]))
+    x.XSync(display, 0)
+    time.sleep(0.1)
+sys.exit(player.returncode)
+"""
+
+
+def bars_pixel(kind, wide, x, y):
+    """What tests/wide_demo.c shows there: red bars of the game's own, or green ones that were drawn aside. A kind that has a number
+    behind it is one of those whose bars depend on that."""
+    kind, _, number = kind.partition(" ")
+    if kind == "grey":
+        return 128, 128, 128
+    if kind == "unfit" and wide and not 0 <= x < 640:
+        return 0, 0, 0
+    halves, number = kind in ("halves", "kept"), int(number or 0)
+    level = 40 + (x // 32 + 20 + (halves and y >= 240) + (2 * (number & 1) if halves else number & 3)) * 29 % 200
+    if kind in ("menu", "unfit") or not wide:
+        colour, dark = (level, 0, 60), not halves and (y >= 400 or kind == "menu" and 300 <= y < 340 and 0 <= x < 600)
+    else:
+        colour, dark = (0, 200, level), kind == "match" and y >= 400 and 0 <= x < 640
+    dark = dark or kind == "kept"
+    return tuple(v * 127 // 255 for v in colour) if dark else colour
+
+
+def bars_wrong(picture, kind, wide, beside, scale=1, seen=None, softly=False):
+    """What is wrong with a picture that has so much beside the console's: None if nothing is. `seen`: only so far out, and black
+    behind that. `softly`: looks only where all around has the same colour."""
+    width, height, rgb = picture
+    if (width, height) != ((640 + 2 * beside) * scale, 480 * scale):
+        return f"it is {width} x {height}"
+    cut = kind.startswith(("match", "unfit")) and not wide          # its last column and row are what was there before
+    for y in (0, 100, *([] if softly else [239, 240]), 320, 380, 440, *([] if cut else [479])):
+        for x in range(-beside, 640 + beside - cut):
+            if softly and x % 32 not in (15, 16):
+                continue
+            at = 3 * ((y * scale + scale // 2) * width + (x + beside) * scale + scale // 2)
+            want = (0, 0, 0) if seen is not None and not -seen <= x < 640 + seen else bars_pixel(kind, wide, x, y)
+            if any(abs(a - b) > (TOLERANCE if softly else 2) for a, b in zip(rgb[at:at + 3], want)):
+                return f"at {x}, {y} it is {tuple(rgb[at:at + 3])}, not {want}"
+    return None
+
+
+def check_shapes(run, exe, boot, disc, tmp, env):
+    """A native game (tests/wide_demo.c) in windows of all shapes: what is beside its pictures, those that it draws aside in place of
+    its own, the one that it keeps, and that it never finds out. Returns what is wrong, or None."""
+    def play(name, *options, wanted=(), presented=(), wrapper=(), frames="80", **more):
+        prints = tmp / f"{name}.txt"
+        shots = {n: (kind, tmp / f"{name}-{kind[2:]}-{n}.ppm") for kind, some in (("--shot", wanted), ("--present-shot", presented)) for n in some}
+        result = subprocess.run([*run, *wrapper, exe, boot, "--disc", disc, "--unthrottled", "--mute", "--frames", frames, *options,
+                                 *(a for n, (kind, path) in shots.items() for a in (kind, f"{n}={path}"))], cwd=tmp,
+                                env={**env, "KR_STATE_HASHES": str(prints), **more}, capture_output=True, text=True, timeout=120)
+        return (result.returncode, result.stdout + result.stderr, prints.read_text(encoding="ascii") if prints.is_file() else "",
+                {n: read_ppm(path) for n, (_, path) in shots.items() if path.is_file()})
+
+    KINDS = {5: "menu", 12: "match 12", 15: "match 15", 17: "match 17", 19: "unfit 19", 21: "halves 20", 39: "halves 29", 40: "kept 29",
+             45: "kept 29", 50: "menu", 52: "menu"}
+    prints = None
+    for name, options, beside, scale in (
+            ("as-it-is", (), 0, 1), ("4-3", ("--aspect", "4:3"), 0, 1), ("narrow", ("--aspect", "1:1"), 0, 1), ("wide", ("--wide",), 107, 1),
+            ("very-wide", ("--aspect", "64:27"), 249, 1), ("too-wide", ("--aspect", "9:1"), 640, 1), ("window", ("--aspect", "window"), 107, 1),
+            ("large", ("--aspect", "16:9"), 107, 2), ("smooth", ("--aspect", "16:10", "--msaa", "4"), 64, 1),
+            ("back", ("--aspect", "16:9", "--rollback-check", "5"), 107, 1)):
+        status, log, lines, got = play(name, "--scale", str(scale), *options, wanted=KINDS)
+        if status or len(got) != len(KINDS):
+            return f"{name}: status {status}\n{log}"
+        for n, kind in KINDS.items():
+            wrong = bars_wrong(got[n], kind, beside > 0, beside, scale, softly=40 <= n < 50)
+            if wrong:
+                return f"{name}, picture {n}: {wrong}\n{log}"
+        # All that are drawn aside, but for the one that does not fit. As long as a shot is waited for, those of a frame that is played
+        # again count again.
+        said = re.search(r"(\d+) pictures drawn for the window's shape, (\d+) left as the game has them", log)
+        counted = (int(said[1]), int(said[2])) if said else (0, 0)
+        if counted != ((39, 1) if beside else (10, 0)) and not (name == "back" and counted[0] >= 39 and 1 <= counted[1] <= 6):
+            return f"{name}: {said and said[0]}\n{log}"
+        prints = prints or lines
+        if not lines or lines != prints:
+            return f"{name}: the game does not go the same way"
+    if play("bad", "--aspect", "16")[0] != 2 or play("bad", "--aspect", "0:9")[0] != 2 or play("bad", "--aspect", "16:0")[0] != 2:
+        return "--aspect takes what is no shape"
+    # Without one nobody sees the frames that are played again. No picture is missing because it was sent in one of those.
+    status, log, lines, _ = play("back-unseen", "--aspect", "16:9", "--scale", "1", "--rollback-check", "5")
+    if status or lines != prints or "39 pictures drawn for the window's shape, 1 left as the game has them" not in log:
+        return f"frames that are played again, unseen: status {status}\n{log}"
+
+    # A state goes on in a window of another shape. The pictures that are begun there have that at once.
+    # If the next one was begun before it was saved, nobody has drawn anything aside for it here. So it waits for a moment whether
+    # another one comes, and until then the one that the window had when it was saved is in the middle.
+    # And what was kept is gone.
+    for name, at, then in (("match", 13, {14: "match 14", 26: "halves 25"}), ("late", 42, {43: None, 46: None, 58: "menu"}), ("kept", 34, {35: "grey"})):
+        status, log, *_ = play(f"{name}-saved", "--aspect", "16:9", "--scale", "1", "--save-state", f"{at}:{name}.state")
+        if status or f"state: saved {name}.state at safe point {min(then) - 1}" not in log:
+            return f"{name}: status {status}\n{log}"
+        for shape, beside in (("64:27", 249), ("4:3", 0)):
+            status, log, _, got = play(f"{name}-loaded", "--aspect", shape, "--scale", "1", "--load-state", f"{name}.state", presented=then)
+            if status or len(got) != len(then):
+                return f"{name} in {shape}: status {status}\n{log}"
+            for n, kind in then.items():
+                if kind is None and not beside:
+                    kind = "menu"                           # Nothing is beside it, so there is nothing to wait for.
+                wrong = bars_wrong(got[n], kind, beside > 0, beside) if kind else bars_wrong(got[n], "kept 29", True, beside, seen=min(beside, 107), softly=True)
+                if wrong:
+                    return f"{name}, loaded in {shape}, frame {n}: {wrong}\n{log}"
+
+    # The same if it is loaded where it was saved
+    status, log, _, got = play("kept-again", "--aspect", "16:9", "--scale", "1", presented=(40,), KR_PLAY_INPUT="35:+F5,36:-F5,38:+F9,39:-F9")
+    if status or "state: loaded" not in log or 40 not in got or bars_wrong(got[40], "grey", True, 107):
+        return f"a picture that was kept, after F9: status {status}, {40 in got and bars_wrong(got[40], 'grey', True, 107)}\n{log}"
+
+    # The window becomes three times as wide as high. (Only on a display of the test's own: own_display)
+    if run:
+        status, log, lines, got = play("resized", "--aspect", "window", "--scale", "1", wrapper=(sys.executable, "-c", RESIZE, "900", "300"),
+                                       presented=(3000,), frames="3001")
+        if status or 3000 not in got or not lines.startswith(prints):
+            return f"a window of another size: status {status}\n{log}"
+        width, height, rgb = got[3000]
+        for x in range(900):
+            want, at = bars_pixel("menu", True, int((x + 0.5) * 1.6) - 400, 100), 3 * (62 * width + x)
+            if (width, height) != (900, 300) or abs(int((x + 0.5) * 1.6) % 32 - 16) < 12 and any(
+                    abs(a - b) > TOLERANCE for a, b in zip(rgb[at:at + 3], want)):
+                return f"a window of another size: {width} x {height}, at {x} it is {tuple(rgb[at:at + 3])}, not {want}\n{log}"
+    return None
+
+
 def check_online(run, exe, boot, tmp, env):
     """Two processes play online on this machine (docs/online.md): each one's presses reach both
     games after the delay, the two give the same fingerprints at every frame, a machine whose game
@@ -953,20 +1091,27 @@ def main(argv=None):
         if number:
             wrapper = ["env", f"DISPLAY=:{number}"]
         tmp = Path(tmp).resolve()
-        exe = tmp / ("afterglow_play.exe" if os.name == "nt" else "afterglow_play")
         names = tmp / "play_names.c"                      # as tools/play.py writes it
         names.write_text('const char kr_play_name[] = "katana-recomp";\n'
                          'const char kr_play_disc[] = "the Afterglow scene";\n', encoding="utf-8")
-        sources = [ROOT / "tests/preview_demo.c", names,
-                   *[p for p in sorted((ROOT / "runtime/src").glob("*.c")) if p.name != "kr_headless.c"],
-                   *sorted((ROOT / "runtime/lib").glob("*.c")),
-                   *sorted((ROOT / "runtime/play").glob("*.c"))]
-        flags = ["-std=c11", "-O1", "-DAFTERGLOW_AGAIN", "-ffp-contract=off", "-fno-strict-aliasing", "-Wall",
-                 "-Wextra", "-Werror",
-                 "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src", "-I", ROOT / "runtime/play", *cflags,
-                 "-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE"]
-        subprocess.run([cc, *flags, *sources, *libs, *(["-lws2_32"] if os.name == "nt" else ["-lm"]), "-o", exe],
-                       check=True, cwd=tmp, timeout=300)
+
+        def build(name, scene, runtime, *flags):
+            exe = tmp / (name + (".exe" if os.name == "nt" else ""))
+            sources = [ROOT / scene, names, *[p for p in runtime if p.name != "kr_headless.c"], *sorted((ROOT / "runtime/lib").glob("*.c")),
+                       *sorted((ROOT / "runtime/play").glob("*.c"))]
+            subprocess.run([cc, "-std=c11", "-O1", *flags, "-ffp-contract=off", "-fno-strict-aliasing", "-Wall", "-Wextra", "-Werror",
+                            "-I", ROOT / "runtime/include", "-I", ROOT / "runtime/src", "-I", ROOT / "runtime/play", *cflags,
+                            "-D_CRT_SECURE_NO_WARNINGS" if os.name == "nt" else "-D_DEFAULT_SOURCE", *sources, *libs,
+                            *(["-lws2_32"] if os.name == "nt" else ["-lm"]), "-o", exe], check=True, cwd=tmp, timeout=300)
+            return exe
+
+        exe = build("afterglow_play", "tests/preview_demo.c", sorted((ROOT / "runtime/src").glob("*.c")), "-DAFTERGLOW_AGAIN")
+        table, disc = tmp / "bars.csv", tmp / "bars.gdi"
+        table.write_text("address,function\n8c010000,port_8c010000\n", encoding="ascii")
+        native = argparse.Namespace(binary=None, waits=[], native=[ROOT / "tests/wide_demo.c"], overrides=[table])
+        bars = build("bars_play", "tests/wide_demo.c", standalone.runtime(ROOT), *standalone.prepare(native, tmp))
+        (tmp / "bars.iso").write_bytes(bytes(16 * 2048))
+        disc.write_text("1\n3 45000 4 2048 bars.iso 0\n", encoding="ascii")
         if dll and dll.is_file():
             shutil.copy2(dll, tmp / dll.name)
         boot = tmp / "empty-test.bin"
@@ -988,6 +1133,7 @@ def main(argv=None):
         wrong_states = check_states(wrapper, exe, boot, tmp, env)
         wrong_read_back = check_read_back(wrapper, exe, boot, tmp, env)
         wrong_parts = check_parts(wrapper, exe, boot, tmp, env, frame)
+        wrong_shapes = check_shapes(wrapper, bars, boot, disc, tmp, env)
         wrong_pace = check_pace(wrapper, exe, boot, tmp, env)
         wrong_check = check_rollback_check(wrapper, exe, boot, tmp, env)
         wrong_online = check_online(wrapper, exe, boot, tmp, env)
@@ -1020,6 +1166,10 @@ def main(argv=None):
         print(wrong_parts, file=sys.stderr)
         return 1
     print("Test of a picture in parts passed")
+    if wrong_shapes:
+        print(wrong_shapes, file=sys.stderr)
+        return 1
+    print("Window shape test passed")
     if wrong_pace:
         print(wrong_pace, file=sys.stderr)
         return 1

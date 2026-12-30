@@ -37,6 +37,7 @@
 #include "kr_host.h"
 
 #include "kr/kr.h"
+#include "kr/kr_picture.h"
 #include "kr/kr_state.h"
 #include "kr/kr_texture.h"
 #include "kr_geometry.h"
@@ -144,7 +145,7 @@ static const char vertex_source[] =
     "layout(location = 2) in vec4 a_base;\n"       /* bytes B, G, R, A */
     "layout(location = 3) in vec4 a_offset;\n"
     "layout(location = 4) in vec4 a_rect;\n"       /* a sprite's texture rectangle: u, v low, then high */
-    "uniform vec4 u_view;\n"                       /* 2/view_width, 2/height, position bias, wide pad_x */
+    "uniform vec4 u_view;\n"                       /* 2/view_width, 2/height, position bias, what is beside the grid */
     "uniform vec2 u_uv_scale;\n"
     "out vec2 v_uv;\n"
     "out vec4 v_base;\n"
@@ -300,10 +301,9 @@ static struct {
     int ready;
     unsigned scale, width, height;           /* internal frame: view_width x grid_height times scale */
     unsigned grid_width, grid_height;        /* the tile grid in pixels, 640 x 480 for most games */
-    unsigned view_width;                     /* grid_width in 4:3, or widened 16:9 width (854 for 480p) */
-    float pad_x;                             /* horizontal margin on each side in grid pixels */
+    unsigned beside, view_width;             /* what the frame has at each side of the grid, in its pixels, and all of it */
+    struct { unsigned width, height; } shape;       /* that the window is to have: 0, 0 is the picture's own */
     unsigned requested_msaa, samples;        /* multisample anti-aliasing sample count (0 = off) */
-    int wide;                                /* 16:9 unstretched wide view */
     kr_recorder *recorder;
     uint32_t alpha_ref, half_offset;
 
@@ -340,6 +340,9 @@ static struct {
     uint64_t image_age;
     unsigned drawn, shown;                   /* the one drawn into last, and the one to be seen */
     unsigned part, parts, waited;            /* render(): how many parts have come, how many are expected, and pictures since */
+    int put_off;                             /* render() has left out a picture from before a snapshot was loaded */
+    int is_other;                            /* or draws one that was made for the window, */
+    int cut_beside;                          /* or the game's own, which has not all that would be seen beside it */
 
     /* Frames the game may read back from video memory: for four places the render that went there last, and, if that was only
      * a part of a picture, in kept[FRAMES + i] the one before it. */
@@ -374,6 +377,115 @@ void kr_gl_size(unsigned *width, unsigned *height) {
     *height = g.height;
 }
 
+/* ---- the picture's shape ------------------------------------------------------------------------ */
+
+#define WIDEST 4u                            /* times as wide as high */
+
+void kr_gl_shape(unsigned width, unsigned height) {
+    if (width && height && width / height >= WIDEST) width = WIDEST, height = 1;
+    g.shape.width = height ? width : 0;
+    g.shape.height = width ? height : 0;
+}
+
+unsigned kr_gl_beside(unsigned width, unsigned height) {
+    if (!g.shape.height) return 0;
+    uint64_t wide = ((uint64_t)height * g.shape.width + g.shape.height / 2u) / g.shape.height;
+    return wide > width ? (unsigned)(wide - width + 1u) / 2u : 0;
+}
+
+/* ---- pictures for the window alone (kr/kr_picture.h) ----------------------------------------------
+ * What native code draws aside is recorded here, apart from what the game sees, and numbered. The next pictures that the game
+ * begins are drawn as these, one for one. So for each that is on its way it is noted which one that is.
+ *
+ * The recorder has the last four, as many as a game has on their way that draws each picture in two parts. */
+
+enum { NONE = -1, MISSED = -2, FROM_BEFORE = -3 };      /* in place of a number: the game draws no other; it would have, but was
+                                                         * told that nobody would see it; and nobody knows (a snapshot) */
+static struct {
+    kr_recorder *recorder;                   /* made when it is needed */
+    int open;                                /* one is being drawn */
+    struct {
+        int32_t next, waiting;               /* the number of the next one, and of the first that is for none yet */
+        int32_t made, missing;               /* how many it was the last time, and how many of the game's there are none for now */
+        int32_t kept;                        /* how often one was kept (kr_picture_keep) */
+        unsigned beside[4];                  /* the shape that each was made for, by its number */
+        struct noted { int32_t other; unsigned beside; } of[KR_PICTURES];       /* and what the game's own are, by theirs */
+    } now;
+} aside;
+
+int kr_gl_picture_aside(int begins, int seen) {
+    aside.open = 0;
+    if (!begins) {
+        aside.now.made = aside.now.next - aside.now.waiting;
+        return 0;
+    }
+    aside.now.waiting = aside.now.next;      /* What is left of the last time is for nobody. */
+    aside.now.missing = 0;
+    if (!g.ready) return 0;
+    if (!seen || (!aside.recorder && !(aside.recorder = kr_recorder_create()))) {
+        aside.now.missing = aside.now.made ? aside.now.made : 1;
+        return 0;
+    }
+    if (aside.now.next > INT32_MAX / 2) aside.now.next = aside.now.waiting = 0;
+    return aside.open = 1;
+}
+
+static void pass_aside(int continuation, unsigned columns, unsigned rows, int presorted) {
+    if (!aside.open) return;
+    if (!continuation) aside.now.beside[aside.now.next++ % 4] = kr_gl_beside(columns * TILE, rows * TILE);
+    kr_scene_pass(aside.recorder, continuation, (uint32_t)aside.now.next - 1u, columns, rows, presorted);
+}
+
+/* The one that was kept last, and which one that was. It stays the same if frames are played again. */
+static struct { GLuint color, fbo; unsigned width, height; int32_t number; } keepsake = {.number = -1};
+
+/* What was noted as the game began a picture. The window can have another shape since. */
+static struct noted what_is(uint32_t region_base, unsigned width, unsigned height) {
+    uint32_t key = region_base & ~KR_SCENE_KEY;
+    struct noted n = {NONE, kr_gl_beside(width, height)};
+    if (!(region_base & KR_SCENE_KEY) || key >= KR_PICTURES) return n;
+    if (aside.now.of[key].other != FROM_BEFORE) return aside.now.of[key];
+    n.other = FROM_BEFORE;
+    return n;
+}
+/* The one to draw in place of the game's, if there is one as large */
+static const kr_scene *the_other(int32_t which, const kr_scene *own) {
+    const kr_scene *other = kr_scene_select(aside.recorder, NULL, 0, KR_SCENE_KEY | (uint32_t)which, 0, 0, 0, NULL);
+    return other && other->width == own->width && other->height == own->height ? other : NULL;
+}
+
+/* In rewind checkpoints as they are, and in no snapshot: after one is loaded nobody knows how those would look that are on their
+ * way (PUT_OFF in render). */
+static size_t aside_size(void *user) { (void)user; return 0; }
+static void aside_save(void *user, uint8_t *out) { (void)user; (void)out; }
+static int aside_load(void *user, const uint8_t *in, size_t size, int apply) {
+    (void)user;
+    (void)in;
+    if (size) return 0;
+    for (unsigned i = 0; apply && i < KR_PICTURES; i++) aside.now.of[i].other = FROM_BEFORE;
+    if (!apply) return 1;
+    aside.now.waiting = aside.now.next;
+    aside.now.missing = 0;
+    keepsake.number = -1;
+    return 1;
+}
+#define ASIDE_BYTES (sizeof aside.now + 1u + kr_scene_keep_size())
+static void aside_keep(void *user, uint8_t *out) {
+    (void)user;
+    memcpy(out, &aside.now, sizeof aside.now);
+    out[sizeof aside.now] = aside.recorder != NULL;
+    if (aside.recorder) kr_scene_keep(aside.recorder, out + sizeof aside.now + 1);
+}
+static void aside_back(void *user, const uint8_t *in) {
+    (void)user;
+    memcpy(&aside.now, in, sizeof aside.now);
+    if (in[sizeof aside.now]) kr_scene_back(aside.recorder, in + sizeof aside.now + 1);
+}
+static void aside_drop(void *user, const uint8_t *in) {
+    (void)user;
+    if (in[sizeof aside.now]) kr_scene_drop(aside.recorder, in + sizeof aside.now + 1);
+}
+
 /* ---- tile-accelerator input ------------------------------------------------------------------- */
 
 void kr_gl_ta_begin(int continuation, uint32_t ol_base, uint32_t glob_tile_clip, uint32_t alloc_ctrl) {
@@ -381,11 +493,27 @@ void kr_gl_ta_begin(int continuation, uint32_t ol_base, uint32_t glob_tile_clip,
 }
 
 void kr_gl_picture_pass(int continuation, uint32_t key, unsigned columns, unsigned rows, int presorted) {
+    if (kr_aside) {
+        pass_aside(continuation, columns, rows, presorted);
+        return;
+    }
+    if (!continuation && key < KR_PICTURES) {
+        struct noted n = {NONE, kr_gl_beside(columns * TILE, rows * TILE)};
+        if (aside.now.waiting < aside.now.next) {
+            n.other = aside.now.waiting++;
+            n.beside = aside.now.beside[n.other % 4];
+        } else if (aside.now.missing) {
+            aside.now.missing--;
+            n.other = MISSED;
+        }
+        aside.now.of[key] = n;
+    }
     if (g.recorder) kr_scene_pass(g.recorder, continuation, key, columns, rows, presorted);
 }
 
 void kr_gl_ta_parameter(const uint32_t *data, unsigned count, unsigned list) {
-    if (g.recorder) kr_scene_submit(g.recorder, data, count, list);
+    if (!kr_aside) kr_scene_submit(g.recorder, data, count, list);
+    else if (aside.open) kr_scene_submit(aside.recorder, data, count, list);
 }
 
 /* The two reset values the hardware starts with, until the game writes its own. */
@@ -453,18 +581,12 @@ static int make_image(image *m) {
     return 1;
 }
 
-/* Size the internal frame for a tile grid of grid_width x grid_height pixels. */
-static int resize(unsigned grid_width, unsigned grid_height) {
+/* Size the internal frame for a tile grid of grid_width x grid_height pixels, and so many more at each side. */
+static int resize(unsigned grid_width, unsigned grid_height, unsigned beside) {
     g.grid_width = grid_width;
     g.grid_height = grid_height;
-    g.view_width = grid_width;
-    g.pad_x = 0.0f;
-    if (g.wide && grid_width * 9u < grid_height * 16u) {
-        unsigned w16 = (grid_height * 16u + 4u) / 9u;
-        if ((w16 - grid_width) & 1u) w16++;
-        g.view_width = w16;
-        g.pad_x = 0.5f * (float)(w16 - grid_width);
-    }
+    g.beside = beside;
+    g.view_width = grid_width + 2u * beside;
     g.width = g.view_width * g.scale;
     g.height = grid_height * g.scale;
     g.depth = target(g.depth, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, g.width, g.height);
@@ -498,10 +620,35 @@ static int resize(unsigned grid_width, unsigned grid_height) {
     return 1;
 }
 
-void kr_gl_configure(unsigned msaa, int wide) {
-    g.requested_msaa = msaa;
-    g.wide = wide != 0;
+void kr_gl_picture_keep(uint32_t to, int seen) {
+    aside.now.kept++;
+    const image *m = NULL;
+    for (unsigned i = 0; i < IMAGES; i++)
+        if (g.images[i].age && g.images[i].at == to) m = &g.images[i];
+    if (!g.ready || !seen || !m) return;
+    if (!keepsake.fbo) gl.GenFramebuffers(1, &keepsake.fbo);
+    if (keepsake.width != g.width || keepsake.height != g.height) {
+        keepsake.color = target(keepsake.color, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, g.width, g.height);
+        keepsake.width = g.width;
+        keepsake.height = g.height;
+        gl.BindFramebuffer(GL_FRAMEBUFFER, keepsake.fbo);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, keepsake.color, 0);
+    }
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, m->fbo);
+    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, keepsake.fbo);
+    gl.Disable(GL_SCISSOR_TEST);
+    GLint w = (GLint)g.width, h = (GLint)g.height;
+    gl.BlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);    /* the top row first, as in a texture */
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, keepsake.color);
+    gl.GenerateMipmap(GL_TEXTURE_2D);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    keepsake.number = aside.now.kept;
 }
+int kr_gl_picture_is_kept(void) { return keepsake.number == aside.now.kept; }
+
+void kr_gl_configure(unsigned msaa) { g.requested_msaa = msaa; }
 
 static void register_state(void);
 
@@ -566,7 +713,7 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
         if (max_samples >= 2)
             g.samples = g.requested_msaa <= (unsigned)max_samples ? g.requested_msaa : (unsigned)max_samples;
     }
-    if (!resize(640, 480)) return 0;
+    if (!resize(640, 480, kr_gl_beside(640, 480))) return 0;
 
     g.fog_table = target(0, GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 128, 1);
     static const uint32_t white = 0xFFFFFFFFu;
@@ -614,11 +761,13 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     }
     g.alpha_ref = 255;
     g.half_offset = 7;
+    for (unsigned i = 0; i < KR_PICTURES; i++) aside.now.of[i].other = NONE;
     register_state();
     g.ready = 1;
+    char shape[32] = "";
+    if (g.beside) snprintf(shape, sizeof shape, " (%u:%u)", g.shape.width, g.shape.height);
     fprintf(stderr, "katana-recomp: OpenGL %s on %s, %u x %u%s%s, %s %gx\n", (const char *)gl.GetString(GL_VERSION),
-            (const char *)gl.GetString(GL_RENDERER), g.width, g.height,
-            g.wide ? " (16:9)" : "",
+            (const char *)gl.GetString(GL_RENDERER), g.width, g.height, shape,
             g.samples == 8 ? " MSAA 8x" : g.samples == 4 ? " MSAA 4x" : g.samples == 2 ? " MSAA 2x" : "",
             "anisotropic filtering of pack images", (double)g.anisotropy);
     return 1;
@@ -1004,6 +1153,15 @@ static int add_sprite(const kr_triangle *t, vertex *out) {
     return 1;
 }
 
+/* What has no texture and covers the game's picture from its left edge to its right one, as when the screen goes dark, covers what is
+ * beside it as well. */
+static void go_on_beside(vertex *corners) {
+    float right = (float)g.grid_width, more = (float)g.beside;
+    for (unsigned k = 0; k < 3; k++)
+        if (corners[k].x != 0.0f && corners[k].x != right) return;
+    for (unsigned k = 0; k < 3; k++) corners[k].x += corners[k].x == right ? more : -more;
+}
+
 /* Append one list of one segment to the frame's vertex and batch arrays. */
 static int add_list(unsigned segment, unsigned list, int sorted, int depth_only) {
     unsigned n = 0;
@@ -1048,6 +1206,7 @@ static int add_list(unsigned segment, unsigned list, int sorted, int depth_only)
             out[k].v = (float)(t->v[k].v - dv);
         }
         if (g.scale > 1 && (t->pcw >> 29) == 5u) add_sprite(t, out);
+        if (g.beside && !g.is_other && !(t->pcw & 8u)) go_on_beside(out);
         current->count += 3;
     }
     return 1;
@@ -1062,7 +1221,7 @@ static int add_background(const kr_triangle *plane, unsigned width, unsigned hei
     if (!isfinite(area) || area == 0) return 0;
     kr_vertex corner[4];
     for (unsigned i = 0; i < 4; i++) {
-        double x = (i & 1) ? ((double)width + (double)g.pad_x) : -(double)g.pad_x, y = (i & 2) ? height : 0;
+        double x = i & 1 ? (double)width + g.beside : -(double)g.beside, y = (i & 2) ? height : 0;
         double wb = ((x - v[0].x) * (v[2].y - v[0].y) - (y - v[0].y) * (v[2].x - v[0].x)) / area;
         double wc = ((v[1].x - v[0].x) * (y - v[0].y) - (v[1].y - v[0].y) * (x - v[0].x)) / area;
         double w[3] = {1 - wb - wc, wb, wc};
@@ -1158,11 +1317,12 @@ static void note_use(texture *t, const batch *b) {
     g.hooks.use(g.hooks.context, &use);
 }
 
-/* Only inside these pixels of the tile grid, both ends included. Returns 0 if that is nothing. */
+/* Only inside these pixels of the tile grid, both ends included, and what is beside it if they go up to there and it is to be seen.
+ * Returns 0 if that is nothing. */
 static int only_inside(unsigned x0, unsigned y0, unsigned x1, unsigned y1) {
     if (x0 > x1 || y0 > y1) return 0;
-    GLint sx0 = (g.wide && x0 == 0) ? 0 : (GLint)((x0 + (unsigned)g.pad_x) * g.scale);
-    GLint sx1 = (g.wide && x1 >= g.grid_width - 1) ? (GLint)g.width : (GLint)((x1 + 1 + (unsigned)g.pad_x) * g.scale);
+    GLint sx0 = x0 == 0 && !g.cut_beside ? 0 : (GLint)((x0 + g.beside) * g.scale);
+    GLint sx1 = x1 >= g.grid_width - 1 && !g.cut_beside ? (GLint)g.width : (GLint)((x1 + 1 + g.beside) * g.scale);
     if (sx1 <= sx0) return 0;
     gl.Scissor(sx0, (GLint)(g.height - (y1 + 1) * g.scale),
                (GLsizei)(sx1 - sx0), (GLsizei)((y1 - y0 + 1) * g.scale));
@@ -1226,7 +1386,8 @@ static void draw(const batch *b, const batch *film, unsigned fb_x0, unsigned fb_
     float u_scale = 1.0f, v_scale = 1.0f;
     GLuint id = g.white, sampler = g.samplers[0][0][2][2];
     if (b->pcw & 8u) {
-        texture *t = b == film ? NULL : lookup(b->tsp, b->tcw);
+        int is_kept = g.is_other && (b->tcw & KR_PICTURE_KEPT) == KR_PICTURE_KEPT && keepsake.color;
+        texture *t = b == film || is_kept ? NULL : lookup(b->tsp, b->tcw);
         if (t && t->known && !t->frame_copy && !t->dump_later && g.hooks.use) note_use(t, b);   /* listed once dumped */
         if (b == film) {
             id = cinema.rgb;
@@ -1234,6 +1395,9 @@ static void draw(const batch *b, const batch *film, unsigned fb_x0, unsigned fb_
             u_scale = (float)(8u << ((b->tsp >> 3) & 7u)) / cinema.width;
             v_scale = (float)(8u << (b->tsp & 7u)) / cinema.height;
             g.stats.cinema_draws++;
+        } else if (is_kept) {
+            id = keepsake.color;
+            sampler = g.samplers[1][1][2][2];
         } else if (t) {
             unsigned format = (b->tcw >> 27) & 7u, filter = (b->tsp >> 13) & 3u;
             int mip = (b->tcw >> 31) && (format == 5 || format == 6 || !(b->tcw & (1u << 26)));
@@ -1312,12 +1476,14 @@ static image *image_for(uint32_t at, int *is_new) {
     return m;
 }
 
-static void render(int incomplete, int seen);
-void kr_gl_render(int incomplete) { render(incomplete, 1); }
-void kr_gl_render_quietly(int incomplete) { render(incomplete, 0); }
+enum { UNSEEN, SEEN, PUT_OFF };             /* for whom a render is: only for what the game reads back, for the window, or for that at last */
+static void render(int incomplete, int how);
+void kr_gl_render(int incomplete) { render(incomplete, SEEN); }
+void kr_gl_render_quietly(int incomplete) { render(incomplete, UNSEEN); }
 
-static void render(int incomplete, int seen) {
+static void render(int incomplete, int how) {
     if (!g.ready) return;
+    g.put_off = 0;
     uint8_t *vram = kr_vram_ptr();
     const char *error = NULL;
     const kr_scene *scene = kr_scene_select(g.recorder, vram, 8u << 20, reg(0x2C), reg(0x7C), reg(0x98),
@@ -1326,10 +1492,22 @@ static void render(int incomplete, int seen) {
     if (scene->width > 1280 || scene->height > 480) { fail("tile_grid"); return; }
     /* What the game can see of a render is kept before any drawing, so that it does not
      * depend on the GPU, and a frame played again unseen (a rollback) keeps it too. */
-    keep_frame(scene);
-    if (!seen) { cinema_reset(); return; }
-    if ((scene->width != g.grid_width || scene->height != g.grid_height) &&
-        !resize(scene->width, scene->height)) { fail("frame_size"); return; }
+    if (how != PUT_OFF) keep_frame(scene);
+    if (how == UNSEEN) { cinema_reset(); return; }
+    struct noted is = what_is(reg(0x2C), scene->width, scene->height);
+    const kr_scene *other = is.other >= 0 ? the_other(is.other, scene) : NULL;
+    if (is.other >= 0 && !other) is.beside = kr_gl_beside(scene->width, scene->height);
+    if (is.other == FROM_BEFORE && is.beside && how == SEEN) {
+        g.put_off = 1;                      /* What is shown stays for that long, or until it turns out that nothing else comes. */
+        return;
+    }
+    g.is_other = other != NULL;
+    g.cut_beside = !other && (is.other >= 0 || is.other == MISSED);
+    g.stats.other_pictures += (uint64_t)g.is_other;
+    g.stats.missed_pictures += (uint64_t)g.cut_beside;
+    if (other) scene = other;
+    if ((scene->width != g.grid_width || scene->height != g.grid_height || is.beside != g.beside) &&
+        !resize(scene->width, scene->height, is.beside)) { fail("frame_size"); return; }
 
     g.source = (kr_texture_source){vram, 8u << 20, kr_holly_ptr(0x005F9000u), 1024, reg(0xE4), reg(0x108)};
     uint32_t cull_bits = reg(0x78) & 0x7FFFFFFFu, depth_bits = reg(0x88) & 0xFFFFFFF0u;
@@ -1400,6 +1578,10 @@ static void render(int incomplete, int seen) {
      * shows neither before both are there. That another part follows cannot be seen from the first one. So a picture is
      * expected to have as many as the last one had, and until then that one stays in the window. */
     rectangle clip = clip_of(reg(0x68), reg(0x6C), g.grid_width, g.grid_height);
+    if (g.beside) {                         /* A game may leave out its last column, which then would not be at the edge. */
+        if (clip.x1 + 2u >= g.grid_width) clip.x1 = g.grid_width - 1u;
+        if (clip.y1 + 2u >= g.grid_height) clip.y1 = g.grid_height - 1u;
+    }
     int all = covers(clip, g.grid_width, g.grid_height), is_new;
     uint32_t at = reg(0x60) & 0x007FFFFFu;
     if (all || !g.part || at != g.images[g.drawn].at) {
@@ -1442,7 +1624,7 @@ static void render(int incomplete, int seen) {
 
     /* HALF_OFFSET bit 0 clear means pixels are sampled at their top-left corner. */
     gl.Uniform4f(g.u_view, 2.0f / (float)g.view_width, 2.0f / (float)g.grid_height,
-                 (g.half_offset & 1u) ? 0.0f : 0.5f, g.pad_x);
+                 (g.half_offset & 1u) ? 0.0f : 0.5f, (float)g.beside);
     gl.Uniform1f(g.u_alpha_ref, (float)g.alpha_ref);
     rgb(g.u_fog_ram, reg(0xB0));
     rgb(g.u_fog_vert, reg(0xB4));
@@ -1635,11 +1817,16 @@ static int image_load(void *user, const uint8_t *in, size_t bytes, int apply) {
     if (w == g.width && h == g.height) {
         gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     } else {
-        /* A different display preset may have been picked since saving. */
+        /* The window had another size or shape when it was saved. So it is as high as pictures are now, and in the middle. */
         uint8_t row[4 * 16384];
+        int64_t wide = (int64_t)w * g.height / h, left = ((int64_t)g.width - wide) / 2;
         for (unsigned y = 0; y < g.height; y++) {
             const uint8_t *line = rgba + (size_t)(y * h / g.height) * w * 4u;
-            for (unsigned x = 0; x < g.width; x++) memcpy(row + x * 4u, line + (x * w / g.width) * 4u, 4);
+            for (unsigned x = 0; x < g.width; x++) {
+                static const uint8_t black[4] = {0, 0, 0, 255};
+                int64_t at = (int64_t)x - left;
+                memcpy(row + x * 4u, at < 0 || at >= wide ? black : line + (at * w / wide) * 4, 4);
+            }
             gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)y, (GLsizei)g.width, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
         }
     }
@@ -1656,15 +1843,18 @@ static void register_state(void) {
     /* In save states: the lists the game has sent for the next render, which it may be
      * part-way through at a safe point, and the two registers kept here. */
     kr_state_part("renderer-lists", &(kr_state_code){kr_scene_state_size, kr_scene_state_save,
-                                                     kr_scene_state_load, g.recorder}, KR_STATE_GAME);
+                                                     kr_scene_state_load, g.recorder}, KR_STATE_GAME | KR_STATE_NOT_ASIDE);
     kr_state_part_keep("renderer-lists", &(kr_state_keep){kr_scene_keep_size(), kr_scene_keep,
                                                           kr_scene_back, kr_scene_drop});
-    kr_state_block("renderer-alpha-reference", &g.alpha_ref, sizeof g.alpha_ref, KR_STATE_GAME);
-    kr_state_block("renderer-half-offset", &g.half_offset, sizeof g.half_offset, KR_STATE_GAME);
+    kr_state_block("renderer-alpha-reference", &g.alpha_ref, sizeof g.alpha_ref, KR_STATE_GAME | KR_STATE_NOT_ASIDE);
+    kr_state_block("renderer-half-offset", &g.half_offset, sizeof g.half_offset, KR_STATE_GAME | KR_STATE_NOT_ASIDE);
     /* What a frame read back is drawn from: what the game sees, so GAME, as are the lists. */
-    kr_state_part("renderer-kept-frames", &(kr_state_code){kept_size, kept_save, kept_load, NULL}, KR_STATE_GAME);
+    kr_state_part("renderer-kept-frames", &(kr_state_code){kept_size, kept_save, kept_load, NULL}, KR_STATE_GAME | KR_STATE_NOT_ASIDE);
     kr_state_part_keep("renderer-kept-frames", &(kr_state_keep){KEPT_BYTES, kept_keep, kept_back, kept_drop});
-    kr_state_block("renderer-kept-age", &g.kept_age, sizeof g.kept_age, KR_STATE_GAME);
+    kr_state_block("renderer-kept-age", &g.kept_age, sizeof g.kept_age, KR_STATE_GAME | KR_STATE_NOT_ASIDE);
+    /* and what is drawn for the window alone */
+    kr_state_part("renderer-other-pictures", &(kr_state_code){aside_size, aside_save, aside_load, NULL}, KR_STATE_REWIND_ONLY | KR_STATE_NOT_ASIDE);
+    kr_state_part_keep("renderer-other-pictures", &(kr_state_keep){ASIDE_BYTES, aside_keep, aside_back, aside_drop});
 }
 
 /* The console's renderer writes each frame into video memory, and a game can read it back:
@@ -1791,6 +1981,7 @@ void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
     for (unsigned y = 0; y < k->height; y++) {
         const uint32_t *src = argb + (size_t)y * k->width;
         uint8_t *dst = vram + k->lo + (size_t)y * k->stride;
+        kr_vram_written(k->lo + (uint32_t)((size_t)y * k->stride), (size_t)k->width * bytes);
         for (unsigned x = 0; x < k->width; x++, dst += bytes) {
             uint32_t c = src[x], a = c >> 24, r = (c >> 16) & 255u, gr = (c >> 8) & 255u, b = c & 255u, v;
             switch (mode) {
@@ -1804,7 +1995,6 @@ void kr_gl_frame_read(uint32_t lo, uint32_t hi) {
             }
             for (unsigned i = 0; i < bytes; i++) dst[i] = (uint8_t)(v >> (8 * i));
         }
-        kr_vram_written(k->lo + (uint32_t)((size_t)y * k->stride), (size_t)k->width * bytes);
     }
     unsigned slot_back = g.read_backs++ % 2u;       /* kept to know its copies by */
     free(g.read_back[slot_back].argb);
@@ -1842,6 +2032,10 @@ int kr_gl_hd_picture(void) {
 
 void kr_gl_present(int window_width, int window_height) {
     if (!g.ready || window_width <= 0 || window_height <= 0) return;
+    if (g.waited++ > 5) {                           /* No other part has come for a tenth of a second: that was all of it. */
+        g.shown = g.drawn;
+        if (g.put_off) render(0, PUT_OFF);
+    }
     /* The largest rectangle of the frame's shape that fits, centred. */
     int w = window_width, h = window_height;
     if ((long long)w * g.grid_height > (long long)h * g.view_width) w = (int)((long long)h * g.view_width / g.grid_height);
@@ -1852,7 +2046,6 @@ void kr_gl_present(int window_width, int window_height) {
     gl.Viewport(0, 0, window_width, window_height);
     gl.ClearColor(0, 0, 0, 1);
     gl.Clear(GL_COLOR_BUFFER_BIT);
-    if (g.waited++ > 5) g.shown = g.drawn;          /* No other part has come for a tenth of a second: that was all of it. */
     if (g.present_program && w && h) {
         gl.Viewport(x, y, w, h);
         gl.Disable(GL_BLEND);
@@ -2066,8 +2259,8 @@ void kr_gl_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,
     if (!ov_ensure_pipeline() || !g.width || !g.height) return;
     float vw = g.view_width ? (float)g.view_width : 640.0f;
     float gh = g.grid_height ? (float)g.grid_height : 480.0f;
-    float x0 = ((x + g.pad_x) / vw) * 2.0f - 1.0f;
-    float x1 = ((x + w + g.pad_x) / vw) * 2.0f - 1.0f;
+    float x0 = ((x + (float)g.beside) / vw) * 2.0f - 1.0f;
+    float x1 = ((x + w + (float)g.beside) / vw) * 2.0f - 1.0f;
     float y0 = 1.0f - (y / gh) * 2.0f;
     float y1 = 1.0f - ((y + h) / gh) * 2.0f;
     float verts[24] = {
@@ -2122,6 +2315,6 @@ void kr_gl_window_to_virtual(int win_w, int win_h, float mx, float my, float *vx
     int x = (win_w - w) / 2, y = (win_h - h) / 2;
     float nx = w > 0 ? (mx - (float)x) / (float)w : 0.0f;
     float ny = h > 0 ? (my - (float)y) / (float)h : 0.0f;
-    if (vx) *vx = nx * (float)g.view_width - g.pad_x;
+    if (vx) *vx = nx * (float)g.view_width - (float)g.beside;
     if (vy) *vy = ny * (float)g.grid_height;
 }
