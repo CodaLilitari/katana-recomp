@@ -38,9 +38,11 @@ void kr_gl_shape(unsigned width, unsigned height);
 /* How many of its pixels there are beside a picture of this size then, at each side */
 unsigned kr_gl_beside(unsigned width, unsigned height);
 
-/* The kr_host hooks picture_aside, picture_keep and picture_is_kept. seen: whether the window is going to show what comes, which it
- * is not while frames are played again after a rollback. */
+/* The kr_host hooks picture_aside, picture_differs, picture_leave_out, picture_keep and picture_is_kept. seen: whether the window
+ * is going to show what comes, which it is not while frames are played again after a rollback. */
 int kr_gl_picture_aside(int begins, int seen);
+void kr_gl_picture_differs(const uint32_t *palette, unsigned left, unsigned top, unsigned right, unsigned bottom);
+void kr_gl_picture_leave_out(void);
 void kr_gl_picture_keep(uint32_t to, int seen);
 int kr_gl_picture_is_kept(void);
 

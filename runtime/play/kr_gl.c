@@ -409,6 +409,11 @@ static struct {
         int32_t made, missing;               /* how many it was the last time, and how many of the game's there are none for now */
         int32_t kept;                        /* how often one was kept (kr_picture_keep) */
         unsigned beside[4];                  /* the shape that each was made for, by its number */
+        struct differs {                     /* and what it has of its own (kr_picture_differs, kr_picture_leave_out) */
+            enum { IN_NOTHING, IN_THIS, LEAVES_OUT } is;
+            uint32_t across, down;           /* as the chip has them in FB_X_CLIP and FB_Y_CLIP */
+            uint32_t palette[1024];
+        } differs[4];
         struct noted { int32_t other; unsigned beside; } of[KR_PICTURES];       /* and what the game's own are, by theirs */
     } now;
 } aside;
@@ -432,8 +437,29 @@ int kr_gl_picture_aside(int begins, int seen) {
 
 static void pass_aside(int continuation, unsigned columns, unsigned rows, int presorted) {
     if (!aside.open) return;
-    if (!continuation) aside.now.beside[aside.now.next++ % 4] = kr_gl_beside(columns * TILE, rows * TILE);
+    if (!continuation) {
+        aside.now.differs[aside.now.next % 4].is = IN_NOTHING;
+        aside.now.beside[aside.now.next++ % 4] = kr_gl_beside(columns * TILE, rows * TILE);
+    }
     kr_scene_pass(aside.recorder, continuation, (uint32_t)aside.now.next - 1u, columns, rows, presorted);
+}
+
+void kr_gl_picture_differs(const uint32_t *palette, unsigned left, unsigned top, unsigned right, unsigned bottom) {
+    if (!aside.open || aside.now.next == aside.now.waiting) return;
+    struct differs *d = &aside.now.differs[(aside.now.next - 1) % 4];
+    d->is = IN_THIS;
+    d->across = (right & 2047u) << 16 | (left & 2047u);
+    d->down = (bottom & 1023u) << 16 | (top & 1023u);
+    memcpy(d->palette, palette, sizeof d->palette);
+}
+void kr_gl_picture_leave_out(void) {
+    if (!aside.open) return;
+    aside.now.differs[aside.now.next % 4].is = LEAVES_OUT;
+    aside.now.beside[aside.now.next++ % 4] = 0;
+}
+/* What the last four have of their own; NULL for the game's pictures, and for one of before */
+static const struct differs *what_differs(int32_t which) {
+    return which >= 0 && aside.now.next - which <= 4 ? &aside.now.differs[which % 4] : NULL;
 }
 
 /* The one that was kept last, and which one that was. It stays the same if frames are played again. */
@@ -1495,7 +1521,10 @@ static void render(int incomplete, int how) {
     if (how != PUT_OFF) keep_frame(scene);
     if (how == UNSEEN) { cinema_reset(); return; }
     struct noted is = what_is(reg(0x2C), scene->width, scene->height);
+    const struct differs *own = what_differs(is.other);
+    if (own && own->is == LEAVES_OUT) { cinema_reset(); return; }
     const kr_scene *other = is.other >= 0 ? the_other(is.other, scene) : NULL;
+    if (!other || (own && own->is != IN_THIS)) own = NULL;
     if (is.other >= 0 && !other) is.beside = kr_gl_beside(scene->width, scene->height);
     if (is.other == FROM_BEFORE && is.beside && how == SEEN) {
         g.put_off = 1;                      /* What is shown stays for that long, or until it turns out that nothing else comes. */
@@ -1509,7 +1538,7 @@ static void render(int incomplete, int how) {
     if ((scene->width != g.grid_width || scene->height != g.grid_height || is.beside != g.beside) &&
         !resize(scene->width, scene->height, is.beside)) { fail("frame_size"); return; }
 
-    g.source = (kr_texture_source){vram, 8u << 20, kr_holly_ptr(0x005F9000u), 1024, reg(0xE4), reg(0x108)};
+    g.source = (kr_texture_source){vram, 8u << 20, own ? own->palette : kr_holly_ptr(0x005F9000u), 1024, reg(0xE4), reg(0x108)};
     uint32_t cull_bits = reg(0x78) & 0x7FFFFFFFu, depth_bits = reg(0x88) & 0xFFFFFFF0u;
     g.cull = (cull_bits & 0x7F800000u) == 0x7F800000u ? 0 : kr_bits_f(cull_bits);
     double background_q = (depth_bits & 0x7F800000u) == 0x7F800000u ? 0 : kr_bits_f(depth_bits);
@@ -1577,7 +1606,7 @@ static void render(int incomplete, int how) {
      * another, which only writes inside its clip. What is outside stays as it was in that frame buffer, and the console
      * shows neither before both are there. That another part follows cannot be seen from the first one. So a picture is
      * expected to have as many as the last one had, and until then that one stays in the window. */
-    rectangle clip = clip_of(reg(0x68), reg(0x6C), g.grid_width, g.grid_height);
+    rectangle clip = clip_of(own ? own->across : reg(0x68), own ? own->down : reg(0x6C), g.grid_width, g.grid_height);
     if (g.beside) {                         /* A game may leave out its last column, which then would not be at the edge. */
         if (clip.x1 + 2u >= g.grid_width) clip.x1 = g.grid_width - 1u;
         if (clip.y1 + 2u >= g.grid_height) clip.y1 = g.grid_height - 1u;

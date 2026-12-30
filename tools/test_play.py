@@ -560,7 +560,12 @@ def bars_pixel(kind, wide, x, y):
         return 128, 128, 128
     if kind == "unfit" and wide and not 0 <= x < 640:
         return 0, 0, 0
+    if kind in ("one", "one-kept"):                                # in place of two halves (BARS_IN_ONE)
+        colour = (0, 90, 240) if 340 <= y < 360 else (0, 200, 40 + (x // 32 + 20 + 2 * (int(number) & 1)) * 29 % 200)
+        return tuple(v * 127 // 255 for v in colour) if kind == "one-kept" else colour
     halves, number = kind in ("halves", "kept"), int(number or 0)
+    if halves and 340 <= y < 360:                                  # a strip whose colour is in the game's own palette
+        return tuple(v * 127 // 255 for v in (240, 90, 0)) if kind == "kept" else (240, 90, 0)
     level = 40 + (x // 32 + 20 + (halves and y >= 240) + (2 * (number & 1) if halves else number & 3)) * 29 % 200
     if kind in ("menu", "unfit") or not wide:
         colour, dark = (level, 0, 60), not halves and (y >= 400 or kind == "menu" and 300 <= y < 340 and 0 <= x < 600)
@@ -577,7 +582,7 @@ def bars_wrong(picture, kind, wide, beside, scale=1, seen=None, softly=False):
     if (width, height) != ((640 + 2 * beside) * scale, 480 * scale):
         return f"it is {width} x {height}"
     cut = kind.startswith(("match", "unfit")) and not wide          # its last column and row are what was there before
-    for y in (0, 100, *([] if softly else [239, 240]), 320, 380, 440, *([] if cut else [479])):
+    for y in (0, 100, *([] if softly else [239, 240]), 320, 350, 380, 440, *([] if cut else [479])):
         for x in range(-beside, 640 + beside - cut):
             if softly and x % 32 not in (15, 16):
                 continue
@@ -617,18 +622,33 @@ def check_shapes(run, exe, boot, disc, tmp, env):
                 return f"{name}, picture {n}: {wrong}\n{log}"
         # All that are drawn aside, but for the one that does not fit. As long as a shot is waited for, those of a frame that is played
         # again count again.
-        said = re.search(r"(\d+) pictures drawn for the window's shape, (\d+) left as the game has them", log)
+        said = re.search(r"(\d+) pictures drawn for this window alone, (\d+) left as the game has them", log)
         counted = (int(said[1]), int(said[2])) if said else (0, 0)
         if counted != ((39, 1) if beside else (10, 0)) and not (name == "back" and counted[0] >= 39 and 1 <= counted[1] <= 6):
             return f"{name}: {said and said[0]}\n{log}"
         prints = prints or lines
         if not lines or lines != prints:
             return f"{name}: the game does not go the same way"
+    # In place of two halves one picture that is something else, in a window of any shape
+    KINDS_IN_ONE = {17: "match 17", 20: "one 20", 21: "one 20", 22: "one 21", 38: "one 29", 39: "one 29", 40: "one-kept 29", 45: "one-kept 29", 50: "menu"}
+    for name, options, beside, drawn in (("one", (), 0, 20), ("one-wide", ("--aspect", "16:9"), 107, 29), ("one-back", ("--rollback-check", "5"), 0, 20)):
+        status, log, lines, got = play(name, "--scale", "1", *options, wanted=KINDS_IN_ONE, BARS_IN_ONE="1")
+        wrong = next((f"picture {n}: {said}" for n, kind in KINDS_IN_ONE.items() if n in got and
+                      (said := bars_wrong(got[n], kind, beside > 0, beside, softly=40 <= n < 50))), None)
+        said = re.search(r"(\d+) pictures drawn for this window alone", log)
+        if status or len(got) != len(KINDS_IN_ONE) or wrong or lines != prints or not said or int(said[1]) < drawn:
+            return f"{name}: status {status}, {wrong}, {said and said[0]}, the game goes {'the same' if lines == prints else 'another'} way\n{log}"
+    # The same from F8 on, and back again
+    status, log, lines, got = play("one-key", "--scale", "1", wanted={21: 0, 31: 0, 39: 0}, KR_PLAY_INPUT="24:+F8,25:-F8,27:+F8,28:-F8")
+    wrong = [(n, said) for n, kind in ((21, "halves 20"), (31, "one 25"), (39, "halves 29")) if n not in got or
+             (said := bars_wrong(got[n], kind, False, 0, softly=True))]
+    if status or wrong or lines != prints:
+        return f"F8: status {status}, {wrong}, the game goes {'the same' if lines == prints else 'another'} way\n{log}"
     if play("bad", "--aspect", "16")[0] != 2 or play("bad", "--aspect", "0:9")[0] != 2 or play("bad", "--aspect", "16:0")[0] != 2:
         return "--aspect takes what is no shape"
     # Without one nobody sees the frames that are played again. No picture is missing because it was sent in one of those.
     status, log, lines, _ = play("back-unseen", "--aspect", "16:9", "--scale", "1", "--rollback-check", "5")
-    if status or lines != prints or "39 pictures drawn for the window's shape, 1 left as the game has them" not in log:
+    if status or lines != prints or "39 pictures drawn for this window alone, 1 left as the game has them" not in log:
         return f"frames that are played again, unseen: status {status}\n{log}"
 
     # A state goes on in a window of another shape. The pictures that are begun there have that at once.

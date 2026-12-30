@@ -5,8 +5,11 @@
  */
 #include "kr/kr_console.h"
 #include "kr/kr_native.h"
+#include "kr/kr_overlay.h"
 #include "kr/kr_picture.h"
 #include "kr/kr_port.h"
+
+#include <stdlib.h>
 
 /* A boot file of two zero bytes */
 const uint32_t kr_boot_base = 0x8C010000u, kr_boot_bytes = 2;
@@ -30,7 +33,16 @@ static void told(kr_ctx *c, unsigned what) {
     if (what & KR_AT_BLANK) ++*EDIT(uint32_t, BLANKS);
     if (what & KR_PICTURE_DRAWN) ++*EDIT(uint32_t, DRAWN);
 }
-__attribute__((constructor)) static void hear(void) { kr_events_to(told, 0); }
+
+/* With F8, or from the start with BARS_IN_ONE=1, the window shows one picture in place of two halves. */
+static int in_one;
+static void view_key(void) { in_one = !in_one; }
+
+__attribute__((constructor)) static void hear(void) {
+    kr_events_to(told, 0);
+    kr_overlay_register_view_key(view_key);
+    in_one = getenv("BARS_IN_ONE") != NULL;
+}
 
 static void wait_for(kr_ctx *c, uint32_t counter, uint32_t more) {
     for (uint32_t before = *VIEW(uint32_t, counter); *VIEW(uint32_t, counter) - before < more;) IDLE(8);
@@ -65,11 +77,25 @@ static void bars(kr_ctx *c, float from, float to, float y0, float y1, int shift)
     }
 }
 
+/* A strip in a colour of the palette, the same one from edge to edge */
+enum { STRIP = 5, STRIP_TOP = 340, STRIP_BOTTOM = 360, PALETTE_8888 = 3 };
+#define TEXTURE 0x7F0000u
+static void make_texture(void) {                    /* 8 by 8, before anything is drawn aside: that would be undone */
+    uint32_t texels[16];
+    for (unsigned i = 0; i < 16; i++) texels[i] = STRIP * 0x01010101u;
+    kr_vram_put(0xA4000000u | TEXTURE, texels, 16);
+}
+static void strip(kr_ctx *c, float from, float to) {
+    kr_picture_send(c, (const uint32_t[8]){0x8080000Au, 0xE0000000u, 0x20900000u, 6u << 27 | TEXTURE >> 3}, 1);
+    box(c, from, STRIP_TOP, to, STRIP_BOTTOM, 0xFFFFFFFFu);
+}
+
 static void draw_it(uint32_t picture, uint32_t top, uint32_t right, uint32_t bottom) {
-    static const uint32_t none[1024];
+    static const uint32_t none[1024], colours[1024] = {[STRIP] = 0xFFF05A00u};
     kr_picture_draw(picture, &(kr_picture_look){
         .to = frame_of(number()), .row_bytes = 2 * WIDTH, .format = 0x00FF000B, .right = (uint16_t)right, .top = (uint16_t)top,
-        .bottom = (uint16_t)bottom, .sampled_at = 7, .solid_from = 255, .fog = none, .palette = none, .brightest = 0xFFFFFFFFu});
+        .bottom = (uint16_t)bottom, .sampled_at = 7, .solid_from = 255, .fog = none, .palette = colours, .palette_format = PALETTE_8888,
+        .brightest = 0xFFFFFFFFu});
 }
 
 /* ---- the pictures ---- */
@@ -115,10 +141,27 @@ static void draw_halves(kr_ctx *c, void *user) {
         kr_picture_pass(half, 1, WIDTH / 32, HEIGHT / 32, 1);
         begin_list(c, SOLID);
         bars(c, -more, WIDTH + more, half ? HEIGHT / 2 : 0, half ? HEIGHT : HEIGHT / 2, (int)(half + 2u * (number() & 1u)));
+        if (half) strip(c, -more, WIDTH + more);
         end_list(c);
         draw_it(half, half ? HEIGHT / 2 : 0, WIDTH - 1, half ? HEIGHT - 1 : HEIGHT / 2 - 1);
         wait_for(c, DRAWN, 1);
     }
+}
+
+/* And in one: a picture of the whole screen, whose palette has another colour for the strip */
+static void draw_in_one(kr_ctx *c, void *user) {
+    static const uint32_t colours[1024] = {[STRIP] = 0xFF005AF0u};
+    (void)user;
+    float more = (float)kr_picture_beside(WIDTH, HEIGHT);
+    kr_picture_pass(0, 1, WIDTH / 32, HEIGHT / 32, 1);
+    begin_list(c, SOLID);
+    bars(c, -more, WIDTH + more, 0, HEIGHT, (int)(2u * (number() & 1u)));
+    strip(c, -more, WIDTH + more);
+    end_list(c);
+    kr_picture_differs(colours, 0, 0, WIDTH - 1, HEIGHT - 1);
+    draw_it(0, HEIGHT / 2, WIDTH - 1, HEIGHT - 1);
+    wait_for(c, DRAWN, 1);
+    kr_picture_leave_out();
 }
 
 /* The last of those, from the window, half as bright. The game's own is only grey. */
@@ -140,9 +183,11 @@ static void game(kr_ctx *c, int is_sent) {
         if (!is_sent) {
             CAN_SAVE(LOOP);
             uint32_t n = ++*EDIT(uint32_t, NUMBER);
+            if (n == 1) make_texture();
             void (*draw)(kr_ctx *c, void *user) = n < MATCH ? NULL : n < HALVES ? draw_match : n < KEEPS ? draw_halves : n < LATE ? draw_kept : NULL;
             if (n == KEEPS) kr_picture_keep(0xA5000000u | frame_of(n - 1u));
-            if (draw == draw_kept ? kr_picture_is_kept() : draw && kr_picture_beside(WIDTH, HEIGHT)) kr_picture_aside(c, draw, NULL);
+            if (draw == draw_halves && in_one) kr_picture_aside(c, draw_in_one, NULL);
+            else if (draw == draw_kept ? kr_picture_is_kept() : draw && kr_picture_beside(WIDTH, HEIGHT)) kr_picture_aside(c, draw, NULL);
             if (draw) {
                 draw(c, NULL);
                 wait_for(c, BLANKS, 1);

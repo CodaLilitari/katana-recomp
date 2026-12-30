@@ -501,6 +501,12 @@ unsigned kr_dev_picture_beside(unsigned width, unsigned height) {
     return host && host->beside ? host->beside(width, height) : 0;
 }
 int kr_dev_picture_aside(int begins) { return host && host->picture_aside && host->picture_aside(begins); }
+void kr_dev_picture_differs(const uint32_t *palette, unsigned left, unsigned top, unsigned right, unsigned bottom) {
+    if (host && host->picture_differs) host->picture_differs(palette, left, top, right, bottom);
+}
+void kr_dev_picture_leave_out(void) {
+    if (host && host->picture_leave_out) host->picture_leave_out();
+}
 
 static void host_picture_keep(void *to) { host->picture_keep(*(uint32_t *)to); }
 void kr_dev_picture_keep(uint32_t to) {

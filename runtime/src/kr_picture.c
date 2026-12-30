@@ -81,6 +81,13 @@ int kr_picture_aside(kr_ctx *c, void (*draw)(kr_ctx *c, void *user), void *user)
     return is_drawn;
 }
 
+void kr_picture_differs(const uint32_t *palette, unsigned left, unsigned top, unsigned right, unsigned bottom) {
+    if (kr_aside) kr_dev_picture_differs(palette, left, top, right, bottom);
+}
+void kr_picture_leave_out(void) {
+    if (kr_aside) kr_dev_picture_leave_out();
+}
+
 void kr_picture_keep(uint32_t to) {
     if (!kr_aside) kr_dev_picture_keep(to & 0x007FFFFFu);
 }

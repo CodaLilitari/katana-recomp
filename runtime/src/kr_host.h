@@ -46,6 +46,10 @@ typedef struct {
      * Else it comes through picture_pass and ta_parameter, one picture or several, and these stand in for those that the game
      * begins afterwards, in the same order. vblank, render and pvr_write are not called meanwhile. With begins 0: it has. */
     int (*picture_aside)(int begins);
+    /* Of the one that has begun last: its own palette, and which pixels change (kr_picture_differs). And one that has nothing: what
+     * it stands in for is not shown at all (kr_picture_leave_out). */
+    void (*picture_differs)(const uint32_t *palette, unsigned left, unsigned top, unsigned right, unsigned bottom);
+    void (*picture_leave_out)(void);
     /* That the window's picture of the frame buffer at this place is to be kept, and whether there is one (kr_picture_keep) */
     void (*picture_keep)(uint32_t to);
     int (*picture_is_kept)(void);
@@ -70,6 +74,8 @@ void kr_dev_picture_set(uint32_t offset, uint32_t value);
 void kr_dev_render(void);
 unsigned kr_dev_picture_beside(unsigned width, unsigned height);
 int kr_dev_picture_aside(int begins);
+void kr_dev_picture_differs(const uint32_t *palette, unsigned left, unsigned top, unsigned right, unsigned bottom);
+void kr_dev_picture_leave_out(void);
 void kr_dev_picture_keep(uint32_t to);
 int kr_dev_picture_is_kept(void);
 

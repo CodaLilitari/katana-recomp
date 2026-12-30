@@ -99,4 +99,7 @@ float kr_input_pad_vibration(void);
 /* Whether the bindings use the mouse at all, so the window should hold the pointer. */
 int kr_input_wants_mouse(void);
 
+/* Whether they use this key */
+int kr_input_wants_key(unsigned code);
+
 #endif

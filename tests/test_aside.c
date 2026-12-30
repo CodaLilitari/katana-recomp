@@ -347,8 +347,8 @@ static void check_unit(void) {
 static struct {
     unsigned passes, parameters, renders, registers;        /* what came while nothing was done aside, */
     unsigned aside_passes, aside_parameters;                /* and while something was */
-    unsigned begins, ends, keeps;
-    uint32_t kept;
+    unsigned begins, ends, keeps, differs, left_out;
+    uint32_t kept, a_colour;
     int wanted;
 } came;
 static void render(int incomplete) { CHECK(!kr_aside && !incomplete); came.renders++; }
@@ -374,6 +374,12 @@ static int picture_aside(int begins) {
     return came.wanted;
 }
 
+static void picture_differs(const uint32_t *palette, unsigned left, unsigned top, unsigned right, unsigned bottom) {
+    CHECK(kr_aside && left == 1 && top == 2 && right == 638 && bottom == 477);
+    came.differs++;
+    came.a_colour = palette[1023];
+}
+static void picture_leave_out(void) { CHECK(kr_aside); came.left_out++; }
 static void picture_keep(uint32_t to) { CHECK(!kr_aside); came.keeps++; came.kept = to; }
 static int picture_is_kept(void) { return came.keeps == 1; }
 
@@ -385,6 +391,9 @@ static void draw(kr_ctx *c, void *user) {
     kr_picture_send(c, header, 1);
     for (unsigned i = 0; i < (kr_aside ? 5u : 3u); i++) kr_picture_send(c, vertex, 1);
     kr_picture_send(c, end, 1);
+    static const uint32_t others[1024] = {[1023] = 77};
+    kr_picture_differs(others, 1, 2, 638, 477);     /* neither of them counts for the game's own */
+    kr_picture_leave_out();
     const uint32_t plane[15] = {kr_aside ? 1u : 2u};
     kr_picture_draw(2, &(kr_picture_look){.to = 0x200000, .fog_colour = kr_aside ? 1 : 2, .fog = colours, .palette = colours,
                                           .plane_at = 0x10000, .plane_words = 15, .plane = plane});
@@ -393,6 +402,7 @@ static void draw(kr_ctx *c, void *user) {
 static void check_pictures(void) {
     static const kr_host window = {.render = render, .pvr_write = pvr_write, .picture_pass = picture_pass,
                                    .ta_parameter = ta_parameter, .beside = beside, .picture_aside = picture_aside,
+                                   .picture_differs = picture_differs, .picture_leave_out = picture_leave_out,
                                    .picture_keep = picture_keep, .picture_is_kept = picture_is_kept};
     kr_host_attach(NULL);
     kr_picture_keep(0x200000);
@@ -404,6 +414,7 @@ static void check_pictures(void) {
 
     draw(&game, NULL);
     CHECK(came.passes == 1 && came.parameters == 5 && came.renders == 1 && !kr_picture_is_kept());
+    CHECK(!came.differs && !came.left_out);
     kr_picture_keep(0xA5200000u);                   /* where the CPU has it */
     CHECK(came.kept == 0x200000 && kr_picture_is_kept());
     unsigned registers = came.registers;
@@ -412,6 +423,7 @@ static void check_pictures(void) {
     came.wanted = 1;
     CHECK(kr_picture_aside(&game, draw, NULL) && came.begins == 2 && came.ends == 1);
     CHECK(came.aside_passes == 1 && came.aside_parameters == 7);
+    CHECK(came.differs == 1 && came.a_colour == 77 && came.left_out == 1);
     CHECK(came.passes == 1 && came.parameters == 5 && came.renders == 1 && came.registers == registers);
     CHECK(kr_state_hash(&game, ALL) == print && *kr_holly_ptr(REGISTERS + 0xB0u) == 2);
     CHECK(came.kept == 0x200000 && kr_picture_is_kept());

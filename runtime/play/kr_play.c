@@ -873,7 +873,7 @@ static void finish(int status) {
             (unsigned long long)s->texture_decodes, (unsigned long long)s->dropped,
             (unsigned long long)s->unsupported);
     if (s->other_pictures || s->missed_pictures)
-        fprintf(stderr, "katana-recomp: %llu pictures drawn for the window's shape, %llu left as the game has them\n",
+        fprintf(stderr, "katana-recomp: %llu pictures drawn for this window alone, %llu left as the game has them\n",
                 (unsigned long long)s->other_pictures, (unsigned long long)s->missed_pictures);
     if (cinema_lines)
         fprintf(stderr, "katana-recomp: HD cinematics: %llu movie draws, %llu reconstructions at %u lines\n",
@@ -1195,6 +1195,8 @@ enum {
 static unsigned (*strength_of)(kr_ctx *c, unsigned port);
 
 void kr_overlay_register_rumble(unsigned (*strength)(kr_ctx *c, unsigned port)) { strength_of = strength; }
+static void (*view_key)(void);
+void kr_overlay_register_view_key(void (*pressed)(void)) { view_key = pressed; }
 
 /* Once for each frame that is shown. Most gamepads have a heavy motor and a light one. The heavy one does it, from a fifth of
  * its strength on, as less hardly turns it (a guess: no gamepad has been measured), and in the upper half the light one joins
@@ -1604,6 +1606,8 @@ static void read_input(void) {
                 finish(0);
             } else if (e.key.scancode == SDL_SCANCODE_F5) {
                 save_wanted = 1;                      /* at the next safe point */
+            } else if (e.key.scancode == SDL_SCANCODE_F8 && view_key && !kr_input_wants_key(SDL_SCANCODE_F8)) {
+                view_key();
             } else if (e.key.scancode == SDL_SCANCODE_F9) {
                 load_wanted = !net;                   /* online, every machine would have to load it */
             } else if (e.key.scancode == SDL_SCANCODE_F10) {
@@ -2289,7 +2293,8 @@ static void on_render(int incomplete) {
 }
 
 static const kr_host host = {on_vblank, on_render, kr_gl_pvr_write, kr_gl_ta_begin, kr_gl_picture_pass, kr_gl_ta_parameter,
-                             kr_gl_frame_read, kr_gl_beside, on_picture_aside, on_picture_keep, kr_gl_picture_is_kept};
+                             kr_gl_frame_read, kr_gl_beside, on_picture_aside, kr_gl_picture_differs, kr_gl_picture_leave_out,
+                             on_picture_keep, kr_gl_picture_is_kept};
 
 static void *load_gl(const char *name) {
     return (void *)SDL_GL_GetProcAddress(name);

@@ -305,6 +305,10 @@ static void test_files(void) {
 
     kr_input_reset();                                        /* and back to the built-in ones */
     assert(!strcmp(printed(), built_in) && !kr_input_wants_mouse());
+    assert(kr_input_wants_key(K_J) && kr_input_wants_key(K_K) && !kr_input_wants_key(K_LSHIFT) && !kr_input_wants_key(65));
+    assert(kr_input_parse("a = key:F8 mouse:left\n", "F8") && kr_input_wants_key(65) && !kr_input_wants_key(K_J));
+    assert(!kr_input_wants_key(256 + 65) && !kr_input_wants_key(0));
+    kr_input_reset();
 }
 
 static void test_wheel(void) {

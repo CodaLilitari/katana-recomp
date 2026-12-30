@@ -554,6 +554,14 @@ int kr_input_wants_mouse(void) {
     return 0;
 }
 
+int kr_input_wants_key(unsigned code) {
+    ensure();
+    for (int t = 0; t < T_COUNT; t++)
+        for (unsigned i = 0; i < bound.count[t]; i++)
+            if (bound.source[t][i] == SRC_KEY + code && code < SRC_MOUSE - SRC_KEY) return 1;
+    return 0;
+}
+
 /* ---- once a frame --------------------------------------------------------------------------------------- */
 
 /* The mouse's share of the stick, -1 to 1, for this frame. */

@@ -68,11 +68,22 @@ unsigned kr_picture_beside(unsigned width, unsigned height);
 /* Has draw(c, user) do what the game is about to do up to the end of its next picture, aside (kr_state.h), so that nothing remains
  * of it but this: the first picture that is begun there is what the window shows in place of the next one that the game begins, the
  * second in place of the one after that, and so on. Places on them are the game's, so what lies between -beside and 0 is seen now,
- * and what lies as far behind the right edge. All of kr_picture_look comes from the game's own picture.
+ * and what lies as far behind the right edge. All of kr_picture_look comes from the game's own picture, but for what the next one
+ * says.
  *
  * Returns 0 if it has not been done, and then the window shows the game's own: nobody is going to see this one, or kr_state_aside
  * does nothing in this build. */
 int kr_picture_aside(kr_ctx *c, void (*draw)(kr_ctx *c, void *user), void *user);
+
+/* What is drawn aside can be something else than the game's own picture: one player's view, say, where that has the views of all.
+ * These two are for then, and do nothing otherwise.
+ *
+ * The picture that was begun last has a palette of its own, 1,024 colours which are copied, and other pixels change, the last ones
+ * included. */
+void kr_picture_differs(const uint32_t *palette, unsigned left, unsigned top, unsigned right, unsigned bottom);
+/* Stands for a picture, too, but for the window to leave out the game's. So one can take the place of two, where the game has a
+ * picture for the upper half of the screen and another one for the lower half. */
+void kr_picture_leave_out(void);
 
 /* A game may copy the picture that the screen shows into a texture and draw with that. So this keeps what the window has of the
  * picture in a frame buffer (`to` in kr_picture_look), as wide and as sharp as it is, until the next call. What is drawn aside can

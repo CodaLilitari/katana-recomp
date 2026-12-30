@@ -86,6 +86,11 @@ uint8_t kr_overlay_net_features(void);
  * port's player has in hand. The game must not go another way for being asked, or online play would end. */
 void kr_overlay_register_rumble(unsigned (*strength)(struct kr_ctx *c, unsigned port));
 
+/* Register at startup what F8 does, for a game that can show what goes on in more than one way. It is called between two
+ * frames. What it changes is for this window alone: the game must not go another way for it. F8 stays a key like any other
+ * for a player whose bindings use it (docs/input.md), and in a game that registers nothing. */
+void kr_overlay_register_view_key(void (*pressed)(void));
+
 /* Register game overlay callbacks (drawn after kr_gl_render into the internal FBO). */
 void kr_overlay_register(void (*on_draw)(void),
                          int (*on_event)(const kr_overlay_event *ev),

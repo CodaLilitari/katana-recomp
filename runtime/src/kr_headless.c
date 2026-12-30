@@ -60,7 +60,8 @@ static kr_ctx ctx;
  *                        written was marked as written (slow); the run fails if one was not.
  *                        With KR_PICTURE_BESIDE, check that nothing is left of what is done aside
  * KR_PICTURE_BESIDE=N    let native code draw its pictures once more with N pixels at each side,
- *                        as for a window that is wider than they are (kr/kr_picture.h)
+ *                        as for a window that is wider than they are (kr/kr_picture.h). 0 is for code
+ *                        that has something else to show there than the game's own picture.
  * The number of a safe point is restored with a snapshot, so the lines of a run that loaded
  * one carry on from the run that saved it. */
 static struct {
@@ -253,14 +254,14 @@ static int beside_configure(void) {
     unsigned long n = strtoul(e, &end, 10);
     if (*e < '0' || *e > '9' || *end || n > 1024) return 0;
     beside = (unsigned)n;
-    if (beside) kr_host_attach(&wide);
+    kr_host_attach(&wide);
     return 1;
 }
 
 /* At the end of a run: what KR_STATE_REWIND and KR_PICTURE_BESIDE did; 0 if a page was written and not marked, or something was
  * left of what was done aside. */
 static int state_report(void) {
-    if (beside)
+    if (getenv("KR_PICTURE_BESIDE"))
         fprintf(stderr, "katana-recomp: %llu times drawn aside, with %u pixels at each side%s\n", asides, beside,
                 !getenv("KR_STATE_VERIFY_PAGES") ? "" : kr_state_unmarked() ? "; not all is as it was before" : "; all was as before each time");
     if (!state.rewind_every) return kr_state_unmarked() == 0;
@@ -917,6 +918,7 @@ void kr_overlay_register_net_features(uint64_t revision, uint8_t (*probe)(void))
 }
 uint8_t kr_overlay_net_features(void) { return 0; }
 void kr_overlay_register_rumble(unsigned (*strength)(kr_ctx *c, unsigned port)) { (void)strength; }
+void kr_overlay_register_view_key(void (*pressed)(void)) { (void)pressed; }
 void kr_overlay_register(void (*on_draw)(void),
                          int (*on_event)(const kr_overlay_event *ev),
                          int (*is_modal)(void)) {
