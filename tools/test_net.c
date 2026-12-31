@@ -10,6 +10,7 @@
 #include <ws2tcpip.h>
 #else
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE                /* INADDR_LOOPBACK on a Mac */
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>

@@ -2815,6 +2815,7 @@ static int wait_for_players(const meeting *m) {
             tell("online: %s", w.failed);
             break;
         }
+        if (w.failed && !before.failed) fprintf(stderr, "katana-recomp: online: %s\n", w.failed);
 
         kr_router how;
         int state = kr_way_in_state(&w.said, &how);

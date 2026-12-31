@@ -1055,6 +1055,13 @@ def check_waiting(run, exe, boot, tmp, env, original):
             return f"waiting: {options}, and back: status {process.returncode}\n{said(log)}"
         if "--host" in options and free:
             return f"waiting: the game is back, but the port that it was hosted on: {free}\n{said(log)}"
+    # What went wrong is told on the page, and in the log. Then one can go back.
+    process, log = play("waiting-wrong", "--join", "127.0.0.1:0", "--from-menu", KR_PLAY_WAITING="800:+Enter,900:-Enter,1200:+Escape", KR_PLAY_INPUT="40:+Escape")
+    end = time.monotonic() + 120
+    while time.monotonic() < end and not re.search(r"\d+ frames, ", said(log)):
+        time.sleep(0.05)
+    if process.wait(timeout=60) or said(log).count("online: the address leads nowhere\n") != 2:
+        return f"waiting: a wrong address, twice: status {process.returncode}\n{said(log)}"
     # Nothing is said to a router that nobody has asked for. --open-port does, and gives the port back.
     for options, asks in (((), False), (("--open-port",), True), (("--join", "127.0.0.1:9", "--open-port"), False)):
         with test_router.Router(pcp={}, pmp={}, upnp={}) as router:
