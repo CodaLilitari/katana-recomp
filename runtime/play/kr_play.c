@@ -2651,26 +2651,22 @@ static int open_port;                       /* --open-port: the router is asked 
 /* KR_PLAY_WAITING=MS:WHAT,... stages input on that page as KR_PLAY_INPUT does in the game, and shot=FILE.ppm saves the window */
 static const char *waiting_script;
 static char waiting_shot[1024];
-static void play_waiting_script(uint64_t ms) {
-    while (waiting_script && *waiting_script) {
-        char *end, what[1024];
-        unsigned long at = strtoul(waiting_script, &end, 10);
-        if (ms < at) return;
-        size_t n = *end == ':' ? strcspn(end + 1, ",") : 0;
-        if (!n || n >= sizeof what) {
-            fprintf(stderr, "katana-recomp: KR_PLAY_WAITING: not MS:WHAT at %s\n", waiting_script);
-            waiting_script = NULL;
-            return;
-        }
-        memcpy(what, end + 1, n);
-        what[n] = 0;
-        waiting_script = end + 1 + n + (end[1 + n] == ',');
-        if (!strncmp(what, "shot=", 5)) {
-            SDL_strlcpy(waiting_shot, what + 5, sizeof waiting_shot);
-            return;                                         /* What comes next shall not be in it. */
-        }
-        stage(what);
+static void play_waiting_script(uint64_t ms) {              /* One thing at a time, however long a picture takes to draw */
+    if (!waiting_script || !*waiting_script || waiting_shot[0]) return;
+    char *end, what[1024];
+    unsigned long at = strtoul(waiting_script, &end, 10);
+    if (ms < at) return;
+    size_t n = *end == ':' ? strcspn(end + 1, ",") : 0;
+    if (!n || n >= sizeof what) {
+        fprintf(stderr, "katana-recomp: KR_PLAY_WAITING: not MS:WHAT at %s\n", waiting_script);
+        waiting_script = NULL;
+        return;
     }
+    memcpy(what, end + 1, n);
+    what[n] = 0;
+    waiting_script = end + 1 + n + (end[1 + n] == ',');
+    if (!strncmp(what, "shot=", 5)) SDL_strlcpy(waiting_shot, what + 5, sizeof waiting_shot);
+    else stage(what);
 }
 
 static void show_waiting(const kr_waiting *w) {
