@@ -473,6 +473,10 @@ class RouterTest(unittest.TestCase):
             r.other = other
             self.opened(self.run_it(r, "open")[0], "UPnP")
             self.assertEqual(list(other.ports), [7845])
+        with self.second() as other, Router(upnp={"errors": {"AddPortMapping": 606}}) as r:
+            r.other = other
+            self.opened(self.run_it(r, "open")[0], "UPnP")
+            self.assertEqual((other.ports[7845][3], r.ports), (3600, {}))               # What the first one refuses is asked of the next anew.
 
     # ---- routers that do not
 

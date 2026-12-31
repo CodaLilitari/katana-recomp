@@ -722,6 +722,7 @@ static kr_router_result ask_device(kr_router *r, const place *device, char *page
             continue;
         }
         write_address(r->outside, outside);
+        r->forever = 0;                                     /* That was another one's word, if any. */
         result = ask_for_port(r, answer, others);
         if (result == KR_ROUTER_OPEN) return result;
     }
