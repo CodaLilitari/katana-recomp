@@ -128,7 +128,7 @@ class Router:
 
     def answer_search(self, data, whom):
         wanted = re.search(rb"\r\nST: (\S+)", data)[1].decode()
-        if wanted.endswith("InternetGatewayDevice:1"):
+        if wanted.endswith(self.upnp.get("answers", "InternetGatewayDevice:1")):
             place = self.upnp.get("location", "http://{own}:{port}/desc.xml").format(port=self.web_port, own=self.address)
             head = self.upnp.get("search", "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: {st}\r\nLocation:  {place} \r\nSERVER: A/1\r\n\r\n")
             self.search.sendto(head.format(st=wanted, place=place).encode() if isinstance(head, str) else head, whom)
@@ -227,7 +227,7 @@ class Router:
             return well() if self.ports.pop(port, None) else error(714)
         assert name == "AddPortMapping" and value["Enabled"] == "1", (name, value)
         if self.upnp.get("forever") and value["LeaseDuration"] != "0":
-            return error(725)
+            return error(self.upnp["forever"])
         if port in self.upnp.get("taken", ()):
             return error(718)
         self.ports[port] = (value["InternalClient"], int(value["InternalPort"]), value["PortMappingDescription"], int(value["LeaseDuration"]))
@@ -355,8 +355,13 @@ class RouterTest(unittest.TestCase):
                     self.opened(self.run_it(r, "open")[0], "PCP" if "pcp" in speaks else "NAT-PMP")
 
     def test_lost_search(self):
-        with Router(upnp={"deaf": 4}) as r:                 # all of the first round
+        with Router(upnp={"deaf": 5}) as r:                 # all of the first round
             self.opened(self.run_it(r, "open")[0], "UPnP")
+
+    def test_answers_only_to_one_search(self):
+        for answers in ("InternetGatewayDevice:2", "WANIPConnection:1", "WANPPPConnection:1", "upnp:rootdevice"):
+            with self.subTest(answers), Router(upnp={"answers": answers}) as r:
+                self.opened(self.run_it(r, "open")[0], "UPnP")
 
     def test_upnp(self):
         for style in ("close", "pieces", "keeps"):
@@ -383,19 +388,20 @@ class RouterTest(unittest.TestCase):
             asked = {a[1].decode() for a in r.asked if a[0] == "search"}
             self.assertEqual({re.search(r"\r\nST: (\S+)\r\n", text)[1] for text in asked},
                              {"urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
-                              SERVICE + "WANIPConnection:1", SERVICE + "WANPPPConnection:1"})
+                              SERVICE + "WANIPConnection:1", SERVICE + "WANPPPConnection:1", "upnp:rootdevice"})
             for text in asked:
                 self.assertTrue(text.startswith("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: "), text)
                 self.assertTrue(text.endswith("\r\n\r\n"))
 
     def test_upnp_for_ever(self):
-        with Router(upnp={"forever": True}) as r:
-            opened, renewed = self.run_it(r, "open", "renew")
-            self.opened(opened, "UPnP", lasts=0)
-            self.opened(renewed, "UPnP", lasts=0)
-            self.assertEqual(r.ports[7845][3], 0)
-            self.run_it(r)                                  # The next start finds its own from the last one, and takes it back.
-            self.assertEqual(r.ports, {})
+        for said in (725, 402, 501):                        # "OnlyPermanentLeasesSupported", and what others say when they mean that
+            with self.subTest(said), Router(upnp={"forever": said}) as r:
+                opened, renewed = self.run_it(r, "open", "renew")
+                self.opened(opened, "UPnP", lasts=0)
+                self.opened(renewed, "UPnP", lasts=0)
+                self.assertEqual(r.ports[7845][3], 0)
+                self.run_it(r)                              # The next start finds its own from the last one, and takes it back.
+                self.assertEqual(r.ports, {})
 
     def test_upnp_port_of_somebody_else(self):
         other = ("192.168.1.77", 7845, "Something else", 0)

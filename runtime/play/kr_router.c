@@ -546,14 +546,16 @@ static const char *const services[] = {"WANIPConnection:1", "WANIPConnection:2",
 #define SERVICE "urn:schemas-upnp-org:service:"
 
 static void send_search(const where *w, sock_t s) {
+    /* The last one is for the router alone. Every television in the house would answer that. */
     static const char *const wanted[] = {"urn:schemas-upnp-org:device:InternetGatewayDevice:1",
-        "urn:schemas-upnp-org:device:InternetGatewayDevice:2", SERVICE "WANIPConnection:1", SERVICE "WANPPPConnection:1"};
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:2", SERVICE "WANIPConnection:1", SERVICE "WANPPPConnection:1", "upnp:rootdevice"};
+    enum { ALL = sizeof wanted / sizeof wanted[0] };
     struct sockaddr_in all = socket_address(SEARCH_GROUP, SEARCH_PORT), one = socket_address(w->gateway, w->search);
-    for (size_t i = 0; i < sizeof wanted / sizeof wanted[0]; i++) {
+    for (size_t i = 0; i < ALL; i++) {
         char text[320];
         int n = snprintf(text, sizeof text, "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: %s\r\n\r\n",
                          wanted[i]);
-        if (!w->is_test) sendto(s, text, n, 0, (struct sockaddr *)&all, sizeof all);
+        if (!w->is_test && i + 1 < ALL) sendto(s, text, n, 0, (struct sockaddr *)&all, sizeof all);
         if (w->gateway) sendto(s, text, n, 0, (struct sockaddr *)&one, sizeof one);
     }
 }
@@ -622,8 +624,9 @@ static int act(const kr_router *r, const char *what, const char *with, char answ
 
 /* Ask for outside_port, which may be taken: then for the ones after ours, and then for any. */
 static kr_router_result ask_for_port(kr_router *r, char answer[ANSWER_ROOM], uint32_t others) {
-    enum { NOT_THERE = 714, TAKEN = 718, TAKEN_TOO = 729, ONLY_FOREVER = 725 };
+    enum { TAKEN = 718, TAKEN_TOO = 729 };
     char with[700], text[64];
+    int refused = 0;
     for (unsigned turn = 0; turn < 8 && !stopped(r); turn++) {
         unsigned port = !turn ? r->outside_port : turn < 4 ? r->port + turn : 49152u + (others >> turn) % 16384u;
         if (port > 65535u) port -= 16384u;
@@ -656,16 +659,17 @@ static kr_router_result ask_for_port(kr_router *r, char answer[ANSWER_ROOM], uin
                 r->lasts = r->forever ? 0 : LEASE;
                 return KR_ROUTER_OPEN;
             }
-            if (said == ONLY_FOREVER && !r->forever) {      /* so it stays until it is given back */
-                r->forever = 1;
-                continue;
-            }
             if (said == TAKEN || said == TAKEN_TOO) break;
             if (!said) {
                 snprintf(r->why, sizeof r->why, "UPnP: no answer");
                 return KR_ROUTER_SILENT;
             }
-            snprintf(r->why, sizeof r->why, "UPnP error %d", said);
+            if (!r->forever) {          /* 725 is "for ever or not at all", but not every router has the right number for that. */
+                r->forever = 1;         /* So it stays until it is given back. */
+                refused = said;
+                continue;
+            }
+            snprintf(r->why, sizeof r->why, "UPnP error %d", refused ? refused : said);
             return KR_ROUTER_REFUSED;
         }
     }
