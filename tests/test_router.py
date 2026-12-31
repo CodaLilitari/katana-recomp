@@ -140,8 +140,10 @@ class Router:
             place = self.upnp.get("location", "http://{own}:{port}/desc.xml").format(port=self.web_port, own=self.address)
             head = self.upnp.get("search", "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: {st}\r\nLocation:  {place} \r\nSERVER: A/1\r\n\r\n")
             answer = head.format(st=wanted, place=place).encode() if isinstance(head, str) else head
-            time.sleep(self.upnp.get("slow", 0))
-            self.search.sendto(answer, whom)
+            if self.upnp.get("slow"):                       # so that its other pages come first
+                threading.Timer(self.upnp["slow"], self.search.sendto, (answer, whom)).start()
+            else:
+                self.search.sendto(answer, whom)
 
     def hear_web(self):
         while not self.over:
