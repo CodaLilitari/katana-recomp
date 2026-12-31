@@ -20,6 +20,7 @@ typedef enum {
     KR_ROUTER_BEHIND,       /* The router passes the port on, but is not on the internet itself: behind it is another one, in the
                              * same house or at the provider, who shares one address among many. */
     KR_ROUTER_REFUSED,      /* A router has answered and does not do it. */
+    KR_ROUTER_OFF,          /* It has answered, and among what it offers this is missing: switched off, most likely. */
     KR_ROUTER_SILENT,       /* None has answered in any of the three languages. */
     KR_ROUTER_OFFLINE,      /* This machine is on no network. */
     KR_ROUTER_STOPPED       /* `stop` has said so. */

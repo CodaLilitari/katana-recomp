@@ -223,7 +223,7 @@ static void presses(void) {
     CHECK(w.chosen == KR_WAITING_COPY);
     CHECK(kr_waiting_key(&w, KR_OVK_F5) == KR_WAITING_NOTHING && w.chosen == KR_WAITING_COPY);
 
-    static const kr_router_result again[] = {KR_ROUTER_REFUSED, KR_ROUTER_SILENT, KR_ROUTER_BEHIND, KR_ROUTER_OFFLINE};
+    static const kr_router_result again[] = {KR_ROUTER_REFUSED, KR_ROUTER_OFF, KR_ROUTER_SILENT, KR_ROUTER_BEHIND, KR_ROUTER_OFFLINE};
     for (unsigned i = 0; i < 4; i++) {
         w = host();
         answer(&w, again[i], "", "");

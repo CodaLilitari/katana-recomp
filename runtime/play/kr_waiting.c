@@ -114,9 +114,11 @@ static void write_way_in(page *p, const kr_waiting *w) {
     } else if (w->said == KR_ROUTER_BEHIND) {
         write_lines(p, LIGHT, "The router does it, but there is another one behind it, a second one of yours or your provider's. They cannot "
                     "get in like this. One of them could host.");
-    } else if (w->said == KR_ROUTER_REFUSED || w->said == KR_ROUTER_SILENT) {
-        snprintf(text, sizeof text, "%s Turn on UPnP in its settings and ask again, or forward UDP port %u to %s there yourself. Or one of "
-                 "them could host.", w->said == KR_ROUTER_REFUSED ? "The router says no." : "The router does not answer.", w->port, w->inside);
+    } else if (w->said == KR_ROUTER_REFUSED || w->said == KR_ROUTER_OFF || w->said == KR_ROUTER_SILENT) {
+        snprintf(text, sizeof text, "%s in its settings and ask again, or forward UDP port %u to %s there yourself. Or one of them could host.",
+                 w->said == KR_ROUTER_REFUSED ? "The router says no. Turn on UPnP" :
+                 w->said == KR_ROUTER_OFF ? "The router has UPnP turned off, or lacks it. Turn it on" : "The router does not answer. Turn on UPnP",
+                 w->port, w->inside);
         write_lines(p, LIGHT, text);
     }
     if (!open) {

@@ -37,8 +37,8 @@ static int is_over(void *unused) {
 static int leads_in(kr_router_result said) { return said == KR_ROUTER_OPEN || said == KR_ROUTER_BEHIND; }
 
 static void tell_log(kr_router_result said, const kr_router *r) {
-    static const char *const words[] = {"open", "open, but the router is behind another one", "the router refuses", "no router answers",
-        "this machine is on no network", "given up"};
+    static const char *const words[] = {"open", "open, but the router is behind another one", "the router refuses",
+        "the router has it switched off, or cannot do it", "no router answers", "this machine is on no network", "given up"};
     fprintf(stderr, "katana-recomp: online: the way in: %s", words[said]);
     if (leads_in(said)) fprintf(stderr, ": UDP port %u for our %u (%s)", (unsigned)r->outside_port, (unsigned)r->port, r->how);
     else if (r->why[0]) fprintf(stderr, " (%s)", r->why);

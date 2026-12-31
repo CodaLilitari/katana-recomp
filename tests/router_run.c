@@ -26,7 +26,7 @@ static unsigned long long stop_at;
 static int shall_stop(void *user) { (void)user; return stop_at && now() >= stop_at; }
 
 int main(int argc, char **argv) {
-    static const char *const names[] = {"open", "behind", "refused", "silent", "offline", "stopped"};
+    static const char *const names[] = {"open", "behind", "refused", "off", "silent", "offline", "stopped"};
     static kr_router r;
     const char *address = NULL;
     for (int i = 2; i < argc; i++) {

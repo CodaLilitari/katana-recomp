@@ -361,6 +361,7 @@ typedef struct {
     uint32_t address;
     unsigned port;
     char path[256];
+    int rank;                                               /* who is asked first, see end_search */
 } place;
 
 /* A path goes into a line of a request, so it is only taken if it has nothing in it that could end that line. */
@@ -544,11 +545,11 @@ static const char *value_of(const char *page, const char *name, char *out, size_
 
 static const char *const services[] = {"WANIPConnection:1", "WANIPConnection:2", "WANPPPConnection:1"};
 #define SERVICE "urn:schemas-upnp-org:service:"
+#define GATEWAY "urn:schemas-upnp-org:device:InternetGatewayDevice:"
 
 static void send_search(const where *w, sock_t s) {
     /* The last one is for the router alone. Every television in the house would answer that. */
-    static const char *const wanted[] = {"urn:schemas-upnp-org:device:InternetGatewayDevice:1",
-        "urn:schemas-upnp-org:device:InternetGatewayDevice:2", SERVICE "WANIPConnection:1", SERVICE "WANPPPConnection:1", "upnp:rootdevice"};
+    static const char *const wanted[] = {GATEWAY "1", GATEWAY "2", SERVICE "WANIPConnection:1", SERVICE "WANPPPConnection:1", "upnp:rootdevice"};
     enum { ALL = sizeof wanted / sizeof wanted[0] };
     struct sockaddr_in all = socket_address(SEARCH_GROUP, SEARCH_PORT), one = socket_address(w->gateway, w->search);
     for (size_t i = 0; i < ALL; i++) {
@@ -574,10 +575,28 @@ static sock_t begin_search(const kr_router *r, const where *w) {
     return s;
 }
 
-/* Who has answered, the router itself before all others. Once that one is there, nobody else is waited for. */
+static int begins(const char *text, const char *with) { return text && !strncmp(text, with, strlen(with)); }
+
+/* One more that has answered, in its place among the others. It may have answered before, about something less. */
+static unsigned add_place(place found[DEVICES], unsigned n, const place *p) {
+    unsigned at = 0;
+    while (at < n && (found[at].address != p->address || found[at].port != p->port || strcmp(found[at].path, p->path))) at++;
+    if (at == n && n < DEVICES) n++;
+    else {
+        if (at == n) at--;                                  /* All places are taken: the last one goes. */
+        if (found[at].rank >= p->rank) return n;
+    }
+    for (; at && found[at - 1].rank < p->rank; at--) found[at] = found[at - 1];
+    found[at] = *p;
+    return n;
+}
+
+/* Who has answered, the router itself before all others. Once that one has said that it opens ports, nobody else is waited for. A
+ * router may have more than one page, and one about the button for its Wi-Fi, say, can be the first to come. */
 static unsigned end_search(const kr_router *r, const where *w, sock_t s, place found[DEVICES], uint64_t until) {
+    enum { SOMEBODY, SOMEBODY_THAT_OPENS, ROUTER, ROUTER_THAT_OPENS };
     unsigned n = 0;
-    while (n < DEVICES && wait_for(r, s, 0, until)) {
+    while (wait_for(r, s, 0, until)) {
         char text[1500];
         struct sockaddr_in from;
         socklen_t length = sizeof from;
@@ -589,15 +608,11 @@ static unsigned end_search(const kr_router *r, const where *w, sock_t s, place f
         place p;
         if (strncmp(text, "HTTP/1.", 7) || !location || !read_place(location, field, &p) || p.address != ntohl(from.sin_addr.s_addr))
             continue;
-        unsigned same = 0;
-        while (same < n && (found[same].address != p.address || found[same].port != p.port || strcmp(found[same].path, p.path))) same++;
-        if (same < n) continue;
-        found[n++] = p;
-        if (p.address == w->gateway) {
-            found[n - 1] = found[0];
-            found[0] = p;
-            break;
-        }
+        const char *kind = head_field(text, "st", &field);
+        int opens = begins(kind, GATEWAY) || begins(kind, SERVICE "WAN");
+        p.rank = p.address == w->gateway ? opens ? ROUTER_THAT_OPENS : ROUTER : opens ? SOMEBODY_THAT_OPENS : SOMEBODY;
+        n = add_place(found, n, &p);
+        if (p.rank == ROUTER_THAT_OPENS) break;
     }
     close_socket(s);
     return n;
@@ -687,6 +702,8 @@ static kr_router_result ask_device(kr_router *r, const place *device, char *page
     value_of(page, "URLBase", text, sizeof text);
     if (text[0] && read_place(text, strlen(text), &other) && other.address == device->address) base = other;
     kr_router_result result = KR_ROUTER_SILENT;
+    value_of(page, "deviceType", text, sizeof text);
+    if (text[0] && device->address == r->gateway) result = KR_ROUTER_OFF;       /* unless there is something for this on its page */
     const char *one;
     size_t length;
     for (const char *at = page; (at = element(at, "service", &one, &length)) != NULL && !stopped(r);) {
@@ -699,6 +716,7 @@ static kr_router_result ask_device(kr_router *r, const place *device, char *page
         while (k < sizeof services / sizeof services[0] &&
                (strncmp(type, SERVICE, sizeof SERVICE - 1) || strcmp(type + sizeof SERVICE - 1, services[k]))) k++;
         if (k == sizeof services / sizeof services[0]) continue;
+        if (result == KR_ROUTER_OFF) result = KR_ROUTER_SILENT;
         value_of(service, "controlURL", text, sizeof text);
         if (!text[0]) continue;
         place control = base;
@@ -821,7 +839,7 @@ kr_router_result kr_router_open(kr_router *r, unsigned short port, const char *a
             char *page = malloc(PAGE_ROOM + ANSWER_ROOM);
             for (unsigned i = 0; page && i < some && result != KR_ROUTER_OPEN && !stopped(r); i++) {
                 kr_router_result said = ask_device(r, &found[i], page, page + PAGE_ROOM, any_number());
-                if (said != KR_ROUTER_SILENT) result = said;
+                if (said < result) result = said;           /* They stand in this order: who refuses says more than who is silent. */
             }
             free(page);
         }

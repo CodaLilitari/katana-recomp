@@ -24,6 +24,11 @@ def compiler():
     return next((found for name in (os.environ.get("CC", ""), "cc", "gcc", "clang") if name and (found := shutil.which(name))), None)
 
 
+WIFI_BUTTON = '<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><device><deviceType>urn:schemas-wifialliance-org:device:WFADevice:1' \
+    "</deviceType><serviceList><service><serviceType>urn:schemas-wifialliance-org:service:WFAWLANConfig:1</serviceType><controlURL>/control?WFAWLANConfig" \
+    "</controlURL></service></serviceList></device></root>"
+
+
 class Router:
     """One on 127.0.0.1. `pcp`, `pmp` and `upnp` say what it speaks and how. It writes down what it was asked and which ports it has."""
 
@@ -128,10 +133,15 @@ class Router:
 
     def answer_search(self, data, whom):
         wanted = re.search(rb"\r\nST: (\S+)", data)[1].decode()
+        for i in range(self.upnp.get("more", 0) if wanted == "upnp:rootdevice" else 0):         # pages about something else
+            for kind in (wanted, "urn:schemas-wifialliance-org:device:WFADevice:1"):
+                self.search.sendto(f"HTTP/1.1 200 OK\r\nST: {kind}\r\nLOCATION: http://{self.address}:{self.web_port}/wps{i}.xml\r\n\r\n".encode(), whom)
         if wanted.endswith(self.upnp.get("answers", "InternetGatewayDevice:1")):
             place = self.upnp.get("location", "http://{own}:{port}/desc.xml").format(port=self.web_port, own=self.address)
             head = self.upnp.get("search", "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: {st}\r\nLocation:  {place} \r\nSERVER: A/1\r\n\r\n")
-            self.search.sendto(head.format(st=wanted, place=place).encode() if isinstance(head, str) else head, whom)
+            answer = head.format(st=wanted, place=place).encode() if isinstance(head, str) else head
+            time.sleep(self.upnp.get("slow", 0))
+            self.search.sendto(answer, whom)
 
     def hear_web(self):
         while not self.over:
@@ -157,7 +167,8 @@ class Router:
             path = head.split()[1].decode()
             if "raw" in self.upnp:
                 return self.upnp["raw"](line, path)
-            code, text = (200, self.page()) if path == "/desc.xml" else self.act(path, head.decode(), body.decode())
+            code, text = (200, self.page()) if path == "/desc.xml" else (200, WIFI_BUTTON) if path.startswith("/wps") else \
+                self.act(path, head.decode(), body.decode())
             answer, end = text.encode(), "\r\n\r\n"
             style = self.upnp.get("style", "close")
             first = f"HTTP/1.1 {code} {'OK' if code == 200 else 'Internal Server Error'}\r\nCONTENT-TYPE: text/xml"
@@ -478,7 +489,35 @@ class RouterTest(unittest.TestCase):
             self.opened(self.run_it(r, "open")[0], "UPnP")
             self.assertEqual((other.ports[7845][3], r.ports), (3600, {}))               # What the first one refuses is asked of the next anew.
 
+    def test_more_than_one_page(self):
+        """A router can have a page about something else, the button for its Wi-Fi for example, and that one may come first."""
+        for slow in (0, 0.4):
+            with self.subTest(slow=slow), Router(upnp={"more": 1, "answers": "WANPPPConnection:1", "slow": slow}) as r:
+                self.opened(self.run_it(r, "open")[0], "UPnP")
+        with self.second() as other, Router(upnp={"slow": 0.4}) as r:                   # Others with many pages take nobody's place.
+            r.other = other
+            other.upnp.update(more=9, answers="nothing")
+            self.opened(self.run_it(r, "open")[0], "UPnP")
+            self.assertEqual((list(r.ports), [a for a in other.asked if a[0] == "web"]), ([7845], []))
+
     # ---- routers that do not
+
+    def test_switched_off(self):
+        """It answers, but among its pages is none for this. Whoever else has one is asked, and what it says in another language counts more."""
+        off = {"more": 2, "answers": "nothing"}
+        cases = [("off", "", {"upnp": off}), ("refused", "PCP result 2", {"pcp": {"result": 2}, "upnp": off}),
+                 ("refused", "UPnP error 606", {"upnp": {"more": 1, "errors": {"AddPortMapping": 606}}}),
+                 ("off", "", {"upnp": {"services": [("WANCommonInterfaceConfig:1", "/ctl/common")]}})]
+        for (result, why), r, said in self.run_all([(case[:2], case[2]) for case in cases], "open"):
+            with self.subTest(result, why=why):
+                self.assertEqual((said[0]["result"], said[0]["why"], r.ports), (result, why, {}))
+        with self.second() as other, Router(upnp=off) as r:
+            r.other = other
+            self.opened(self.run_it(r, "open")[0], "UPnP")
+        with self.second() as other, Router() as r:         # Somebody else's page says nothing about the router.
+            r.other = other
+            other.upnp = off
+            self.assertEqual(self.run_it(r, "open")[0]["result"], "silent")
 
     def test_behind_another_one(self):
         for outside in ("192.168.0.2", "10.1.2.3", "172.31.0.1", "100.64.0.1", "100.127.255.254", "169.254.1.1", "192.0.0.4"):

@@ -17,7 +17,7 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 - **What waits needs a limit that holds.** The first version of `wait_for` only looked at the clock when nothing had come, so a device that sends without end would have been listened to without end. If you add anything that listens, test it with one that does not stop.
 - **Windows hands open sockets on to the next program.** A game that goes online or comes back starts itself anew. The game that had come back kept the host's port taken, so hosting a second time failed. `open_socket` in `kr_net.c` takes care of that now. The same goes for anything new that is open when `execute_relaunch` runs.
 - **While the page is there, `waiting_event` gets all events,** not `read_input`. Whatever has to be noticed at that time as well belongs there.
-- **Nobody has used it yet with a router of their own,** or without a script. It has met routers played by a test, real keys on a virtual display, and Wine.
+- **One real router has been asked** ([how that went](online.md#the-router)), by a small program around `kr_router.c`. The page itself has only met routers played by a test, real keys on a virtual display, and Wine. Nobody has used it without a script.
 - **OpenMKGold** has menus of its own for all this and is on another branch. Should it take this one, its sessions through the relay show the page with their room, and it gets back into the game from there.
 
 **Changing the controls, and a mouse for menus (Red, 30 December).** Andrei asked for keys that players can choose and for more use of the mouse. Both are in [input.md](input.md).
