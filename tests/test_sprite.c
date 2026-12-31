@@ -113,6 +113,38 @@ static void test_planes(void) {
     assert(out[0].x == 10 && out[0].y == 21 && out[1].x == 51 && out[1].y == 21 && out[2].x == 50 && out[2].y == 60);
 }
 
+static void test_laid_out(void) {
+    /* The left part of a picture on Demolition's loading page, 512 texels wide, which its right part follows at 512 */
+    kr_sprite_corner in[3], out[3];
+    sprite(in, 0, 0, 511.6, 223.6, 5120.0, 0, 0, 1, 0.875);
+    for (int turn = 0; turn < 3; turn++) {                          /* from whichever corner it is told */
+        assert(kr_sprite_is_laid_out(in));
+        kr_sprite_corner first = in[0];
+        in[0] = in[1], in[1] = in[2], in[2] = first;
+    }
+    kr_sprite_corner other[3] = {in[0], in[2], in[1]};              /* and in whichever direction */
+    assert(kr_sprite_is_laid_out(other));
+    assert(kr_sprite_snap(in, 0.0, 1, out));
+    assert(out[1].x == 512 && out[2].x == 512 && out[2].y == 224 && out[0].x == 0);
+
+    sprite(in, 0.25, 0, 511.6, 223.6, 5120.0, 0, 0, 1, 1);          /* what moves freely */
+    assert(!kr_sprite_is_laid_out(in));
+    sprite(in, 0, 7.5, 511.6, 223.6, 5120.0, 0, 0, 1, 1);
+    assert(!kr_sprite_is_laid_out(in));
+    sprite(in, 3, 7, 20.6, 30.6, 2.0, 0, 0, 1, 1);
+    for (int k = 1; k < 3; k++) {                                   /* leans back a little */
+        in[k].q = 2.0000001;
+        assert(!kr_sprite_is_laid_out(in));
+        in[k].q = 2.0;
+    }
+    kr_sprite_corner slanted[3] = {{3, 7, 2, 0, 0}, {20.6, 7, 2, 1, 0}, {20.5, 30.6, 2, 1, 1}};
+    assert(!kr_sprite_is_laid_out(slanted));
+    kr_sprite_corner flat[3] = {{3, 7, 2, 0, 0}, {20, 7, 2, 1, 0}, {40, 7, 2, 1, 1}};
+    assert(!kr_sprite_is_laid_out(flat) || !kr_sprite_snap(flat, 0.0, 1, out));
+    sprite(in, 3, 7, 20.6, 30.6, NAN, 0, 0, 1, 1);
+    assert(!kr_sprite_is_laid_out(in));
+}
+
 static void test_refused(void) {
     kr_sprite_corner in[3], out[3], untouched[3];
     memset(out, 0x5A, sizeof out);
@@ -133,6 +165,7 @@ int main(void) {
     test_a_letter();
     test_coverage();
     test_planes();
+    test_laid_out();
     test_refused();
     puts("Sprite coverage tests passed");
     return 0;

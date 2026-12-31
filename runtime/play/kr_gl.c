@@ -166,7 +166,7 @@ static const char vertex_source[] =
  * kr_fog in the CPU reference.
  *
  * v_rect, when its low u is not above its high u, is the texture rectangle of a sprite
- * drawn above scale 1 (see add_sprite): its samples are kept half a texel inside it. */
+ * drawn finer than the console draws (see add_sprite): its samples are kept half a texel inside it. */
 static const char fragment_source[] =
     "#version 330 core\n"
     "in vec2 v_uv;\n"
@@ -1151,17 +1151,20 @@ static void probe(const kr_triangle *t, unsigned segment, int sorted) {
             (unsigned long long)digest, v[2].base, v[2].offset);
 }
 
-/* A sprite above scale 1 covers exactly the pixels it covers at scale 1 (kr_sprite.h):
+/* A sprite above scale 1, or with smooth edges, covers exactly the pixels it covers at scale 1 (kr_sprite.h):
  * Demolition's menu text has slivers between letters, less than a pixel wide and zero
  * texels wide, that draw nothing at 640 x 480 and drew thin lines at twice that. Its
  * samples are also kept half a texel inside its texture rectangle, which its moved edges
  * could otherwise reach past. The rectangle comes from one triangle: a sprite's two
  * triangles share the diagonal between opposite corners, so each spans the whole of it.
+ * So do polygons that are laid out like one: Demolition ends its pictures 0.4 of a pixel
+ * early, and where two of them meet there was a thin line.
  * Returns 0 to leave the triangle as it is (no area to take planes from). */
 static int add_sprite(const kr_triangle *t, vertex *out) {
     kr_sprite_corner in[3], moved[3];
     for (unsigned k = 0; k < 3; k++)
         in[k] = (kr_sprite_corner){t->v[k].x, t->v[k].y, t->v[k].q, out[k].u, out[k].v};
+    if ((t->pcw >> 29) != 5u && !kr_sprite_is_laid_out(in)) return 0;
     int textured = (t->pcw & 8u) != 0;
     if (!kr_sprite_snap(in, (g.half_offset & 1u) ? 0.0 : 0.5, textured, moved)) return 0;
     if (textured) {
@@ -1231,7 +1234,7 @@ static int add_list(unsigned segment, unsigned list, int sorted, int depth_only)
             out[k].u = (float)(t->v[k].u - du);
             out[k].v = (float)(t->v[k].v - dv);
         }
-        if (g.scale > 1 && (t->pcw >> 29) == 5u) add_sprite(t, out);
+        if (g.scale > 1 || g.samples > 1) add_sprite(t, out);
         if (g.beside && !g.is_other && !(t->pcw & 8u)) go_on_beside(out);
         current->count += 3;
     }

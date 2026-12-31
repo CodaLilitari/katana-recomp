@@ -14,6 +14,17 @@ static double snap(double x, double bias) {
     return ceil(x + bias - 0.5) - bias;
 }
 
+int kr_sprite_is_laid_out(const kr_sprite_corner in[3]) {
+    if (in[0].q != in[1].q || in[0].q != in[2].q) return 0;
+    double left = fmin(in[0].x, fmin(in[1].x, in[2].x)), top = fmin(in[0].y, fmin(in[1].y, in[2].y));
+    if (left != floor(left) || top != floor(top)) return 0;
+    for (unsigned k = 0; k < 3; k++) {              /* One corner is above or below a second one, and beside the third. */
+        const kr_sprite_corner *a = &in[k], *b = &in[(k + 1) % 3], *c = &in[(k + 2) % 3];
+        if ((a->x == b->x && a->y == c->y) || (a->x == c->x && a->y == b->y)) return 1;
+    }
+    return 0;
+}
+
 int kr_sprite_snap(const kr_sprite_corner in[3], double bias, int textured, kr_sprite_corner out[3]) {
     const kr_sprite_corner *a = &in[0], *b = &in[1], *c = &in[2];
     double area = (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);

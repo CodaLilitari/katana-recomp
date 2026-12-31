@@ -20,6 +20,12 @@ typedef struct {
     double u, v;
 } kr_sprite_corner;
 
+/* Is the triangle half of a rectangle that lies flat on the screen, its left upper corner on a
+ * whole pixel? Games lay out pictures, letters and dark boxes like this, as sprites or as
+ * ordinary polygons, and those want the same. What moves freely is hardly ever on one, and
+ * would only move in larger steps. */
+int kr_sprite_is_laid_out(const kr_sprite_corner in[3]);
+
 /* bias: what the renderer adds to positions before drawing, 0 or 0.5 (the half-pixel
  * offset). textured: u and v are evaluated as well; otherwise they are copied. A corner
  * that does not move is copied as it is. Returns 0, writing nothing, when the triangle has
