@@ -92,7 +92,8 @@ struct kr_net {
     kr_net_pad pad[KR_NET_PORTS][RING];
     uint64_t known[KR_NET_PORTS];    /* every reading of the port up to this frame is in */
     uint64_t sent, hello, started;   /* ms */
-    uint64_t waiting;                /* a guest: when the host last said that others are still to come */
+    uint64_t waiting;                /* a guest: when the host last said that others are still to come, */
+    unsigned told_here, told_players;                       /* how many had come by then, and of how many */
     int changed;                     /* a new reading of our own to send at once */
     /* Keeping time (kr_net_ahead): when each of our readings was given, how long the line is
      * there and back, and when each player's newest reading came. */
@@ -147,6 +148,7 @@ static uint64_t now_ms(void) {
 static void put16(uint8_t *p, unsigned v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void put32(uint8_t *p, uint32_t v) { for (unsigned i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
 static void put64(uint8_t *p, uint64_t v) { put32(p, (uint32_t)v); put32(p + 4, (uint32_t)(v >> 32)); }
+static unsigned joined(const kr_net *n);
 static unsigned get16(const uint8_t *p) { return (unsigned)p[0] | (unsigned)p[1] << 8; }
 static uint32_t get32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -281,11 +283,15 @@ static kr_net *open_socket(const char *address, unsigned short port, char *error
         free(n);
         return NULL;
     }
+    /* A game that goes online or comes back from there starts itself anew (kr_play.c). The next one must not get this along with what
+     * Windows hands on: the port would stay taken for as long as that one runs. */
 #ifdef _WIN32
     u_long on = 1;
     ioctlsocket(n->s, FIONBIO, &on);
+    SetHandleInformation((HANDLE)n->s, HANDLE_FLAG_INHERIT, 0);
 #else
     fcntl(n->s, F_SETFL, fcntl(n->s, F_GETFL, 0) | O_NONBLOCK);
+    fcntl(n->s, F_SETFD, FD_CLOEXEC);
 #endif
     struct sockaddr_in bound;
     socklen_t length = sizeof bound;
@@ -461,6 +467,11 @@ int kr_net_same_port(const kr_net *n) { return n->ready && n->same_port; }
 unsigned kr_net_machine(const kr_net *n) { return n->ready ? n->machine : 0; }
 
 int kr_net_ready(const kr_net *n) { return n->ready; }
+void kr_net_who(const kr_net *n, unsigned *here, unsigned *players) {
+    int knows = n->hosting || n->ready;
+    *players = knows ? n->players : n->told_players;
+    *here = n->ready ? n->players : n->hosting ? joined(n) : n->told_here;
+}
 unsigned kr_net_port(const kr_net *n) { return n->port; }
 unsigned kr_net_players(const kr_net *n) { return n->players; }
 unsigned kr_net_delay(const kr_net *n) { return n->delay; }
@@ -828,6 +839,8 @@ static void receive(kr_net *n) {
             if (port < 1 || port >= players || players > KR_NET_PORTS || in >= players) continue;
             n->port = port;                             /* to say goodbye with */
             n->waiting = now_ms();
+            n->told_here = in;
+            n->told_players = players;
             snprintf(n->status, sizeof n->status, "port %c, waiting for %u more", 'A' + port, players - in);
         } else if (type == WELCOME && size >= HEADER + 12 && !n->ready) {
             if (get64(data + HEADER + 4) != n->identity) {

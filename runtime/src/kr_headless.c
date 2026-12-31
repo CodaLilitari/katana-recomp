@@ -956,4 +956,5 @@ void kr_overlay_blit_uv(unsigned tex, float x, float y, float w, float h,
     (void)u0; (void)v0; (void)u1; (void)v1; (void)rgba;
 }
 void kr_overlay_launch_online(const kr_online_launch_req *req) { (void)req; }
+int kr_overlay_last_online(kr_online_launch_req *req) { (void)req; return 0; }
 void kr_overlay_leave_online(void) {}

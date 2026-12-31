@@ -13,7 +13,7 @@
 
 enum {
     KR_EV_KEY_DOWN = 1,
-    KR_EV_TEXT     = 2,
+    KR_EV_TEXT     = 2,     /* a letter that was typed, or a whole line, cut to fit, if Ctrl+V has pasted it */
     KR_EV_MOUSE_DOWN = 3,
     KR_EV_MOUSE_MOVE = 4,
     KR_EV_PAD_BTN  = 5
@@ -138,8 +138,12 @@ void kr_overlay_blit(unsigned tex_id, float x, float y, float w, float h, uint32
 void kr_overlay_blit_uv(unsigned tex_id, float x, float y, float w, float h,
                         float u0, float v0, float u1, float v1, uint32_t tint_rgba);
 
-/* Relaunch into a clean, bit-identical deterministic online rollback session. */
+/* Relaunch into a clean, bit-identical deterministic online rollback session. While players are still to come, a page of the
+ * window's own says so (docs/online.md#waiting). Whoever leaves that comes back into the game. */
 void kr_overlay_launch_online(const kr_online_launch_req *req);
+
+/* With what the player has gone online last since the game was started: 1 and that, or 0. A menu can begin with it. */
+int kr_overlay_last_online(kr_online_launch_req *req);
 
 /* Return to offline play if currently online (relaunch without --host/--join/--relay). */
 void kr_overlay_leave_online(void);

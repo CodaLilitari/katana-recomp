@@ -6,7 +6,8 @@ packs: write the scene's texture out, and draw the scene with a pack made from i
 and a gamepad on SDL's event queue and compare the controller the game would be given,
 frame by frame, and that a gamepad shakes as the game says (docs/input.md). Then check save states (docs/state.md): F5 and F9 in one
 run, and a state written at one safe point and loaded by another process, with every safe
-point's fingerprints the same wherever it comes again.
+point's fingerprints the same wherever it comes again. And the page that is there while players
+are still to come, with a router that is played here too (docs/online.md#waiting).
 
 Needs SDL3 development files, an OpenGL 3.3 driver and a display. On Linux without a
 display it uses Xvfb when that is installed (Mesa's software renderer is enough).
@@ -34,6 +35,8 @@ import play
 import standalone
 
 ROOT = play.ROOT
+sys.path.insert(0, str(ROOT / "tests"))
+import test_router                  # the routers that are played there
 REFERENCE = ROOT / "docs/images/afterglow.png"
 TOLERANCE = 8          # per channel, out of 255
 REQUIRED = 0.995       # share of pixels within the tolerance
@@ -959,6 +962,110 @@ def check_online(run, exe, boot, tmp, env):
     return None
 
 
+def check_waiting(run, exe, boot, tmp, env, original):
+    """The page that is there while players are still to come (docs/online.md#waiting): what is pressed there, a router that is played here
+    (tests/test_router.py), and that the game afterwards is the same as without it. `original`: a picture of it."""
+    common = [exe, boot, "--scale", "1", "--unthrottled", "--mute"]
+
+    def play(name, *options, wrapper=(), **more):
+        log = tmp / f"{name}.log"
+        with open(log, "w", encoding="utf-8") as out:
+            return subprocess.Popen([*run, *common, *options], cwd=tmp, stdout=out, stderr=subprocess.STDOUT, env={**env, **more}), log
+
+    def said(log):
+        return log.read_text(encoding="utf-8", errors="replace")
+
+    def until(log, what, process, seconds=60):
+        """What `what` finds in the log, or whether it is a file that is there, as soon as that is so"""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            found = what.is_file() if isinstance(what, Path) else re.search(what, said(log))
+            if found or process.poll() is not None:
+                return found
+            time.sleep(0.05)
+        return None
+
+    # The host asks the router with Enter, copies the address with a gamepad, and shows it with the mouse, where the button is.
+    # Then somebody joins, and pastes it into a menu of the game.
+    shots = {name: tmp / f"waiting-{name}.ppm" for name in ("before", "open", "shown")}
+    hashes = {side: tmp / f"waiting-{side}.txt" for side in ("host", "guest")}
+    script = (f"800:shot={shots['before'].name},900:+Enter,950:-Enter,2300:p+,2500:shot={shots['open'].name},2550:a0=32767,2600:a0=0,"
+              f"2650:a0=-32768,2700:a0=0,2750:b+0,2800:b-0,2850:mp360/370,2900:m+1,2950:m-1,3000:shot={shots['shown'].name},3050:shot=waiting-end.ppm")
+    with test_router.Router(pcp={"port": 40123}) as router:
+        picture = tmp / "after-waiting.ppm"
+        begins = {name: tmp / f"{name}-begins.ppm" for name in ("waiting", "alone")}
+        alone, _ = play("alone", "--frames", "3", "--present-shot", f"1={begins['alone']}")
+        alone.wait(timeout=120)
+        host, host_log = play("waiting-host", "--frames", "60", "--host", "0", "--input-delay", "3", "--shot", f"1={picture}",
+                              "--present-shot", f"1={begins['waiting']}", KR_ROUTER_AT=router.at,
+                              KR_PLAY_WAITING=script, KR_STATE_HASHES=str(hashes["host"]), KR_PLAY_INPUT="10:+J,12:-J")
+        guest = None
+        try:
+            port = until(host_log, r"hosting 2 players on UDP port (\d+)", host)
+            if not port or not until(host_log, tmp / "waiting-end.ppm", host):
+                return f"waiting: the host's page did not come: {host.poll()}\n{said(host_log)}"
+            opened = dict(router.ports)
+            guest, guest_log = play("waiting-guest", "--frames", "60", "--join", f"127.0.0.1:{port[1]}", KR_STATE_HASHES=str(hashes["guest"]),
+                                    AFTERGLOW_MENU="24:40", KR_PLAY_INPUT="20:+K,22:-K,26:+LCtrl,27:+V,28:-V,29:-LCtrl")
+            status = [guest.wait(timeout=120), host.wait(timeout=60)]
+        finally:
+            for one in (host, guest):
+                if one and one.poll() is None:
+                    one.kill()
+        log = said(host_log) + said(guest_log)
+        if status != [0, 0] or [(place, inside[:2]) for place, inside in opened.items()] != [(40123, ("127.0.0.1", int(port[1])))]:
+            return f"waiting: status {status}, the router had {opened} open\n{log}"
+        if router.ports or f"the way in: open: UDP port 40123 for our {port[1]} (PCP)" not in log or "the way in: closed again" not in log:
+            return f"waiting: afterwards the router has {router.ports} open\n{log}"
+    if test_router.OUTSIDE in said(host_log):
+        return f"waiting: the router's address is in the log\n{log}"
+    if "typed: 203.0.113.7:40123" not in log and "cannot be copied" not in log:
+        return f"waiting: the address was not pasted\n{log}"
+    # Three different pages, and the last two only where the address and the buttons are
+    before, opened, shown = (read_ppm(shots[name]) for name in ("before", "open", "shown"))
+    width, height, _ = before
+    changed = [y for y in range(height) if opened[2][3 * width * y:3 * width * (y + 1)] != shown[2][3 * width * y:3 * width * (y + 1)]]
+    if (width, height) != (640, 480) or before[2] == opened[2] or not changed or any(not (y < 30 or 240 <= y < 408) for y in changed):
+        return f"waiting: the pages are not as they should be: {width} x {height}, what changes are the lines {changed}\n{log}"
+    if picture.read_bytes() != original.read_bytes() or begins["waiting"].read_bytes() != begins["alone"].read_bytes():
+        return "waiting: the game does not begin with the same picture after the page"
+    lockstep = (tmp / "online-host.txt").read_text(encoding="ascii")
+    if any(hashes[side].read_text(encoding="ascii") != lockstep for side in hashes):
+        return f"waiting: the game goes another way after the page\n{log}"
+
+    # From a menu: whoever leaves is back in the game, which knows with what it was online. Without one the program ends.
+    # On Windows the game that comes back is another process, which writes to the same log. The port that was hosted on is free again
+    # while it runs.
+    leave = {"KR_PLAY_WAITING": "800:+Escape", "KR_PLAY_INPUT": "120:+Escape", "AFTERGLOW_MENU": "130:140"}
+    for options, last in ((("--host", "0", "--online-players", "3", "--input-delay", "5", "--rollback", "7"), '1, "", port 0, 3 players, delay 5, rollback 7'),
+                          (("--join", "127.0.0.1:9"), '2, "127.0.0.1:9", port 7845, 2 players, delay 3, rollback 0')):
+        process, log = play("waiting-back", *options, "--from-menu", **leave)
+        free, end = "never tried", time.monotonic() + 120
+        while time.monotonic() < end and not re.search(r"\d+ frames, ", said(log)):
+            port = re.search(r"hosting 3 players on UDP port (\d+)", said(log))
+            if free == "never tried" and port and "last online" in said(log):
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as again:
+                    try:
+                        again.bind(("", int(port[1])))
+                        free = ""
+                    except OSError as error:
+                        free = str(error)
+            time.sleep(0.02)
+        if process.wait(timeout=60) or f"last online: {last}\n" not in said(log) or not re.search(r"\b(119|120|121) frames", said(log)):
+            return f"waiting: {options}, and back: status {process.returncode}\n{said(log)}"
+        if "--host" in options and free:
+            return f"waiting: the game is back, but the port that it was hosted on: {free}\n{said(log)}"
+    # Nothing is said to a router that nobody has asked for. --open-port does, and gives the port back.
+    for options, asks in (((), False), (("--open-port",), True), (("--join", "127.0.0.1:9", "--open-port"), False)):
+        with test_router.Router(pcp={}, pmp={}, upnp={}) as router:
+            process, log = play("waiting-left", *(() if "--join" in options else ("--host", "0")), *options, KR_ROUTER_AT=router.at, **leave)
+            if process.wait(timeout=120) or "last online" in said(log) or "frames, " in said(log):
+                return f"waiting: Esc on the page: status {process.returncode}\n{said(log)}"
+            if bool(router.asked) != asks or router.ports or ("the way in: closed again" in said(log)) != asks:
+                return f"waiting: {options}: the router was asked {router.asked}, and has {router.ports} open\n{said(log)}"
+    return None
+
+
 def decode_png(path):
     """Decode an 8-bit RGB or RGBA, non-interlaced PNG with the standard library: (width,
     height, channels, pixels)."""
@@ -1242,6 +1349,7 @@ def main(argv=None):
         wrong_pace = check_pace(wrapper, exe, boot, tmp, env)
         wrong_check = check_rollback_check(wrapper, exe, boot, tmp, env)
         wrong_online = check_online(wrapper, exe, boot, tmp, env)
+        wrong_waiting = None if wrong_online else check_waiting(wrapper, exe, boot, tmp, env, frame)
     print(f"{share:.4%} of pixels within {TOLERANCE}/255 of the CPU preview (largest difference {worst})")
     if share < REQUIRED:
         print(f"expected at least {REQUIRED:.1%}", file=sys.stderr)
@@ -1287,6 +1395,10 @@ def main(argv=None):
         print(wrong_online, file=sys.stderr)
         return 1
     print("Online play test passed")
+    if wrong_waiting:
+        print(wrong_waiting, file=sys.stderr)
+        return 1
+    print("Test of the waiting page passed")
     return 0
 
 

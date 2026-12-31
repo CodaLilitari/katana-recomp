@@ -55,6 +55,7 @@ SUITES = {
     "cinema": (),                       # movie surfaces and banked 4:2:0 input, no GL context
     "sprite": (),
     "texpack": (),
+    "waiting": (),                      # the page that is there while players are still to come
     "host": CORE,
     "standalone": ("core", "disc", "voice", "mixer", "maple", "state", "stack"),
     "aside": ("core", "disc", "voice", "mixer", "maple", "state", "stack", "picture"),
@@ -63,7 +64,7 @@ SUITES = {
     "film": ("film",),                  # includes lib/kr_mpeg.c itself, for its codes
 }
 LIBRARIES = {"files": ("files",), "trace": ("files", "backup"), "backup": ("backup",)}   # from runtime/lib
-PLAY = {"input": ("input",), "sprite": ("sprite",), "texpack": ("texpack",)}   # from runtime/play: no SDL
+PLAY = {"input": ("input",), "sprite": ("sprite",), "texpack": ("texpack",), "waiting": ("waiting",)}   # from runtime/play: no SDL
 NATIVE = {"standalone", "aside"}     # built as native programs, without anything for recompiled code
 CHD = ROOT / "third_party/libchdr"
 CHD_SUITES = {"disc_image"}       # built with KR_WITH_CHD and libchdr (third_party/libchdr/README.md)

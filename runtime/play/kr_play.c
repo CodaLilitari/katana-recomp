@@ -57,7 +57,8 @@
  * keyboard and each gamepad drive.
  * KR_LOG_INPUT prints each controller the game is given whenever it changes, and how strongly
  * gamepads shake. KR_PLAY_INPUT stages key presses, mouse movement and gamepads at given frames
- * (docs/input.md).
+ * (docs/input.md). KR_PLAY_WAITING does so on the page that is there until everybody has come, at
+ * given times (docs/online.md#waiting), and KR_ROUTER_AT names a router for tests.
  * KR_LOG_SOUND adds a line a second about the queue to the sound device (docs/play.md).
  * KR_TEXTURE_READ_DELAY=MS makes each background read of a pack image start MS milliseconds
  * late, for tests of a texture drawn before its image is in.
@@ -84,6 +85,8 @@
 #include "kr_pace.h"
 #include "kr_host.h"
 #include "kr_texpack.h"
+#include "kr_waiting.h"
+#include "kr_way_in.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -147,8 +150,10 @@ static char saved_textures[2048];            /* active texture pack path */
 static unsigned saved_scale = 2, saved_msaa;
 static const char *aspect;                   /* --aspect: the shape of the picture. NULL is the console's own */
 static int follows_window;                   /* --aspect window: that of the window, whatever that is */
+static int from_menu;                        /* --from-menu: the game went online by itself, so whoever leaves goes back into it */
 static int online_relaunch_pending;
 static kr_online_launch_req online_relaunch_req;
+static kr_online_launch_req last_online_req;    /* how the player went online last, handed on from one start to the next. mode 0: never */
 static int leave_online_pending;
 
 /* ---- rollback (docs/online.md#rollback) ------------------------------------------------------------
@@ -225,7 +230,7 @@ static void tell(const char *format, ...) {
 static int takes_value(const char *a) {
     static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
         "--cdda", "--ramp", "--scale", "--msaa", "--aspect", "--frames", "--load-address", "--states", "--host", "--join",
-        "--relay", "--room", "--online-players", "--input-delay", "--rollback", "--rollback-check", "--load-state",
+        "--relay", "--room", "--last-online", "--online-players", "--input-delay", "--rollback", "--rollback-check", "--load-state",
         "--save-state", "--probe", "--shot", "--present-shot"};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
         if (!strcmp(a, all[i])) return 1;
@@ -851,6 +856,8 @@ static int warm_pack(void) {
  * leaves the context to the driver's own end, which can come with drawing still queued: Mesa's
  * llvmpipe then has one thread wait for another that has gone, and the program never ends. */
 static void close_window(void) {
+    if (window) SDL_HideWindow(window);     /* A router may take a second or two to close a port. Nobody has to look at that. */
+    kr_way_in_end();
     stop_readers();     /* also on early exits, before the preload index goes */
     free(resident);
     resident = NULL;
@@ -1232,6 +1239,87 @@ static bool SDLCALL staged_shakes(void *pad, Uint16 heavy, Uint16 light) {
     return true;
 }
 
+/* One thing of a script happens now. */
+static void stage(const char *what) {
+    SDL_Event e;
+    SDL_zero(e);
+    int ok = 1, push = 1;
+    const char *op = what;                  /* a gamepad's part, after any P/ */
+    unsigned p = 0;
+    if (what[0] >= '1' && what[0] <= '0' + KR_INPUT_PADS && what[1] == '/') {
+        p = (unsigned)(what[0] - '1');
+        op = what + 2;
+    }
+    SDL_Joystick **joystick = &staged_joystick[p];
+    /* Keys and the mouse are matched on the whole of what, which cannot begin with a
+     * number, so only a gamepad can be numbered. */
+    if ((what[0] == '+' || what[0] == '-') && kr_input_key_named(what + 1) >= 0) {
+        static bool is_down[SDL_SCANCODE_COUNT];
+        e.type = what[0] == '+' ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+        e.key.scancode = (SDL_Scancode)kr_input_key_named(what + 1);
+        e.key.down = what[0] == '+';
+        e.key.repeat = e.key.down && is_down[e.key.scancode];        /* once more without having been let go, as SDL has it */
+        is_down[e.key.scancode] = e.key.down;
+        if (is_down[SDL_SCANCODE_LCTRL] || is_down[SDL_SCANCODE_RCTRL]) e.key.mod = SDL_KMOD_CTRL;
+    } else if (what[0] == 'm' && (what[1] == '+' || what[1] == '-')) {
+        e.type = what[1] == '+' ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+        e.button.which = STAGED_POINTER;
+        e.button.button = (Uint8)atoi(what + 2);
+        e.button.down = what[1] == '+';
+    } else if (what[0] == 'm' && what[1] == 'x') {
+        e.type = SDL_EVENT_MOUSE_MOTION;
+        e.motion.xrel = (float)atof(what + 2);
+    } else if (what[0] == 'm' && what[1] == 'p' && strchr(what, '/')) {
+        e.type = SDL_EVENT_MOUSE_MOTION;
+        e.motion.which = STAGED_POINTER;
+        e.motion.x = (float)atof(what + 2);
+        e.motion.y = (float)atof(strchr(what, '/') + 1);
+    } else if (what[0] == 'w') {
+        e.type = SDL_EVENT_MOUSE_WHEEL;
+        e.wheel.y = (float)atof(what + 1);
+    } else if (!strcmp(what, "f-")) {
+        e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+        e.window.data1 = 1;                 /* the script's; the window's own says 0 */
+    } else if (!strcmp(what, "f+")) {
+        e.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        e.window.data1 = 1;
+    } else if (!strcmp(op, "p+") && !*joystick) {
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        desc.name = "katana-recomp staged gamepad";
+        desc.userdata = (void *)(intptr_t)(p + 1);
+        desc.Rumble = staged_shakes;
+        staged_pad[p] = SDL_AttachVirtualJoystick(&desc);
+        *joystick = staged_pad[p] ? SDL_OpenJoystick(staged_pad[p]) : NULL;
+        /* Triggers rest at the bottom of their axis, as a real pad's do. */
+        ok = *joystick &&
+             SDL_SetJoystickVirtualAxis(*joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_JOYSTICK_AXIS_MIN) &&
+             SDL_SetJoystickVirtualAxis(*joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
+        push = 0;
+    } else if (!strcmp(op, "p-") && *joystick) {
+        SDL_CloseJoystick(*joystick);
+        ok = SDL_DetachVirtualJoystick(staged_pad[p]);
+        *joystick = NULL;
+        push = 0;
+    } else if (op[0] == 'b' && (op[1] == '+' || op[1] == '-') && *joystick) {
+        ok = SDL_SetJoystickVirtualButton(*joystick, atoi(op + 2), op[1] == '+');
+        push = 0;
+    } else if (op[0] == 'a' && strchr(op, '=') && *joystick) {
+        ok = SDL_SetJoystickVirtualAxis(*joystick, atoi(op + 1), (Sint16)atoi(strchr(op, '=') + 1));
+        push = 0;
+    } else {
+        ok = 0;
+    }
+    if (ok && push) {
+        e.common.timestamp = SDL_GetTicksNS();
+        ok = SDL_PushEvent(&e);
+    }
+    if (!ok) staged_error(what);
+}
+
 static void play_staged(void) {
     while (staged && *staged) {
         char *end;
@@ -1244,82 +1332,7 @@ static void play_staged(void) {
         memcpy(what, end + 1, n);
         what[n] = 0;
         staged = end + 1 + n + (end[1 + n] == ',');
-
-        SDL_Event e;
-        SDL_zero(e);
-        int ok = 1, push = 1;
-        const char *op = what;                  /* a gamepad's part, after any P/ */
-        unsigned p = 0;
-        if (what[0] >= '1' && what[0] <= '0' + KR_INPUT_PADS && what[1] == '/') {
-            p = (unsigned)(what[0] - '1');
-            op = what + 2;
-        }
-        SDL_Joystick **joystick = &staged_joystick[p];
-        /* Keys and the mouse are matched on the whole of what, which cannot begin with a
-         * number, so only a gamepad can be numbered. */
-        if ((what[0] == '+' || what[0] == '-') && kr_input_key_named(what + 1) >= 0) {
-            static bool is_down[SDL_SCANCODE_COUNT];
-            e.type = what[0] == '+' ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
-            e.key.scancode = (SDL_Scancode)kr_input_key_named(what + 1);
-            e.key.down = what[0] == '+';
-            e.key.repeat = e.key.down && is_down[e.key.scancode];        /* once more without having been let go, as SDL has it */
-            is_down[e.key.scancode] = e.key.down;
-        } else if (what[0] == 'm' && (what[1] == '+' || what[1] == '-')) {
-            e.type = what[1] == '+' ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
-            e.button.button = (Uint8)atoi(what + 2);
-            e.button.down = what[1] == '+';
-        } else if (what[0] == 'm' && what[1] == 'x') {
-            e.type = SDL_EVENT_MOUSE_MOTION;
-            e.motion.xrel = (float)atof(what + 2);
-        } else if (what[0] == 'm' && what[1] == 'p' && strchr(what, '/')) {
-            e.type = SDL_EVENT_MOUSE_MOTION;
-            e.motion.which = STAGED_POINTER;
-            e.motion.x = (float)atof(what + 2);
-            e.motion.y = (float)atof(strchr(what, '/') + 1);
-        } else if (what[0] == 'w') {
-            e.type = SDL_EVENT_MOUSE_WHEEL;
-            e.wheel.y = (float)atof(what + 1);
-        } else if (!strcmp(what, "f-")) {
-            e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
-            e.window.data1 = 1;                 /* the script's; the window's own says 0 */
-        } else if (!strcmp(what, "f+")) {
-            e.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
-            e.window.data1 = 1;
-        } else if (!strcmp(op, "p+") && !*joystick) {
-            SDL_VirtualJoystickDesc desc;
-            SDL_INIT_INTERFACE(&desc);
-            desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
-            desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
-            desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
-            desc.name = "katana-recomp staged gamepad";
-            desc.userdata = (void *)(intptr_t)(p + 1);
-            desc.Rumble = staged_shakes;
-            staged_pad[p] = SDL_AttachVirtualJoystick(&desc);
-            *joystick = staged_pad[p] ? SDL_OpenJoystick(staged_pad[p]) : NULL;
-            /* Triggers rest at the bottom of their axis, as a real pad's do. */
-            ok = *joystick &&
-                 SDL_SetJoystickVirtualAxis(*joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_JOYSTICK_AXIS_MIN) &&
-                 SDL_SetJoystickVirtualAxis(*joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
-            push = 0;
-        } else if (!strcmp(op, "p-") && *joystick) {
-            SDL_CloseJoystick(*joystick);
-            ok = SDL_DetachVirtualJoystick(staged_pad[p]);
-            *joystick = NULL;
-            push = 0;
-        } else if (op[0] == 'b' && (op[1] == '+' || op[1] == '-') && *joystick) {
-            ok = SDL_SetJoystickVirtualButton(*joystick, atoi(op + 2), op[1] == '+');
-            push = 0;
-        } else if (op[0] == 'a' && strchr(op, '=') && *joystick) {
-            ok = SDL_SetJoystickVirtualAxis(*joystick, atoi(op + 1), (Sint16)atoi(strchr(op, '=') + 1));
-            push = 0;
-        } else {
-            ok = 0;
-        }
-        if (ok && push) {
-            e.common.timestamp = SDL_GetTicksNS();
-            ok = SDL_PushEvent(&e);
-        }
-        if (!ok) staged_error(what);
+        stage(what);
     }
 }
 
@@ -1511,7 +1524,7 @@ static uint64_t first_wrong(void) {
 static void execute_relaunch(const kr_online_launch_req *req) {
     char *argv_new[48];
     int n = 0;
-    char port_buf[16], room_buf[16], players_buf[16], delay_buf[16], rb_buf[16], scale_buf[16], msaa_buf[16];
+    char port_buf[16], room_buf[16], players_buf[16], delay_buf[16], rb_buf[16], scale_buf[16], msaa_buf[16], last_buf[400];
     argv_new[n++] = saved_exe;
     if (saved_boot[0]) {
         argv_new[n++] = saved_boot;
@@ -1542,6 +1555,7 @@ static void execute_relaunch(const kr_online_launch_req *req) {
     if (classic_mode) argv_new[n++] = "--classic";
     if (no_port) argv_new[n++] = "--no-port";
     if (req) {
+        argv_new[n++] = "--from-menu";
         if (req->mode == KR_ONLINE_HOST) {
             snprintf(port_buf, sizeof port_buf, "%u", (unsigned)(req->port ? req->port : KR_NET_DEFAULT_PORT));
             argv_new[n++] = "--host"; argv_new[n++] = port_buf;
@@ -1567,8 +1581,14 @@ static void execute_relaunch(const kr_online_launch_req *req) {
             snprintf(rb_buf, sizeof rb_buf, "%u", req->rollback);
             argv_new[n++] = "--rollback"; argv_new[n++] = rb_buf;
         }
+    } else if (last_online_req.mode) {
+        const kr_online_launch_req *l = &last_online_req;
+        snprintf(last_buf, sizeof last_buf, "%d,%d,%u,%u,%u,%u,%u,%s", l->mode, l->relay_host, (unsigned)l->port, (unsigned)l->room,
+                 l->delay, l->rollback, l->players, l->addr);
+        argv_new[n++] = "--last-online"; argv_new[n++] = last_buf;
     }
     argv_new[n] = NULL;
+    kr_way_in_end();                            /* before the next one may ask for the same port */
 #ifdef _WIN32
     /* SDL accepts our UTF-8 argv and quotes each argument for the Windows command line.
      * Leave the current game open if the replacement process cannot be started. */
@@ -1605,6 +1625,40 @@ static unsigned map_overlay_key(SDL_Scancode sc) {
     case SDL_SCANCODE_DELETE: return KR_OVK_DELETE;
     case SDL_SCANCODE_F5: return KR_OVK_F5;
     case SDL_SCANCODE_F6: return KR_OVK_F6;
+    default: return KR_OVK_NONE;
+    }
+}
+
+/* Whether a key, along with Ctrl or Cmd, is this letter, wherever the keyboard's layout has it */
+static int is_shortcut(const SDL_KeyboardEvent *key, SDL_Keycode letter) {
+    return key->mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI) && !(key->mod & SDL_KMOD_ALT) &&
+           SDL_GetKeyFromScancode(key->scancode, SDL_KMOD_NONE, false) == letter;
+}
+
+/* What was copied elsewhere goes into a menu of the game as if it had been typed at once: its first line, without the room around it. */
+static void paste_into_overlay(void) {
+    kr_overlay_event ev = {.type = KR_EV_TEXT};
+    char *copied = SDL_GetClipboardText();
+    if (!copied) return;
+    const char *from = copied + strspn(copied, " \t\r\n");
+    size_t n = strcspn(from, "\r\n");
+    while (n && (from[n - 1] == ' ' || from[n - 1] == '\t')) n--;
+    if (n > sizeof ev.text - 1) n = sizeof ev.text - 1;
+    memcpy(ev.text, from, n);
+    if (n) kr_overlay_dispatch_event(&ev);
+    SDL_free(copied);
+}
+
+static unsigned map_overlay_pad(unsigned button) {
+    switch (button) {
+    case SDL_GAMEPAD_BUTTON_DPAD_UP: return KR_OVK_UP;
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return KR_OVK_DOWN;
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return KR_OVK_LEFT;
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return KR_OVK_RIGHT;
+    case SDL_GAMEPAD_BUTTON_SOUTH:
+    case SDL_GAMEPAD_BUTTON_START: return KR_OVK_CONFIRM;
+    case SDL_GAMEPAD_BUTTON_EAST:
+    case SDL_GAMEPAD_BUTTON_BACK: return KR_OVK_BACK;
     default: return KR_OVK_NONE;
     }
 }
@@ -1684,6 +1738,10 @@ static void read_input(void) {
         if (modal) {
             if (e.type == SDL_EVENT_QUIT) { finish(0); break; }
             if (e.type == SDL_EVENT_KEY_DOWN) {
+                if (is_shortcut(&e.key, SDLK_V)) {
+                    paste_into_overlay();
+                    continue;
+                }
                 if (e.key.scancode == SDL_SCANCODE_F11) {
                     fullscreen = !fullscreen;
                     SDL_SetWindowFullscreen(window, fullscreen);
@@ -1713,18 +1771,7 @@ static void read_input(void) {
                 };
                 kr_overlay_dispatch_event(&ev);
             } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && pad_slot(e.gbutton.which) >= 0) {
-                unsigned k = KR_OVK_NONE;
-                switch (e.gbutton.button) {
-                case SDL_GAMEPAD_BUTTON_DPAD_UP: k = KR_OVK_UP; break;
-                case SDL_GAMEPAD_BUTTON_DPAD_DOWN: k = KR_OVK_DOWN; break;
-                case SDL_GAMEPAD_BUTTON_DPAD_LEFT: k = KR_OVK_LEFT; break;
-                case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: k = KR_OVK_RIGHT; break;
-                case SDL_GAMEPAD_BUTTON_SOUTH:
-                case SDL_GAMEPAD_BUTTON_START: k = KR_OVK_CONFIRM; break;
-                case SDL_GAMEPAD_BUTTON_EAST:
-                case SDL_GAMEPAD_BUTTON_BACK: k = KR_OVK_BACK; break;
-                default: break;
-                }
+                unsigned k = map_overlay_pad(e.gbutton.button);
                 if (k != KR_OVK_NONE) {
                     kr_overlay_event ev = {.type = KR_EV_PAD_BTN, .key = k};
                     kr_overlay_dispatch_event(&ev);
@@ -2472,7 +2519,7 @@ static int usage(const char *program) {
             "       [--agent-stdio]  (isolated offline driver, explicit disc required)\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--present-shot FRAME=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
             "       [--states FOLDER] [--load-state FILE] [--save-state N:FILE]\n"
-            "       [--host [ADDRESS:]PORT [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
+            "       [--host [ADDRESS:]PORT [--open-port] [--online-players N] [--input-delay FRAMES] | --join HOST[:PORT]]\n"
             "       [--rollback FRAMES] [--rollback-check FRAMES]"
 #ifndef KR_STANDALONE
             " [--no-port]"
@@ -2513,7 +2560,8 @@ static int usage(const char *program) {
             "Online (docs/online.md): --host PORT hosts on that UDP port (7845 is the usual one, 0\n"
             "picks a free one; ADDRESS: listens on that address only, 127.0.0.1 for this machine)\n"
             "for --online-players N (2 to 4, default 2) with --input-delay FRAMES (1 to 30, default\n"
-            "3); --join HOST[:PORT] plays with a host, on port B, C or D. Every player needs the\n"
+            "3); --open-port has the router asked to let the others in for as long as that takes;\n"
+            "--join HOST[:PORT] plays with a host, on port B, C or D. Every player needs the\n"
             "same build and disc, and no memory units. --rollback FRAMES (1 to 30) waits for no one:\n"
             "the others' readings not in yet are guessed, up to that many frames ahead, and when a\n"
             "guess was wrong the frames since are played again at once, unseen. --rollback-check FRAMES\n"
@@ -2578,55 +2626,249 @@ void kr_overlay_launch_online(const kr_online_launch_req *req) {
     online_relaunch_req = *req;
     online_relaunch_pending = 1;
 }
+int kr_overlay_last_online(kr_online_launch_req *req) {
+    *req = last_online_req;
+    return last_online_req.mode != 0;
+}
 void kr_overlay_leave_online(void) {
     leave_online_pending = 1;
 }
 
 static int own_stack;                       /* the game has one (kr_stack.c) */
 
-/* Wait for the session to form: every player in, for the host; the host's welcome, for a guest. */
-static int go_online(int hosting, unsigned port, unsigned online_players, unsigned delay, const char *address,
-                     const char *relay, uint32_t room, int relay_host) {
-    char error[160];
-    if (relay)
-        net = kr_net_relay(relay, room, relay_host, delay, code_identity(), error, sizeof error);
-    else
-        net = hosting ? kr_net_host(address, (unsigned short)port, online_players, delay, code_identity(), error, sizeof error)
-                      : kr_net_join(address, code_identity(), error, sizeof error);
-    if (!net) {
-        tell("online: %s", error);
-        return 0;
+/* ---- while players are still to come (kr_waiting.h, docs/online.md#waiting) ----------------------------- */
+
+/* With whom to play, as the options say */
+typedef struct {
+    int hosting, relay_host;
+    unsigned port, players, delay;
+    const char *address, *relay;            /* the host's own, or whose game to join; or where both meet */
+    uint32_t room;
+} meeting;
+
+static int open_port;                       /* --open-port: the router is asked at once */
+
+/* KR_PLAY_WAITING=MS:WHAT,... stages input on that page as KR_PLAY_INPUT does in the game, and shot=FILE.ppm saves the window */
+static const char *waiting_script;
+static char waiting_shot[1024];
+static void play_waiting_script(uint64_t ms) {
+    while (waiting_script && *waiting_script) {
+        char *end, what[1024];
+        unsigned long at = strtoul(waiting_script, &end, 10);
+        if (ms < at) return;
+        size_t n = *end == ':' ? strcspn(end + 1, ",") : 0;
+        if (!n || n >= sizeof what) {
+            fprintf(stderr, "katana-recomp: KR_PLAY_WAITING: not MS:WHAT at %s\n", waiting_script);
+            waiting_script = NULL;
+            return;
+        }
+        memcpy(what, end + 1, n);
+        what[n] = 0;
+        waiting_script = end + 1 + n + (end[1 + n] == ',');
+        if (!strncmp(what, "shot=", 5)) {
+            SDL_strlcpy(waiting_shot, what + 5, sizeof waiting_shot);
+            return;                                         /* What comes next shall not be in it. */
+        }
+        stage(what);
     }
-    uint8_t features = !classic_mode && net_probe ? net_probe() : 0;
+}
+
+static void show_waiting(const kr_waiting *w) {
+    int width = 0, height = 0;
+    SDL_GetWindowSizeInPixels(window, &width, &height);
+    follow_window();
+    kr_waiting_draw(w);
+    kr_gl_present(width, height);
+    if (waiting_shot[0]) {
+        save_presented(waiting_shot, width, height);
+        waiting_shot[0] = 0;
+    }
+    SDL_GL_SwapWindow(window);
+}
+
+static kr_waiting_act waiting_event(kr_waiting *w, const SDL_Event *e) {
+    switch (e->type) {
+    case SDL_EVENT_KEY_DOWN:
+        if (e->key.repeat) break;
+        if (e->key.scancode == SDL_SCANCODE_F11) {
+            fullscreen = !fullscreen;
+            SDL_SetWindowFullscreen(window, fullscreen);
+            break;
+        }
+        if (is_shortcut(&e->key, SDLK_C)) return kr_waiting_copy(w);
+        return kr_waiting_key(w, map_overlay_key(e->key.scancode));
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        if (pad_slot(e->gbutton.which) >= 0) return kr_waiting_key(w, map_overlay_pad(e->gbutton.button));
+        break;
+    case SDL_EVENT_MOUSE_MOTION:
+        return place_pointer(e) ? kr_waiting_mouse(w, pointer.x, pointer.y, 0) : KR_WAITING_NOTHING;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: {                     /* A finger on a screen has not moved there before. */
+        int width = 0, height = 0;
+        SDL_GetWindowSize(window, &width, &height);
+        if (e->button.which != STAGED_POINTER) kr_gl_window_to_virtual(width, height, e->button.x, e->button.y, &pointer.x, &pointer.y);
+        return kr_waiting_mouse(w, pointer.x, pointer.y, e->button.button == SDL_BUTTON_LEFT);
+    }
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {                   /* one step for each push of the left stick */
+        static int pushed[2];
+        if (e->gaxis.axis > SDL_GAMEPAD_AXIS_LEFTY || pad_slot(e->gaxis.which) < 0) break;
+        int *is = &pushed[e->gaxis.axis], was = *is, far_out = e->gaxis.value < -16000 || e->gaxis.value > 16000;
+        if (far_out || (e->gaxis.value > -8000 && e->gaxis.value < 8000)) *is = far_out;
+        if (!was && *is) return kr_waiting_key(w, e->gaxis.value < 0 ? KR_OVK_LEFT : KR_OVK_RIGHT);
+        break;
+    }
+    case SDL_EVENT_GAMEPAD_ADDED: add_pad(e->gdevice.which); break;
+    case SDL_EVENT_GAMEPAD_REMOVED: remove_pad(e->gdevice.which); break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: look_at_bindings(); break;
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+    case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED: follow_display(0); break;
+    }
+    return KR_WAITING_NOTHING;
+}
+
+static uint8_t features;                    /* what net_probe has found, once */
+static int probed;
+
+/* Begin a session. 0 if that is not possible, and why. */
+static int meet(const meeting *m, char *error, size_t size) {
+    if (m->relay)
+        net = kr_net_relay(m->relay, m->room, m->relay_host, m->delay, code_identity(), error, size);
+    else
+        net = m->hosting ? kr_net_host(m->address, (unsigned short)m->port, m->players, m->delay, code_identity(), error, size)
+                         : kr_net_join(m->address, code_identity(), error, size);
+    if (!net) return 0;
+    if (!classic_mode && net_probe && !probed) features = net_probe();
+    probed = 1;
     kr_net_offer(net, features);
     /* Without a stack of the game's own a frame that ends in C has its safe point later than the others have it. */
     kr_net_offer_port(net, kr_port_off || !own_stack || !kr_port_revision() ? 0 : kr_port_revision() + KR_SAFE_POINT_RULES);
-    if (hosting)
-        fprintf(stderr, "katana-recomp: online: hosting %u players on UDP port %u\n", online_players,
-                (unsigned)kr_net_listening(net));
-    uint64_t shown = 0;
-    while (!kr_net_ready(net)) {
-        if (!kr_net_poll(net, 20)) {
-            tell("online: %s", kr_net_status(net));
-            return 0;
+    if (m->hosting)
+        fprintf(stderr, "katana-recomp: online: hosting %u players on UDP port %u\n", m->players, (unsigned)kr_net_listening(net));
+    return 1;
+}
+
+/* Everybody is there, but can they play together? NULL if so. */
+static const char *do_not_match(void) {
+#ifdef KR_STANDALONE
+    if (!kr_net_same_port(net)) return "all players need the same native game and rollback support";
+#endif
+    return NULL;
+}
+
+/* What the page needs to know before anybody has come */
+static kr_waiting first_look(const meeting *m) {
+    kr_waiting w = {.hosting = m->hosting || m->relay_host, .players = m->hosting || m->relay ? m->players : 0, .here = 1, .port = m->port,
+                    .room = m->relay ? m->room : 0, .leads_back = from_menu};
+    if (m->hosting && m->address) {
+        w.only_here = !strncmp(m->address, "127.", 4) || !strcmp(m->address, "localhost");
+        SDL_strlcpy(w.inside, m->address, sizeof w.inside);
+    } else if (m->hosting) {
+        w.inside_is_public = kr_router_inside(w.inside);
+#ifdef _WIN32
+        w.on_windows = 1;
+#endif
+    } else if (m->address) {
+        const char *colon = strrchr(m->address, ':');
+        snprintf(w.address, sizeof w.address, "%.*s", colon ? (int)(colon - m->address) : (int)strlen(m->address), m->address);
+        w.port = colon ? (unsigned)strtoul(colon + 1, NULL, 10) : KR_NET_DEFAULT_PORT;
+    }
+    return w;
+}
+
+/* Wait until every player is there: 1. It has come to nothing: 0. The player does not want to wait: -1. Whoever has come from a menu of
+ * the game is told on the page what went wrong, and can try again. Else nobody may be there to read it, and the program ends. */
+static int wait_for_players(const meeting *m) {
+    static char reason[160];
+    kr_waiting w = first_look(m);
+    uint64_t began = SDL_GetTicks(), drawn = 0;
+    int over = 0;
+    waiting_script = getenv("KR_PLAY_WAITING");
+    pointer_free = 1;                           /* The arrow is the player's here. */
+    hold_mouse();
+    while (!over) {
+        kr_waiting before = w;
+        w.ms = SDL_GetTicks() - began;
+        if (!net && !w.failed) {
+            if (!meet(m, reason, sizeof reason)) w.failed = w.address[0] && strstr(reason, w.address) ? "the address leads nowhere" : reason;
+            else if (m->hosting) w.port = kr_net_listening(net);
+            if (net && m->hosting && open_port && !w.only_here) kr_way_in_ask((unsigned short)w.port, m->address, kr_play_name);
+            open_port = 0;
         }
-        SDL_PumpEvents();
-        if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_GetKeyboardState(NULL)[SDL_SCANCODE_ESCAPE]) return 0;
-        if (SDL_GetTicksNS() - shown > UINT64_C(500000000)) {
-            set_title();
-            shown = SDL_GetTicksNS();
+        if (net && !kr_net_poll(net, 10)) {
+            snprintf(reason, sizeof reason, "%s", kr_net_status(net));
+            /* Whoever is there before the host stays, and is let in when that one has come. */
+            if (!from_menu || !strstr(reason, "did not answer")) w.failed = reason;
+            kr_net_close(net);
+            net = NULL;
+        } else if (net) {
+            kr_net_who(net, &w.here, &w.players);
+            w.number = !w.hosting && w.here ? kr_net_port(net) + 1u : 0;
+            over = kr_net_ready(net);
+            if (over && (w.failed = do_not_match()) != NULL) {
+                kr_net_close(net);
+                net = NULL;
+                over = 0;
+            }
+        } else {
+            SDL_Delay(10);
+        }
+        if (w.failed && !from_menu) {
+            tell("online: %s", w.failed);
+            break;
+        }
+
+        kr_router how;
+        int state = kr_way_in_state(&w.said, &how);
+        w.router = state == 2 ? KR_WAITING_ANSWERED : state ? KR_WAITING_ASKING : KR_WAITING_NOT_ASKED;
+        if (state == 2) {
+            SDL_strlcpy(w.outside, how.outside, sizeof w.outside);
+            w.outside_port = how.outside_port;
+            w.how = how.how;
+        }
+
+        if (pointer_comes_back) pointer_comes_back--;
+        play_waiting_script(w.ms);
+        kr_waiting_act act = KR_WAITING_NOTHING;
+        for (SDL_Event e; !over && act == KR_WAITING_NOTHING && SDL_PollEvent(&e);) {
+            if (e.type == SDL_EVENT_QUIT) {
+                from_menu = 0;                  /* The window was closed. That is not the way back. */
+                act = KR_WAITING_LEAVE;
+            } else {
+                act = waiting_event(&w, &e);
+            }
+        }
+        if (act == KR_WAITING_LEAVE) over = -1;
+        else if (act == KR_WAITING_RETRY) w.failed = NULL, w.number = 0;
+        else if (act == KR_WAITING_ASK && net) kr_way_in_ask((unsigned short)w.port, m->address, kr_play_name);
+        else if (act == KR_WAITING_COPY) {
+            char address[32];
+            kr_waiting_address(&w, address);
+            if (!SDL_SetClipboardText(address)) {
+                fprintf(stderr, "katana-recomp: the address cannot be copied: %s\n", SDL_GetError());
+                w.copied = 0;
+                w.shows = 1;
+            }
+        }
+        before.ms = w.ms;
+        if (over || waiting_shot[0] || !drawn || SDL_GetTicks() - drawn >= 100u || memcmp(&before, &w, sizeof w)) {
+            show_waiting(&w);
+            drawn = SDL_GetTicks();
         }
     }
+    kr_overlay_rect(-2000, 0, 4640, 480, 0x000000FFu);      /* The game begins with a dark picture. */
+    pointer_free = 0;
+    hold_mouse();
+    return over;
+}
+
+/* 1 once everybody is there, 0 if nothing comes of it, -1 if the player has left. */
+static int go_online(const meeting *m) {
+    int met = wait_for_players(m);
+    if (met <= 0) return met;
     fprintf(stderr, "katana-recomp: online: %s\n", kr_net_status(net));
     if (!classic_mode && net_probe)
         fprintf(stderr, "katana-recomp: online: features local=%02x shared=%02x\n",
                 (unsigned)features, (unsigned)kr_net_features(net));
-#ifdef KR_STANDALONE
-    if (!kr_net_same_port(net)) {
-        tell("online: all players need the same native game and rollback support");
-        return 0;
-    }
-#else
+#ifndef KR_STANDALONE
     /* A port without a number cannot be compared with anybody's, so it stays off too. */
     kr_port_off |= !kr_net_same_port(net);
 #endif
@@ -2768,6 +3010,8 @@ int main(int argc, char **argv) {
 #endif
         }
         else if (!strcmp(a, "--relay-host")) relay_host = 1;
+        else if (!strcmp(a, "--open-port")) open_port = 1;
+        else if (!strcmp(a, "--from-menu")) from_menu = 1;
         else if (!strcmp(a, "--unthrottled")) unthrottled = 1;
         else if (!strcmp(a, "--no-vsync")) vsync = 0;
         else if (!strcmp(a, "--mute")) mute = 1;
@@ -2837,6 +3081,18 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--join") && value) { join = value; i++; }
         else if (!strcmp(a, "--relay") && value) { relay = value; i++; }
         else if (!strcmp(a, "--room") && value) { relay_room = (uint32_t)strtoul(value, NULL, 10); i++; }
+        else if (!strcmp(a, "--last-online") && value) {        /* only from execute_relaunch */
+            kr_online_launch_req l = {0};
+            unsigned number[6] = {0};
+            int from = 0;
+            if (sscanf(value, "%d,%u,%u,%u,%u,%u,%u,%n", &l.mode, &number[0], &number[1], &number[2], &number[3], &number[4], &number[5],
+                       &from) != 7 || !from) return usage(argv[0]);
+            l.relay_host = (int)number[0], l.port = (unsigned short)number[1], l.room = number[2];
+            l.delay = number[3], l.rollback = number[4], l.players = number[5];
+            SDL_strlcpy(l.addr, value + from, sizeof l.addr);
+            last_online_req = l;
+            i++;
+        }
         else if (!strcmp(a, "--online-players") && value) {
             online_players = (unsigned)strtoul(value, NULL, 10);
             if (online_players < 2 || online_players > KR_NET_PORTS) return usage(argv[0]);
@@ -2906,6 +3162,12 @@ int main(int argc, char **argv) {
     }
     saved_scale = scale;
     saved_msaa = msaa;
+    if (hosting || join || relay) {
+        last_online_req = (kr_online_launch_req){.mode = hosting ? KR_ONLINE_HOST : join ? KR_ONLINE_JOIN : KR_ONLINE_RELAY,
+            .relay_host = relay_host, .port = (unsigned short)host_port, .room = relay_room, .delay = input_delay, .rollback = rollback,
+            .players = online_players};
+        SDL_strlcpy(last_online_req.addr, join ? join : relay ? relay : "", sizeof last_online_req.addr);
+    }
     /* A memory unit is outside what a checkpoint holds: frames played again would write to it again. */
     if ((hosting || join || relay || rollback_check) && memory_from_file) {
         fprintf(stderr, "katana-recomp: %s: no memory units, whatever options.txt says\n",
@@ -2942,7 +3204,7 @@ int main(int argc, char **argv) {
      * each stick, and a window started by a script may not be in front. A staged pad plugged in
      * and pushed in the same frame would keep its first push as the centre and could never come
      * back: staged input has to arrive the same way wherever the window is. */
-    if (staged) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if (staged || getenv("KR_PLAY_WAITING")) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     players = agent_stdio ? 2 : kr_input_players();
     for (int port = 0; port < KR_INPUT_PORTS; port++)
         last_input[port] = (kr_input_state){0, 128, 128, 0, 0, 0};
@@ -3108,13 +3370,16 @@ int main(int argc, char **argv) {
     if (disc) SDL_strlcpy(saved_disc, disc, sizeof saved_disc);
     if (boot) SDL_strlcpy(saved_boot, boot, sizeof saved_boot);
     kr_safe_points(on_safe_point, NULL);
-    if ((hosting || join || relay) &&
-        !go_online(hosting, host_port, online_players, input_delay, hosting ? host_address : join,
-                   relay, relay_room, relay_host)) {
-        if (net) kr_net_close(net);
-        net = NULL;
-        close_window();
-        return 3;
+    if (hosting || join || relay) {
+        int met = go_online(&(meeting){hosting, relay_host, host_port, online_players, input_delay, hosting ? host_address : join, relay,
+                                       relay_room});
+        if (met < 0 && from_menu) execute_relaunch(NULL);
+        if (met <= 0) {
+            if (net) kr_net_close(net);
+            net = NULL;
+            close_window();
+            return met ? 0 : 3;
+        }
     }
     if (rollback && !net) {
         fprintf(stderr, "katana-recomp: --rollback goes with --host or --join\n");

@@ -364,7 +364,10 @@ static unsigned shakes(kr_ctx *c, unsigned port) {
     return strongest;
 }
 
-static int menu_event(const kr_overlay_event *ev) { (void)ev; return 1; }
+static int menu_event(const kr_overlay_event *ev) {
+    if (ev->type == KR_EV_TEXT) fprintf(stderr, "typed: %s\n", ev->text);
+    return 1;
+}
 #endif
 
 static void start(kr_ctx *c) {
@@ -381,6 +384,10 @@ static void start(kr_ctx *c) {
     if (waits && sscanf(waits, "%u:%u", &waits_from, &waits_to) != 2) abort();
     const char *menu = getenv("AFTERGLOW_MENU");
     if (menu && sscanf(menu, "%u:%u", &menu_from, &menu_to) == 2) kr_overlay_register(NULL, menu_event, menu_open);
+    kr_online_launch_req last;
+    if (menu && kr_overlay_last_online(&last))
+        fprintf(stderr, "last online: %d, \"%s\", port %u, %u players, delay %u, rollback %u\n", last.mode, last.addr, (unsigned)last.port,
+                last.players, last.delay, last.rollback);
     if (getenv("AFTERGLOW_SHAKES")) kr_overlay_register_rumble(shakes);
     const char *writing = getenv("AFTERGLOW_WRITES");
     if (writing && sscanf(writing, "%u:%u", &writes_from, &writes_to) == 2) kr_overlay_register_writing(writes, written);

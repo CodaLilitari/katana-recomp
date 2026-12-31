@@ -29,6 +29,8 @@ static const uint64_t identity = UINT64_C(0x1234567887654321);
 enum { HELLO = 1, WELCOME = 2, REFUSED = 6, REFUSED_SIZE = 8, HELLO_SIZE = 24, WELCOME_SIZE = 28, BEFORE_PORTS = 8,    /* so much shorter then, */
        BEFORE_MACHINES = 4 };                               /* or before they said what the runtime does */
 
+static int who(const kr_net *n, unsigned here, unsigned players);
+
 static kr_net *peer(unsigned players, unsigned short port, uint8_t offer) {
     char address[32], error[160];
     snprintf(address, sizeof address, "127.0.0.1:%u", (unsigned)port);
@@ -54,7 +56,7 @@ static void session(unsigned players, uint8_t host, uint8_t guest, uint8_t expec
         if (ready == players) break;
     }
     for (unsigned i = 0; i < players; i++) {
-        CHECK(kr_net_ready(p[i]) && kr_net_players(p[i]) == players);
+        CHECK(kr_net_ready(p[i]) && kr_net_players(p[i]) == players && who(p[i], players, players));
         kr_net_close(p[i]);
     }
 }
@@ -207,6 +209,12 @@ static void two_machines(int of_host, int more) {
     closesocket(s);
 }
 
+static int who(const kr_net *n, unsigned here, unsigned players) {
+    unsigned h, p;
+    kr_net_who(n, &h, &p);
+    return h == here && p == players;
+}
+
 static void is_told(kr_net *host, kr_net *guest, const char *what) {
     for (unsigned i = 0; i < 1000 && !strstr(kr_net_status(guest), what); i++)
         CHECK(kr_net_poll(host, 1) && kr_net_poll(guest, 1));
@@ -224,14 +232,19 @@ static kr_net *with_port(kr_net *n, uint32_t revision) {
 static void together(uint32_t last, int expected) {
     kr_net *all[4] = {with_port(peer(4, 0, 0x87), 7)}, *host = all[0];
     unsigned short port = kr_net_listening(host);
+    CHECK(who(host, 1, 4));
     all[1] = with_port(peer(4, port, 0x85), 7);
+    CHECK(who(all[1], 0, 0));                               /* Nobody has answered it yet. */
     is_told(host, all[1], "port B, waiting for 2 more");
+    CHECK(who(host, 2, 4) && who(all[1], 2, 4) && kr_net_port(all[1]) == 1);
     all[2] = with_port(peer(4, port, 0x83), 7);
     is_told(host, all[2], "port C, waiting for 1 more");
     is_told(host, all[1], "port B, waiting for 1 more");
     CHECK(strstr(kr_net_status(host), "waiting for 1 more"));
+    CHECK(who(host, 3, 4) && who(all[1], 3, 4) && who(all[2], 3, 4) && kr_net_port(all[2]) == 2);
     kr_net_close(all[1]);
     is_told(host, all[2], "port C, waiting for 2 more");
+    CHECK(who(host, 2, 4) && who(all[2], 2, 4));
     all[1] = with_port(peer(4, port, 0x85), 7);
     is_told(host, all[1], "port B, waiting for 1 more");
     all[3] = with_port(peer(4, port, 0xff), last);
@@ -243,7 +256,7 @@ static void together(uint32_t last, int expected) {
         }
     }
     for (unsigned p = 0; p < 4; p++) {
-        CHECK(kr_net_ready(all[p]) && kr_net_players(all[p]) == 4 && kr_net_port(all[p]) == p);
+        CHECK(kr_net_ready(all[p]) && kr_net_players(all[p]) == 4 && kr_net_port(all[p]) == p && who(all[p], 4, 4));
         CHECK(kr_net_features(all[p]) == 0x81 && kr_net_same_port(all[p]) == expected && kr_net_machine(all[p]) == KR_NET_MACHINE);
     }
     for (unsigned p = 0; p < 4; p++) kr_net_close(all[p]);

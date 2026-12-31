@@ -78,6 +78,8 @@ unsigned kr_net_machine(const kr_net *n);
 /* Whether every player has joined. Whoever comes before the last one waits, and until then a guest may not know the number
  * of players and the delay. */
 int kr_net_ready(const kr_net *n);
+/* How many of the players have come, this one among them, and how many it takes. 0 and 0 for a guest whom the host has not answered. */
+void kr_net_who(const kr_net *n, unsigned *here, unsigned *players);
 unsigned kr_net_port(const kr_net *n);          /* this machine's controller: 0 is port A */
 unsigned kr_net_players(const kr_net *n);
 unsigned kr_net_delay(const kr_net *n);

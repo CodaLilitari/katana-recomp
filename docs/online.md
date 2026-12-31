@@ -31,16 +31,45 @@ The frame clock uses number 3. A player cannot switch clocks during the handshak
 ## Playing
 
 ```sh
-kr_play 1ST_READ.BIN --disc TRACKS --host 7845                 # the host: player one, port A
+kr_play 1ST_READ.BIN --disc TRACKS --host 7845 --open-port     # the host: player one, port A
 kr_play 1ST_READ.BIN --disc TRACKS --join 203.0.113.5:7845      # player two, port B
 ```
 
 `--online-players N` (2 to 4, default 2) and `--input-delay FRAMES` (1 to 30, default 3) go with `--host`; the others learn them when they join. Each machine plays one controller, port A for the host and B, C and D for the others in the order they join, with its own [bindings](input.md): the keyboard, the mouse or a gamepad, as alone. The game starts when everyone is in, from power-on on every machine at once. `--host 0` takes any free port and says which; `--host 127.0.0.1:7845` listens on this machine alone, which is enough to try it with two windows.
 
-- **The host's port** must be reachable: on a home network, forward that UDP port on the router to the host's machine. On one network nothing is needed. A relay server, so that nobody has to forward anything, is planned in its own repository.
+- **The host's port** must be reachable. On one network nothing is needed. For friends elsewhere the host's router has to let them in: `--open-port`, or a button on [the page](#waiting) that is there until everybody has come, has it asked to, [as far as it can be asked](#the-router). Else forward that UDP port to the host's machine in the router's settings.
 - **No memory units** (`--memory`) and no `--load-state` online: every machine has to start the same, and a unit is outside the machine's state. The front end refuses them.
 - **F9 does nothing online** (one machine alone cannot go back); F5 still saves.
 - **Delay.** If the window often says "waiting for the others", raise `--input-delay` on the host: each frame of delay is 16.7 ms more for a reading to arrive, and that much later between pressing and the game seeing it.
+
+## Waiting
+
+While players are still to come the window shows a page of its own, whatever game it is ([`kr_waiting.c`](../runtime/play/kr_waiting.c)).
+
+- **Whoever hosts** sees who is missing and at which address friends on the same network join. For those elsewhere there is a button that has [the router](#the-router) asked, and nothing is asked of it before. After that another one copies `ADDRESS:PORT`, to be sent to them.
+- **Whoever joins** sees whether the host has answered. After eight seconds without an answer the page says what may be wrong. A guest who has come from a menu of the game may be there before the host, for as long as it takes. From the command line it is over after a minute, as before.
+- **An address that leads to somebody's home is not shown** until a button is pressed, neither the router's nor the one that a guest has typed: many play with others looking on. The log does not have the router's address at all, as players send their logs to others.
+- **Keys, the mouse and a gamepad** work there. What is pressed in the first 0.7 seconds does not count, or the Enter that chose "Host game" could press a button here.
+- **Leaving it**, with Esc or B, leads back into the game if a menu of the game went online. `kr_overlay_launch_online` starts the program anew with `--from-menu` for that. If it comes to nothing, because the host has another build, say, the page tells why and has a button to try again. From the command line the program ends as before, with status 3 if it has come to nothing.
+
+Two things for a game's own menu, in [`kr_overlay.h`](../runtime/include/kr/kr_overlay.h): `kr_overlay_last_online` says with what the player went online last, so nobody has to type an address again after coming back. It is handed on from one start to the next, and gone when the game is closed. And Ctrl+V brings what was copied elsewhere as a single `KR_EV_TEXT` with a whole line in it, so a menu that asks for an address should take `ADDRESS:PORT`.
+
+For tests, `KR_PLAY_WAITING=MS:WHAT,...` [stages input](input.md#staging-input-yourself) on this page as `KR_PLAY_INPUT` does in the game, but by milliseconds, and `shot=FILE.ppm` saves the window.
+
+## The router
+
+A machine at home has an address that only its own network knows. The router has the one that others can reach, and lets nobody in whom nobody has asked for. Many can be asked to pass a port on by a program on the network. [`kr_router.c`](../runtime/play/kr_router.c) does that, once the player has said so, in the three languages there are: PCP ([RFC 6887](https://www.rfc-editor.org/rfc/rfc6887)), NAT-PMP ([RFC 6886](https://www.rfc-editor.org/rfc/rfc6886)) and UPnP's Internet Gateway Device. It is written from these documents, and needs only the operating system's sockets.
+
+- **It asks for one UDP port of this machine,** the one that it hosts on, for an hour at a time. After half of that it asks again. At the end it gives the port back, also when the window is closed or somebody goes back into the game. If the program or the machine stops without a word, the router closes the port when the hour is over.
+- **Some routers know no hours** (UPnP's error 725). There it stays open until it is given back. If that did not happen, the next time that this machine hosts takes it over and gives it back. Nothing listens on it in between.
+- **It takes nothing from anybody.** UPnP lets it look first who has a port. If that is another machine or another program, it takes one of the next three, or a high one, and the page shows the number that friends need. A rule that the player has made in the router for this port is used as it is, and never removed.
+- **What the page says if it does not work:** the router refuses, does not answer, or has let the port through but is behind another one, a second one in the house or the provider's. That last thing shows in its address, which is not a public one then. A provider that shares one address among many customers is the usual reason. Then somebody else can host, or [a relay](#not-yet) would be needed.
+- **What it cannot know:** whether a friend really gets in. A firewall may still be in the way, on the machine or at the provider. No server outside is asked, since that would need one that somebody runs.
+- **Whoever answers may mean harm.** So every answer has a size and a time after which nobody waits for it. A device is only spoken to at the address that its answer came from. Of what it says only numbers, addresses and the place of its control page are used. With PCP an answer has to repeat a secret of twelve bytes.
+
+`last-run.log` has what came of it: `online: the way in: open: UDP port 7845 for our 7845 (UPnP)`, and `closed again` at the end.
+
+All this has met routers that are played by a test, and none of anybody's yet (31 December 2026). Routers differ a lot in what they do with UPnP. If one refuses that should not, the log has its error number.
 
 ## Rollback
 
@@ -77,7 +106,7 @@ It is a check of the game as well. Every 30th frame, the game after going back a
 
 ## Checks
 
-[`tools/test_net.c`](../tools/test_net.c) runs a standalone UDP loopback check for optional features, including mixed installs, dropped replies and unsupported selections, for the port's number, with a build from before ports on either side, and that more than two players need the same `KR_NET_MACHINE`. Four come one by one there, one of them leaves again, and all four end up with what they have in common. It also has two machines a known number of frames apart and checks that each knows by how much, ahead or behind. Build it with `cc -std=c11 tools/test_net.c runtime/play/kr_net.c -o /tmp/test-net` on Linux and run `timeout 10s /tmp/test-net`. On Windows link with `-lws2_32`.
+[`tools/test_net.c`](../tools/test_net.c), which [`tests/test_net.py`](../tests/test_net.py) builds and runs, is a standalone UDP loopback check for optional features, including mixed installs, dropped replies and unsupported selections, for the port's number, with a build from before ports on either side, and that more than two players need the same `KR_NET_MACHINE`. Four come one by one there, one of them leaves again, and all four end up with what they have in common. It also has two machines a known number of frames apart and checks that each knows by how much, ahead or behind. Build it with `cc -std=c11 tools/test_net.c runtime/play/kr_net.c -o /tmp/test-net` on Linux and run `timeout 10s /tmp/test-net`. On Windows link with `-lws2_32`.
 
 [`tests/test_pace.c`](../tests/test_pace.c) checks the pace on a made-up clock ([`kr_pace.h`](../runtime/play/kr_pace.h)): frames on time, late and made up for, late and given up, pictures on an even beat, and keeping time over an uneven line.
 
@@ -93,11 +122,16 @@ It is a check of the game as well. Every 30th frame, the game after going back a
 
 Alone, `--rollback-check 5` on the same scene gives the fingerprints, the controller readings and the picture that a run without it gives, also across a state saved and loaded on the way; a scene that counts its turns outside its state is stopped at frame 30, the first compared.
 
+[`tests/test_router.py`](../tests/test_router.py) plays routers on 127.0.0.1 and compares what they are asked with the documents: ones that speak each of the three languages, that give another port or a shorter time, that know no hours, that lose a datagram, have two ways out or have given the port to somebody else; ones that refuse, are silent, have another one behind them or are gone when the port is to be given back; and ones that mean harm, with addresses elsewhere, paths that would end a line, pages without an end, and datagrams that never stop. `KR_ROUTER_AT=ADDRESS:PORT:PORT` names such a router, with its port for PCP and NAT-PMP and the one that is searched. It also compares the router that is found on the machine with what the system's own tools say.
+
+[`tests/test_waiting.c`](../tests/test_waiting.c) draws the waiting page in every state that it can have, more than 200,000, and checks that all of it fits, that no address is on it before somebody wants that, and what each button does. `tools/test_play.py` presses its buttons in a real window with such a router, has a second player paste the copied address, and compares the game after the page with the same one without it.
+
 On a game: OpenDemolition's [online.md](https://github.com/CodaLilitari/OpenDemolition/blob/main/docs/online.md).
 
 ## Not yet
 
 - **Keeping time more finely.** A machine only slows down, 3 ms a frame, when more than a frame ahead; it never hurries, and the line it measures includes up to a frame of the other side's waiting to send.
 - **Joining a game in progress,** by sending the host's state to a newcomer.
+- **A way in for everybody else.** Where [the router](#the-router) cannot be asked or has another one behind it, only a relay helps. IPv6, where there is no such router, is not used at all so far.
 - **A relay server of the toolkit's own.** `--relay HOST[:PORT] --room CODE` (with `--relay-host` for the host) meets the other player at a relay, and both sides only send outwards, so nobody forwards a port. The relay and a list of open games are OpenMKGold's [`lobby_server.py`](https://github.com/CodaLilitari/OpenMKGold/blob/main/tools/lobby_server.py), on UDP port 7847; a session relayed there [played the same on both sides](https://github.com/CodaLilitari/OpenMKGold/blob/main/docs/online.md). A public one would need somebody to run it.
 - **Each player's own view full screen** instead of the split screen: a game's own matter.

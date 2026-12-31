@@ -10,6 +10,16 @@ Andrei started [OpenDemolition](https://github.com/CodaLilitari/OpenDemolition) 
 
 ## Where things stand
 
+**Waiting for others, and asking the router (Red, 31 December).** Hosting used to mean a dark window, a port forwarded by hand and an address looked up elsewhere. Now there is [a page](online.md#waiting) until everybody has come, and it can have [the router](online.md#the-router) let friends in. It is there for every game, with nothing to do for it.
+
+- **Three parts.** [`kr_router.c`](../runtime/play/kr_router.c) speaks with the router, and waits for each answer. [`kr_way_in.c`](../runtime/play/kr_way_in.c) does that on a thread of its own and keeps the port open. [`kr_waiting.c`](../runtime/play/kr_waiting.c) is the page: it knows neither windows nor networks. `wait_for_players` in `kr_play.c` brings them together.
+- **No router is ever asked unless the player has said so,** with the button or `--open-port`. The window test has a router that writes down every word, and must have heard none.
+- **What waits needs a limit that holds.** The first version of `wait_for` only looked at the clock when nothing had come, so a device that sends without end would have been listened to without end. If you add anything that listens, test it with one that does not stop.
+- **Windows hands open sockets on to the next program.** A game that goes online or comes back starts itself anew. The game that had come back kept the host's port taken, so hosting a second time failed. `open_socket` in `kr_net.c` takes care of that now. The same goes for anything new that is open when `execute_relaunch` runs.
+- **While the page is there, `waiting_event` gets all events,** not `read_input`. Whatever has to be noticed at that time as well belongs there.
+- **Nobody has used it yet with a router of their own,** or without a script. It has met routers played by a test, real keys on a virtual display, and Wine.
+- **OpenMKGold** has menus of its own for all this and is on another branch. Should it take this one, its sessions through the relay show the page with their room, and it gets back into the game from there.
+
 **Changing the controls, and a mouse for menus (Red, 30 December).** Andrei asked for keys that players can choose and for more use of the mouse. Both are in [input.md](input.md).
 
 - **A window can change bindings** without knowing what a file looks like: [four functions](input.md#a-window-for-it) say what something is bound to, name what was pressed, and put a line into a text. `kr_input.c` still needs nothing else of Katana, so a program can be linked with it alone. The player reads changed files again when its window gets the keyboard back.
