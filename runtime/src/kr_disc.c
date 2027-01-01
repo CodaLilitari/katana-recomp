@@ -36,13 +36,11 @@
 #include "kr/kr_disc.h"
 #include "kr/kr_mixer.h"
 #include "kr/kr_state.h"
+#include "kr_file.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#include <wchar.h>
-#endif
 #ifdef KR_WITH_CHD
 #include <libchdr/chd.h>
 #endif
@@ -72,43 +70,6 @@ static int n_tracks;
 static int log_gdrom;
 
 /* ---- files ------------------------------------------------------------------------------------ */
-
-/* Paths are UTF-8. Windows' fopen takes the local code page, so it goes through _wfopen. */
-static FILE *open_file(const char *path, const char *mode) {
-#ifdef _WIN32
-    wchar_t wide[1024], wmode[8];
-    size_t n = 0;
-    for (const unsigned char *s = (const unsigned char *)path; *s; ) {
-        uint32_t cp;
-        int more;
-        if (*s < 0x80) { cp = *s; more = 0; }
-        else if ((*s & 0xE0) == 0xC0) { cp = *s & 0x1Fu; more = 1; }
-        else if ((*s & 0xF0) == 0xE0) { cp = *s & 0x0Fu; more = 2; }
-        else if ((*s & 0xF8) == 0xF0) { cp = *s & 0x07u; more = 3; }
-        else return NULL;
-        s++;
-        for (int i = 0; i < more; i++, s++) {
-            if ((*s & 0xC0) != 0x80) return NULL;
-            cp = cp << 6 | (*s & 0x3Fu);
-        }
-        if (cp >= 0x10000u) {
-            if (n + 2 >= sizeof wide / sizeof wide[0] || cp > 0x10FFFFu) return NULL;
-            cp -= 0x10000u;
-            wide[n++] = (wchar_t)(0xD800u | cp >> 10);
-            wide[n++] = (wchar_t)(0xDC00u | (cp & 0x3FFu));
-        } else {
-            if (n + 1 >= sizeof wide / sizeof wide[0]) return NULL;
-            wide[n++] = (wchar_t)cp;
-        }
-    }
-    wide[n] = 0;
-    for (n = 0; mode[n] && n + 1 < sizeof wmode / sizeof wmode[0]; n++) wmode[n] = (wchar_t)mode[n];
-    wmode[n] = 0;
-    return _wfopen(wide, wmode);
-#else
-    return fopen(path, mode);
-#endif
-}
 
 static int seek_to(FILE *f, int64_t at) {
 #ifdef _WIN32
@@ -429,7 +390,7 @@ static int parse_toc(FILE *toc, const char *dir, struct track *list, int *count)
             if (!t->data || strcmp(file, expected)) return 0;
             int len = snprintf(path, sizeof path, "%s/%s", dir, file);
             if (len < 0 || (size_t)len >= sizeof path) return 0;
-            t->f = open_file(path, "rb");
+            t->f = kr_open_utf8(path, "rb");
             if (!t->f) { perror(path); return 0; }
             t->kept = KEPT_IN_FILE;
             t->width = SECTOR;
@@ -450,7 +411,7 @@ static void open_audio(struct track *list, int count, const char *dir) {
         wanted++;
         int len = snprintf(path, sizeof path, "%s/track%02d.raw", dir, t->number);
         if (len < 0 || (size_t)len >= sizeof path) continue;
-        FILE *f = open_file(path, "rb");
+        FILE *f = kr_open_utf8(path, "rb");
         if (!f) continue;
         int64_t size = file_size(f);
         if (size < 0 || (uint64_t)size != (uint64_t)t->frames * AUDIO_SECTOR) {
@@ -474,7 +435,7 @@ static int open_folder(const char *dir, struct track *list, int *count) {
     char path[1024];
     int len = snprintf(path, sizeof path, "%s/disc.toc", dir);
     if (len < 0 || (size_t)len >= sizeof path) return 0;
-    FILE *toc = open_file(path, "r");
+    FILE *toc = kr_open_utf8(path, "r");
     if (!toc) {
         fprintf(stderr, "katana-recomp: %s is not a disc: give a .chd or .gdi image, or a folder with disc.toc\n", dir);
         return 0;
@@ -534,7 +495,7 @@ static int gdi_error(FILE *gdi, const char *path, const char *what, int track) {
 
 static int open_gdi(const char *path, struct track *list, int *count) {
     static char names[99][260];
-    FILE *gdi = open_file(path, "r");
+    FILE *gdi = kr_open_utf8(path, "r");
     if (!gdi) { perror(path); return 0; }
     char dir[1024];
     size_t cut = 0;
@@ -573,7 +534,7 @@ static int open_gdi(const char *path, struct track *list, int *count) {
         struct track *t = &list[*count];
         *t = (struct track){.number = (int)n, .data = (control & 4) != 0, .lba = lba, .kept = KEPT_IN_FILE,
                             .offset = offset, .width = width};
-        if (len < 0 || (size_t)len >= sizeof file || !(t->f = open_file(file, "rb"))) {
+        if (len < 0 || (size_t)len >= sizeof file || !(t->f = kr_open_utf8(file, "rb"))) {
             fprintf(stderr, "katana-recomp: %s: track %u: cannot open %s\n", path, (unsigned)n, field[4]);
             fclose(gdi);
             return 0;
@@ -641,7 +602,7 @@ static int open_chd(const char *path, struct track *list, int *count) {
 #else
     struct image *im = &pending_image;
     image_close(im);
-    if (!(im->handle = open_file(path, "rb"))) { perror(path); return 0; }
+    if (!(im->handle = kr_open_utf8(path, "rb"))) { perror(path); return 0; }
     chd_error err = chd_open_file(im->handle, CHD_OPEN_READ, NULL, &im->chd);
     if (err != CHDERR_NONE) {
         fprintf(stderr, "katana-recomp: %s: %s\n", path, chd_error_string(err));

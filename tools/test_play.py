@@ -244,22 +244,23 @@ def check_input(run, exe, boot, tmp, env):
         return f"a numbered key: status {result.returncode}\n{result.stdout}{result.stderr}"
     # --memory makes its folder and a formatted unit in port A; next time it uses that one, and
     # another socket's unit if it is there.
+    units = "units \u6620 \U0001F3AE"          # the name must survive the trip from SDL to the file system
     def with_memory():
         result = subprocess.run([*run, exe, boot, "--scale", "1", "--unthrottled", "--mute", "--frames", "5",
-                                 "--memory", "units"], cwd=tmp, env=env, capture_output=True, text=True, timeout=120)
+                                 "--memory", units], cwd=tmp, env=env, capture_output=True, encoding="utf-8", timeout=120)
         return result.returncode, result.stdout + result.stderr
     status, log = with_memory()
-    image = tmp / "units" / "A1.bin"
+    image = tmp / units / "A1.bin"
     if status or not image.is_file() or image.stat().st_size != 128 * 1024 \
-            or "memory unit in port A, socket 1: units/A1.bin (new)" not in log:
+            or f"memory unit in port A, socket 1: {units}/A1.bin (new)" not in log:
         return f"--memory: status {status}\n{log}"
     root = image.read_bytes()[255 * 512:]
     if root[:16] != b"\x55" * 16 or root[0x46:0x48] != bytes([254, 0]):
         return "--memory: the new unit is not formatted"
-    (tmp / "units" / "B1.bin").write_bytes(bytes(128 * 1024))
+    (tmp / units / "B1.bin").write_bytes(bytes(128 * 1024))
     status, log = with_memory()
-    if status or "memory unit in port A, socket 1: units/A1.bin\n" not in log \
-            or "memory unit in port B, socket 1: units/B1.bin\n" not in log:
+    if status or f"memory unit in port A, socket 1: {units}/A1.bin\n" not in log \
+            or f"memory unit in port B, socket 1: {units}/B1.bin\n" not in log:
         return f"--memory again: status {status}\n{log}"
     # A bindings file with something wrong in it is refused before a window opens, and says where.
     (tmp / "bindings.txt").write_text("a = key:J\nb = key:Escape\n", encoding="ascii")

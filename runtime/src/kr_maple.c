@@ -8,6 +8,7 @@
 #endif
 #include "kr/kr_maple.h"
 #include "kr/kr_state.h"
+#include "kr_file.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -461,7 +462,7 @@ static void format_image(uint8_t *image) {
  * alone. */
 static FILE *open_image(const char *path, uint8_t *image, int *created) {
     *created = 0;
-    FILE *f = fopen(path, "rb");
+    FILE *f = kr_open_utf8(path, "rb");
     if (f) {
         int whole = fread(image, 1, MEMORY_IMAGE, f) == MEMORY_IMAGE && fgetc(f) == EOF;
         fclose(f);
@@ -470,7 +471,7 @@ static FILE *open_image(const char *path, uint8_t *image, int *created) {
                     path, MEMORY_IMAGE);
             return NULL;
         }
-        f = fopen(path, "r+b");
+        f = kr_open_utf8(path, "r+b");
         if (!f) fprintf(stderr, "katana-recomp: cannot write to the memory unit %s\n", path);
         return f;
     }
@@ -479,7 +480,7 @@ static FILE *open_image(const char *path, uint8_t *image, int *created) {
         return NULL;
     }
     format_image(image);
-    f = fopen(path, "w+b");
+    f = kr_open_utf8(path, "w+b");
     if (!f || fwrite(image, 1, MEMORY_IMAGE, f) != MEMORY_IMAGE || fflush(f)) {
         fprintf(stderr, "katana-recomp: cannot create the memory unit %s\n", path);
         if (f) fclose(f);
@@ -521,7 +522,7 @@ static int attach_folder(const char *folder, int from_env) {
                 fprintf(stderr, "katana-recomp: the memory unit folder's name is too long\n");
                 return -1;
             }
-            FILE *f = p || s ? fopen(path, "rb") : NULL;
+            FILE *f = p || s ? kr_open_utf8(path, "rb") : NULL;
             if (f) fclose(f);
             if (!f && (p || s)) continue;
             if (kr_maple_memory(p, s + 1u, path) == 0) {

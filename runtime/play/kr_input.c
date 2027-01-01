@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "kr_input.h"
+#include "../src/kr_file.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -415,7 +416,11 @@ int kr_input_parse(const char *text, const char *name) {
 }
 
 int kr_input_load(const char *path) {
-    FILE *f = fopen(path, "rb");
+#if defined(_WIN32) && defined(KR_INPUT_MAIN)
+    FILE *f = fopen(path, "rb");          /* the command-line checker gets argv in the local code page */
+#else
+    FILE *f = kr_open_utf8(path, "rb");
+#endif
     if (!f) return refuse("%s: %s", path, strerror(errno));
     static char text[16384];
     size_t n = fread(text, 1, sizeof text, f);

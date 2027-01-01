@@ -79,6 +79,7 @@
 #ifdef KR_TRANSLATES
 #include "kr_translate.h"
 #endif
+#include "kr_file.h"
 #include "kr_gl.h"
 #include "kr_input.h"
 #include "kr_net.h"
@@ -973,7 +974,7 @@ static void finish(int status) {
 }
 
 static int write_ppm(const char *path, const uint8_t *rgb, unsigned w, unsigned h) {
-    FILE *f = fopen(path, "wb");
+    FILE *f = kr_open_utf8(path, "wb");
     int ok = f && fprintf(f, "P6\n%u %u\n255\n", w, h) > 0 && fwrite(rgb, 3, (size_t)w * h, f) == (size_t)w * h;
     if (f && fclose(f)) ok = 0;
     if (!ok) perror(path);
@@ -3361,7 +3362,7 @@ int main(int argc, char **argv) {
         free(boot_image);
         boot_image = NULL;
     } else {
-        FILE *f = fopen(boot, "rb");
+        FILE *f = kr_open_utf8(boot, "rb");
         if (!f) { perror(boot); close_window(); return 1; }
         size_t n = fread(kr_ram + (base & 0x00FFFFFFu), 1, (16u << 20) - (base & 0x00FFFFFFu), f);
         int bad_image = !n || fgetc(f) != EOF || ferror(f);
