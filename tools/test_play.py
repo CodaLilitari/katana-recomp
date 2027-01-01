@@ -494,6 +494,24 @@ def check_read_back(run, exe, boot, tmp, env):
     return None
 
 
+def same_part(one, other, smooth):
+    """On Windows a four-sample resolve may round a few channels to the adjacent value.
+    Keep exact checks elsewhere, and reject larger differences or more than one pixel in 2,000."""
+    if not smooth or sys.platform != "win32" or len(one) != len(other) or one == other:
+        return near(one, other)
+    changed = set()
+    for i, (a, b) in enumerate(zip(one, other)):
+        if a == b:
+            continue
+        if abs(a - b) > 1:
+            return False
+        changed.add(i // 3)
+        if 2000 * len(changed) > len(one) // 3:
+            return False
+    print(f"MSAA parts: {len(changed)} of {len(one) // 3} pixels rounded by one step", file=sys.stderr)
+    return True
+
+
 def check_parts(run, exe, boot, tmp, env, whole):
     """A picture that comes in two parts (AFTERGLOW_PARTS): once the second is there it is the scene's, at every scale and with
     anti-aliasing, no half one gets into the window, and read back it is whole. Returns what is wrong, or None."""
@@ -519,9 +537,12 @@ def check_parts(run, exe, boot, tmp, env, whole):
             return f"a picture in parts ({name}): status {status}\n{log}"
         half = len(want[2]) // 2
         seam = 3 * want[0] if name == "parts-smooth" else 0     # Mesa's software renderer lets half of the next row's samples through.
-        if not near(got[1][2][:half], want[2][:half]) or any(got[1][2][half + seam:]):
+        if any(image[:2] != want[:2] or len(image[2]) != len(want[2]) for image in got.values()):
+            return f"a picture in parts ({name}) has different dimensions from the whole"
+        smooth = name == "parts-smooth"
+        if not same_part(got[1][2][:half], want[2][:half], smooth) or any(got[1][2][half + seam:]):
             return f"the first part of a picture ({name}) is not the upper half alone"
-        if any(got[n][:2] != want[:2] or not near(got[n][2], want[2]) for n in (2, 6)):
+        if any(not same_part(got[n][2], want[2], smooth) for n in (2, 6)):
             return f"a picture in parts ({name}) is not the one drawn at once"
         # Every second render completes a picture. The first time nobody can know that more is to come.
         shown = [int(n) for n in re.findall(r"^katana-recomp: shown: frame \d+ render (\d+)$", log, re.M)]
