@@ -12,6 +12,8 @@
 typedef struct {
     uint64_t frames, failed;            /* render requests drawn, and requests with no usable scene */
     uint64_t triangles, batches;        /* totals over all frames */
+    uint64_t surface_images;            /* originals given fresh mip levels for the optional surface filter */
+    uint64_t surface_batches;           /* opaque batches drawn using those levels */
     uint64_t texture_decodes;           /* textures decoded or re-decoded after their memory changed */
     uint64_t texture_replacements;      /* of those, drawn with an image from a texture pack */
     uint64_t texture_frame_copies;      /* of those, copies of a frame read back: never dumped */
@@ -46,6 +48,9 @@ void kr_gl_picture_leave_out(void);
 void kr_gl_picture_keep(uint32_t to, int seen);
 int kr_gl_picture_is_kept(void);
 
+/* Before init, request trilinear filtering up to this anisotropy on eligible original textures. Zero disables it. */
+void kr_gl_surface_filter(unsigned limit);
+
 /* Resolve OpenGL entry points with load (a wrapper around SDL_GL_GetProcAddress) on the
  * current context and create the renderer. scale multiplies the internal resolution,
  * which is the game's tile grid (640 x 480 for most games). Returns 0 and prints the
@@ -53,6 +58,9 @@ int kr_gl_picture_is_kept(void);
 int kr_gl_init(void *(*load)(const char *name), unsigned scale);
 /* Opt in after init. Failure keeps the normal linear presentation path. */
 int kr_gl_hd_picture(void);
+/* Optional presentation-only controls after kr_gl_hd_picture(). Both default
+ * to zero. Linear light applies to reduction only. Sharpness is 0 to 100. */
+void kr_gl_picture_quality(int linear_light, unsigned sharpness);
 /* Independent movie reconstruction. 1080 or 2160 rows, opt in after init. */
 int kr_gl_hd_cinematics(unsigned lines);
 

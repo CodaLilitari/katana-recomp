@@ -290,6 +290,7 @@ typedef struct {
     unsigned width, height;
     float u_scale;
     int used, replaced;                      /* replaced: a pack's image, with mipmaps */
+    int mipmaps;                             /* generated for the current original image */
     int dump_later;                          /* decoded again soon after the last time: dump it if it stays */
     int known, frame_copy;                   /* digest known; a copy of a frame read back */
     int pending;                             /* a pack's image is on its way */
@@ -311,7 +312,8 @@ static struct {
     GLuint msaa_fbo, msaa_color, msaa_depth;
     GLuint present_program, present_vao;
     GLint present_footprint;
-    GLuint samplers[2][2][3][3];             /* [mipmaps][linear][wrap s][wrap t] */
+    GLuint samplers[3][2][3][3];             /* [base / pack / filtered original][linear][wrap s][wrap t] */
+    float surface_filter;                    /* original mipmapped surfaces only, off by default */
     float anisotropy;                        /* for the mipmapped ones: 1 is none */
     GLint u_view, u_uv_scale, u_flags, u_shading, u_fog, u_alpha_ref;
     GLint u_fog_ram, u_fog_vert, u_fog_density, u_clamp_min, u_clamp_max;
@@ -599,7 +601,12 @@ static int make_image(image *m) {
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m->color, 0);
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g.depth, 0);
     m->age = 0;
-    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return 0;
+    GLenum status = gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "katana-recomp: incomplete %u x %u framebuffer (status 0x%x, GL error 0x%x)\n",
+                g.width, g.height, (unsigned)status, (unsigned)gl.GetError());
+        return 0;
+    }
     gl.Disable(GL_SCISSOR_TEST);
     gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     gl.ClearColor(0, 0, 0, 1);
@@ -676,6 +683,8 @@ int kr_gl_picture_is_kept(void) { return keepsake.number == aside.now.kept; }
 
 void kr_gl_configure(unsigned msaa) { g.requested_msaa = msaa; }
 
+void kr_gl_surface_filter(unsigned limit) { g.surface_filter = (float)limit; }
+
 static void register_state(void);
 
 int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
@@ -720,6 +729,17 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     gl.BindVertexArray(g.vao);
     gl.GenBuffers(1, &g.vbo);
     gl.BindBuffer(GL_ARRAY_BUFFER, g.vbo);
+    /* A context and a linked shader do not ensure that even one triangle fits. On a
+     * busy driver the first upload can fail, and drawing with no storage can then
+     * crash in the driver. Check once, before the waiting room or the first scene. */
+    static const vertex triangle[3] = {0};
+    gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sizeof triangle, triangle, GL_STREAM_DRAW);
+    GLenum error = gl.GetError();
+    if (error != GL_NO_ERROR) {
+        fprintf(stderr, "katana-recomp: cannot prepare the first vertex buffer (GL error 0x%x)%s\n",
+                (unsigned)error, error == GL_OUT_OF_MEMORY ? ", out of graphics memory" : "");
+        return 0;
+    }
     gl.EnableVertexAttribArray(0);
     gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(vertex), (const void *)offsetof(vertex, x));
     gl.EnableVertexAttribArray(1);
@@ -765,18 +785,20 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
     g.anisotropy = anisotropy > 1.0f ? anisotropy : 1.0f;
     static const GLint wraps[3] = {GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE};
     static const GLint shrink[2][2] = {{GL_NEAREST, GL_LINEAR}, {GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_LINEAR}};
-    for (unsigned m = 0; m < 2; m++)
+    if (g.surface_filter > g.anisotropy) g.surface_filter = g.anisotropy;
+    for (unsigned m = 0; m < (g.surface_filter ? 3u : 2u); m++)
         for (unsigned f = 0; f < 2; f++)
             for (unsigned s = 0; s < 3; s++)
                 for (unsigned t = 0; t < 3; t++) {
                     GLuint id;
                     gl.GenSamplers(1, &id);
-                    gl.SamplerParameteri(id, GL_TEXTURE_MIN_FILTER, shrink[m][f]);
+                    gl.SamplerParameteri(id, GL_TEXTURE_MIN_FILTER, shrink[m != 0][f]);
                     gl.SamplerParameteri(id, GL_TEXTURE_MAG_FILTER, f ? GL_LINEAR : GL_NEAREST);
                     gl.SamplerParameteri(id, GL_TEXTURE_WRAP_S, wraps[s]);
                     gl.SamplerParameteri(id, GL_TEXTURE_WRAP_T, wraps[t]);
-                    if (m && f && g.anisotropy > 1.0f)
-                        gl.SamplerParameterf(id, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, g.anisotropy);
+                    float limit = m == 2 ? g.surface_filter : g.anisotropy;
+                    if (m && f && limit > 1.0f)
+                        gl.SamplerParameterf(id, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, limit);
                     g.samplers[m][f][s][t] = id;
                 }
 
@@ -796,6 +818,9 @@ int kr_gl_init(void *(*load)(const char *name), unsigned scale) {
             (const char *)gl.GetString(GL_RENDERER), g.width, g.height, shape,
             g.samples == 8 ? " MSAA 8x" : g.samples == 4 ? " MSAA 4x" : g.samples == 2 ? " MSAA 2x" : "",
             "anisotropic filtering of pack images", (double)g.anisotropy);
+    if (g.surface_filter)
+        fprintf(stderr, "katana-recomp: surface filter: trilinear, %gx anisotropy on original mipmapped surfaces\n",
+                (double)g.surface_filter);
     return 1;
 }
 
@@ -885,6 +910,7 @@ static void upload(texture *t, const uint32_t *image, unsigned w, unsigned h, in
         gl.GenerateMipmap(GL_TEXTURE_2D);
         g.stats.texture_replacements++;
     }
+    t->mipmaps = 0;
     t->replaced = replaced;
 }
 
@@ -1434,7 +1460,22 @@ static void draw(const batch *b, const batch *film, unsigned fb_x0, unsigned fb_
             unsigned s = (b->tsp & (1u << 16)) ? 2u : (b->tsp & (1u << 18)) ? 1u : 0u;
             unsigned v = (b->tsp & (1u << 15)) ? 2u : (b->tsp & (1u << 17)) ? 1u : 0u;
             id = t->resident ? t->resident : t->id;
-            sampler = g.samplers[t->resident || t->replaced][linear][s][v];
+            unsigned bank = t->resident || t->replaced;
+            /* Only the opaque list, with a game-requested mip chain and smooth sampling.
+             * Generate new levels once per upload from the same decoded base image.
+             * Other draws using this texture still use its ordinary base-level sampler. */
+            if (g.surface_filter && !bank && b->list == 0 && mip && linear && format != 3) {
+                if (!t->mipmaps) {
+                    gl.ActiveTexture(GL_TEXTURE0);
+                    gl.BindTexture(GL_TEXTURE_2D, id);
+                    gl.GenerateMipmap(GL_TEXTURE_2D);
+                    t->mipmaps = 1;
+                    g.stats.surface_images++;
+                }
+                g.stats.surface_batches++;
+                bank = 2;
+            }
+            sampler = g.samplers[bank][linear][s][v];
             u_scale = t->u_scale;
         }
         flags |= 1;
@@ -2060,6 +2101,15 @@ int kr_gl_hd_picture(void) {
     gl.Uniform1i(gl.GetUniformLocation(program, "picture"), 0);
     gl.UseProgram(g.program);
     return 1;
+}
+
+void kr_gl_picture_quality(int linear_light, unsigned sharpness) {
+    if (!g.present_program) return;
+    gl.UseProgram(g.present_program);
+    gl.Uniform1i(gl.GetUniformLocation(g.present_program, "linearLight"), linear_light != 0);
+    gl.Uniform1f(gl.GetUniformLocation(g.present_program, "sharpness"),
+                 (float)(sharpness > 100 ? 100 : sharpness) / 100.0f);
+    gl.UseProgram(g.program);
 }
 
 void kr_gl_present(int window_width, int window_height) {

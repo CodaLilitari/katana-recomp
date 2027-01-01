@@ -258,6 +258,27 @@ static void glow(double x, double y, double w, double h, float q, uint32_t tint)
     block((uint32_t[8]){xy(y+h), z, xy(x-w), xy(y+h), 0, 0, one << 16, (one << 16) | one});
 }
 
+#ifdef AFTERGLOW_AGAIN
+/* Three small, opaque copies of a 64x64 striped image, each with different
+ * sampling. Only the first requests both a mip chain and smooth filtering.
+ * The repeated pattern covers the base level with or without a mip prefix. */
+static void surface_samples(void) {
+    for (unsigned i = 0; i < 3072; ++i)
+        kr_write32(ctx, 0xA4120000u + 4*i, i & 4u ? 0xFFFFFFFFu : 0); /* twiddled RGB565 */
+    uint32_t z = kr_f_bits(32.0f), one = 0x3f80;
+    for (unsigned i = 0; i < 3; ++i) {
+        double x = 40 + 32*i;
+        uint32_t tsp = OPAQUE | (3u << 15) | (3u << 6) | (3u << 3) | 3u;
+        uint32_t tcw = 0x08024000u;
+        if (i != 1) tcw |= 1u << 31;
+        if (i != 2) tsp |= 1u << 13;
+        block((uint32_t[8]){0xA0800008u, DEPTH, tsp, tcw, 0xFFFFFFFFu});
+        block((uint32_t[8]){END, xy(x), xy(40), z, xy(x+13), xy(40), z, xy(x+13)});
+        block((uint32_t[8]){xy(53), z, xy(x), xy(53), 0, 0, one << 16, (one << 16) | one});
+    }
+}
+#endif
+
 static void light(void) {
     make_lens();
     glow(159, 175, 53, 50, 7, 0x9aff651f);
@@ -423,6 +444,9 @@ static void start(kr_ctx *c) {
     planet(287, 89, 19, 24);
     lake();
     tower();
+#ifdef AFTERGLOW_AGAIN
+    if (getenv("AFTERGLOW_SURFACES")) surface_samples();
+#endif
     block((uint32_t[8]){0});
     light();
     rings();

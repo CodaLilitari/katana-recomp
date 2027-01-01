@@ -1,8 +1,16 @@
-# Handoff, December 2026
+# Handoff, January 2027
 
 For projects that have finished the game and library replacements, see [the standalone target](standalone.md). The translated and mixed targets remain available for comparisons. Keep both kinds of project working.
 
 For the next contributor. Read [AGENTS.md](../AGENTS.md) first; its rules apply. The design is in [architecture.md](architecture.md). Kimi worked on startup on 10 December. Coda reviewed and retested the changes on 12 December. Red rebuilt and rechecked everything on 14 December and added the play front end.
+
+## OpenDemolition v0.8.0 integration
+
+[The waiting page](online.md#waiting) keeps an address hidden after a failed copy, shows a separately assigned port when the router gives only that and renews short grants on their own schedule. [The layout tests](../tests/test_waiting.c) exercise the page and the renewal interval. [The simulator](../tests/test_router.py) cancels outstanding delayed replies before closing its sockets.
+
+When Windows refused even a 96-byte streaming buffer in a second OpenGL process, the next draw in the waiting room crashed in the NVIDIA driver. A standalone SDL context reproduced the allocation failure. The renderer now checks an initial triangle upload before entering the game or the waiting room. A failed upload must log the GL error and exit with failure before any draw. Check with one process first, then repeat with a second context and confirm the actual allocation result. Ordinary multi-window tests still need enough driver resources for both players.
+
+[Optional surface and presentation filters](play.md) are off by default. Keep the original mipmapped surfaces, replacement pack and movie samplers separate. Run [the live checks](../tools/test_play.py) for the filtered stripe patterns, the final window versus game frame and the split picture. On Windows the split 4× MSAA comparison allows bounded rounding, with [negative tests](../tests/test_msaa_parts.py).
 
 ## Why this repository exists
 

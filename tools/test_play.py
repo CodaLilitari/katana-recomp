@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the live renderer without a disc: draw the Afterglow test scene on the GPU and
-compare it with the CPU preview's image (docs/images/afterglow.png). Then check texture
+compare it with the CPU preview's image (docs/images/afterglow.png). Check final picture
+filters against matching unfiltered frames and state fingerprints. Then check texture
 packs: write the scene's texture out, and draw the scene with a pack made from it
 (docs/play.md#texture-packs). Then check live input: stage key presses, mouse movement
 and a gamepad on SDL's event queue and compare the controller the game would be given,
@@ -471,6 +472,92 @@ def read_back_as_it_should_be():
         v = (rgb[i] >> 3) << 10 | (rgb[i + 1] >> 3) << 5 | rgb[i + 2] >> 3
         expected += bytes((v & 255, v >> 8))
     return bytes(expected)
+
+
+def check_surfaces(run, exe, boot, tmp, env):
+    """The minified stripes should average out only on the eligible, smoothly sampled mip chain."""
+    frames = []
+    for level in ("0", "16"):
+        shot = tmp / f"surfaces-{level}.ppm"
+        result = subprocess.run([*run, exe, boot, "--scale", "1", "--mute", "--unthrottled",
+                                 "--surface-filter", level, "--shot", f"1={shot}"],
+                                cwd=tmp, env={**env, "AFTERGLOW_SURFACES": "1"},
+                                capture_output=True, text=True, timeout=60)
+        log = result.stdout + result.stderr
+        if result.returncode or not shot.is_file():
+            return f"surface test at {level}: status {result.returncode}\n{log}"
+        if level != "0" and not re.search(r"surface filter: [1-9]\d* original images, [1-9]\d* batches", log):
+            return f"did not filter the mipmapped sample\n{log}"
+        width, height, data = read_ppm(shot)
+        if (width, height) != (800, 448):
+            return f"unexpected surface test dimensions {width}x{height}"
+        frames.append(bytearray(data))
+    # Exclude the edges of the 13x13 sample when measuring the stripe contrast.
+    ranges = []
+    for image in frames:
+        p = (46 * width + 42) * 3
+        row = image[p:p+9*3:3]
+        ranges.append(max(row) - min(row))
+        if len(ranges) == 2 and not 110 <= sum(row) / len(row) <= 145:
+            return f"filtered black and white stripes did not average to grey: {list(row)}"
+        for y in range(40, 53):
+            p = (y * width + 40) * 3
+            image[p:p+13*3] = bytes(13*3)
+    if ranges[0] < 100 or ranges[1] >= ranges[0] // 2:
+        return f"surface filter did not reduce stripe contrast enough: {ranges}"
+    if frames[0] != frames[1]:
+        return "surface filter affected the non-mipmapped, point-sampled or translucent draws"
+
+
+def check_presentation(run, exe, boot, tmp, env):
+    """The presentation pass must change only the displayed pixels, never readback or game state."""
+    for flag, invalid in (("--sharpen", ("-1", "101", "20px", "1.0")),
+                          ("--surface-filter", ("1", "3", "17", "16x"))):
+        for value in invalid:
+            result = subprocess.run([*run, exe, boot, flag, value, "--frames", "1"],
+                                    cwd=tmp, env=env, capture_output=True, text=True, timeout=30)
+            if result.returncode != 2:
+                return f"invalid {flag} value {value!r} accepted (status {result.returncode})"
+
+    # A 4x source exceeds even the largest initial window (2x), so downsampling is exercised.
+    original = None
+    presented = {}
+    for name, options in (("standard", ()), ("hd", ("--hd-picture",)), ("light", ("--linear-light",)),
+                          ("both", ("--linear-light", "--sharpen", "60")),
+                          ("neutral", ("--hd-picture", "--linear-light", "--sharpen", "100",
+                                       "--no-linear-light", "--sharpen", "0")),
+                          ("surface", ("--surface-filter", "16")),
+                          ("reset", ("--linear-light", "--sharpen", "20", "--no-hd-picture",
+                                     "--surface-filter", "16", "--surface-filter", "0"))):
+        internal, window, states = (tmp / f"presentation-{name}.{suffix}" for suffix in ("ppm", "window.ppm", "txt"))
+        result = subprocess.run([*run, exe, boot, "--scale", "4", "--mute", "--unthrottled", "--frames", "5",
+                                 "--shot", f"1={internal}", "--present-shot", f"4={window}", *options],
+                                cwd=tmp, env={**env, "KR_STATE_HASHES": str(states)},
+                                capture_output=True, text=True, timeout=60)
+        log = result.stdout + result.stderr
+        if result.returncode or not all(f.is_file() and f.stat().st_size for f in (internal, window, states)):
+            return f"presentation {name}: status {result.returncode}\n{log}"
+        if ("HD picture enabled" in log) != (name not in ("standard", "reset", "surface")):
+            return f"wrong presentation mode for {name}\n{log}"
+        # This test scene has no eligible surfaces. Enabling filtering must leave it alone.
+        if name == "surface" and "surface filter: 0 original images, 0 batches" not in log:
+            return f"unexpected original surface filtering in the test scene\n{log}"
+        if name == "reset" and "surface filter:" in log:
+            return "disabling surface filtering had no effect"
+        game = internal.read_bytes(), states.read_bytes()
+        if original is None:
+            original = game
+        elif original != game:
+            return f"presentation {name} changed the game's image or frame fingerprints"
+        presented[name] = read_ppm(window)
+        internal.unlink()
+        window.unlink()
+
+    if not (presented["standard"] == presented["reset"] == presented["surface"] and
+            presented["hd"] == presented["neutral"]):
+        return "disabling the new filters did not restore the original output"
+    if presented["hd"] == presented["light"] or presented["light"] == presented["both"]:
+        return "linear-light downsampling or sharpening had no effect on the window"
 
 
 def check_read_back(run, exe, boot, tmp, env):
@@ -1371,6 +1458,8 @@ def main(argv=None):
                        or check_focus(wrapper, exe, boot, tmp, env))
         wrong_vibration = check_vibration(wrapper, exe, boot, tmp, env)
         wrong_states = check_states(wrapper, exe, boot, tmp, env)
+        wrong_surfaces = check_surfaces(wrapper, exe, boot, tmp, env)
+        wrong_presentation = check_presentation(wrapper, exe, boot, tmp, env)
         wrong_read_back = check_read_back(wrapper, exe, boot, tmp, env)
         wrong_parts = check_parts(wrapper, exe, boot, tmp, env, frame)
         wrong_shapes = check_shapes(wrapper, bars, boot, disc, tmp, env)
@@ -1380,6 +1469,7 @@ def main(argv=None):
         wrong_waiting = None if wrong_online else check_waiting(wrapper, exe, boot, tmp, env, frame)
     print(f"{share:.4%} of pixels within {TOLERANCE}/255 of the CPU preview (largest difference {worst})")
     if share < REQUIRED:
+        print(result.stdout + result.stderr, file=sys.stderr)
         print(f"expected at least {REQUIRED:.1%}", file=sys.stderr)
         return 1
     print("Live renderer test passed")
@@ -1399,6 +1489,14 @@ def main(argv=None):
         print(wrong_states, file=sys.stderr)
         return 1
     print("Save state test passed")
+    if wrong_surfaces:
+        print(wrong_surfaces, file=sys.stderr)
+        return 1
+    print("Surface filtering test passed")
+    if wrong_presentation:
+        print(wrong_presentation, file=sys.stderr)
+        return 1
+    print("Final picture test passed")
     if wrong_read_back:
         print(wrong_read_back, file=sys.stderr)
         return 1

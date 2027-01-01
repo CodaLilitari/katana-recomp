@@ -123,7 +123,8 @@ static int unthrottled, fullscreen, vsync = 1, mute;
 static unsigned ramp_frames;
 static int hd_audio;
 static int preload_chd;
-static int hd_picture, save_present;
+static int hd_picture, save_present, linear_light;
+static unsigned sharpness, surface_filter;
 static unsigned cinema_lines;
 static const char *ramp_ms, *cd_path;
 static SDL_AudioStream *audio;
@@ -229,7 +230,7 @@ static void tell(const char *format, ...) {
  * value is a path, which options.txt gives relative to the program's folder. */
 static int takes_value(const char *a) {
     static const char *const all[] = {"--bindings", "--disc", "--memory", "--textures", "--dump-textures",
-        "--cdda", "--ramp", "--scale", "--msaa", "--aspect", "--frames", "--load-address", "--states", "--host", "--join",
+        "--cdda", "--ramp", "--scale", "--msaa", "--surface-filter", "--sharpen", "--aspect", "--frames", "--load-address", "--states", "--host", "--join",
         "--relay", "--room", "--last-online", "--online-players", "--input-delay", "--rollback", "--rollback-check", "--load-state",
         "--save-state", "--probe", "--shot", "--present-shot"};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
@@ -885,6 +886,9 @@ static void finish(int status) {
     if (s->other_pictures || s->missed_pictures)
         fprintf(stderr, "katana-recomp: %llu pictures drawn for this window alone, %llu left as the game has them\n",
                 (unsigned long long)s->other_pictures, (unsigned long long)s->missed_pictures);
+    if (surface_filter)
+        fprintf(stderr, "katana-recomp: surface filter: %llu original images, %llu batches\n",
+                (unsigned long long)s->surface_images, (unsigned long long)s->surface_batches);
     if (cinema_lines)
         fprintf(stderr, "katana-recomp: HD cinematics: %llu movie draws, %llu reconstructions at %u lines\n",
                 (unsigned long long)s->cinema_draws, (unsigned long long)s->cinema_frames, cinema_lines);
@@ -1522,7 +1526,8 @@ static uint64_t first_wrong(void) {
 }
 
 static void execute_relaunch(const kr_online_launch_req *req) {
-    char *argv_new[48];
+    char *argv_new[60];
+    char sharp_buf[8], filter_buf[8];
     int n = 0;
     char port_buf[16], room_buf[16], players_buf[16], delay_buf[16], rb_buf[16], scale_buf[16], msaa_buf[16], last_buf[400];
     argv_new[n++] = saved_exe;
@@ -1538,6 +1543,11 @@ static void execute_relaunch(const kr_online_launch_req *req) {
     /* A relaunch reads options.txt again. Preserve explicit overrides either way. */
     argv_new[n++] = hd_audio ? "--hd-audio" : "--no-hd-audio";
     argv_new[n++] = hd_picture ? "--hd-picture" : "--no-hd-picture";
+    argv_new[n++] = linear_light ? "--linear-light" : "--no-linear-light";
+    snprintf(sharp_buf, sizeof sharp_buf, "%u", sharpness);
+    argv_new[n++] = "--sharpen"; argv_new[n++] = sharp_buf;
+    snprintf(filter_buf, sizeof filter_buf, "%u", surface_filter);
+    argv_new[n++] = "--surface-filter"; argv_new[n++] = filter_buf;
     argv_new[n++] = cinema_lines == 2160 ? "--4k-cinematics" :
                     cinema_lines == 1080 ? "--hd-cinematics" : "--no-hd-cinematics";
     argv_new[n++] = preload_chd ? "--preload-chd" : "--no-preload-chd";
@@ -2515,6 +2525,7 @@ static int usage(const char *program) {
             "       [--dump-textures FOLDER] [--preload-chd]\n"
             "       [--scale N] [--msaa 0|2|4|8] [--hd-picture] [--aspect W:H|window | --wide] [--fullscreen] [--no-vsync]\n"
             "       [--mute] [--unthrottled]\n"
+            "       [--linear-light | --no-linear-light] [--sharpen 0..100] [--surface-filter 0|2|4|8|16]\n"
             "       [--hd-cinematics | --4k-cinematics | --no-hd-cinematics]\n"
             "       [--agent-stdio]  (isolated offline driver, explicit disc required)\n"
             "       [--frames N] [--shot REQUEST=FILE.ppm] [--present-shot FRAME=FILE.ppm] [--probe X,Y] [--load-address ADDR]\n"
@@ -2541,7 +2552,10 @@ static int usage(const char *program) {
             "--memory keeps the memory units in FOLDER, so the game can save: A1.bin is the one\n"
             "in port A, made if missing; A2.bin to D2.bin are used if they are there.\n"
             "--textures draws a texture pack's PNG images in place of the game's textures;\n"
-            "--hd-picture filters the completed picture as it fits the window;\n"
+            "--hd-picture filters the completed picture as it fits the window.\n"
+            "--linear-light averages light when shrinking. --sharpen adds detail (0 disables it).\n"
+            "Either effect enables HD presentation. --no-hd-picture resets both.\n"
+            "--surface-filter sets anisotropy on opaque mipmapped originals (0 disables it).\n"
             "--aspect 16:9 shows more at the left and the right than a console would, for that shape or any\n"
             "other up to 4:1, and --aspect window for the window's own; --wide is --aspect 16:9;\n"
             "--hd-cinematics or --4k-cinematics filters movie surfaces at 1080 or 2160 lines before drawing;\n"
@@ -3018,7 +3032,20 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--preload-textures")) preload_textures = 1;
         else if (!strcmp(a, "--no-preload-textures")) preload_textures = 0;
         else if (!strcmp(a, "--hd-picture")) hd_picture = 1;
-        else if (!strcmp(a, "--no-hd-picture")) hd_picture = 0;
+        else if (!strcmp(a, "--no-hd-picture")) { hd_picture = linear_light = 0; sharpness = 0; }
+        else if (!strcmp(a, "--linear-light")) linear_light = 1;
+        else if (!strcmp(a, "--no-linear-light")) linear_light = 0;
+        else if ((!strcmp(a, "--sharpen") || !strcmp(a, "--surface-filter")) && value) {
+            char *end;
+            unsigned long amount = strtoul(value, &end, 10);
+            if (*value < '0' || *value > '9' || *end || amount > 100) return usage(argv[0]);
+            if (!strcmp(a, "--sharpen")) sharpness = (unsigned)amount;
+            else {
+                if (amount && amount != 2 && amount != 4 && amount != 8 && amount != 16) return usage(argv[0]);
+                surface_filter = (unsigned)amount;
+            }
+            i++;
+        }
         else if (!strcmp(a, "--hd-cinematics")) cinema_lines = 1080;
         else if (!strcmp(a, "--4k-cinematics")) cinema_lines = 2160;
         else if (!strcmp(a, "--no-hd-cinematics")) cinema_lines = 0;
@@ -3254,14 +3281,28 @@ int main(int argc, char **argv) {
     follow_display(0);
     kr_gl_configure(msaa);
     follow_window();
-    if (!kr_gl_init(load_gl, scale) || (texture_pack && !open_pack())) {
+    kr_gl_surface_filter(surface_filter);
+    if (!kr_gl_init(load_gl, scale)) {
+        show_box("Could not start the OpenGL renderer. See last-run.log for details.\n"
+                 "If graphics memory ran out, close other graphics applications or lower the render scale.");
         close_window();
         return 1;
     }
-    if (hd_picture) {
+    if (texture_pack && !open_pack()) {
+        close_window();
+        return 1;
+    }
+    if (hd_picture || linear_light || sharpness) {
         hd_picture = kr_gl_hd_picture();
-        fprintf(stderr, "katana-recomp: %s\n", hd_picture ? "HD picture enabled" :
-                "HD picture unavailable, using linear scaling");
+        if (hd_picture) {
+            kr_gl_picture_quality(linear_light, sharpness);
+            fprintf(stderr, "katana-recomp: HD picture enabled (linear light %s, sharpening %u)\n",
+                    linear_light ? "on" : "off", sharpness);
+        } else {
+            linear_light = 0;
+            sharpness = 0;
+            fprintf(stderr, "katana-recomp: HD picture unavailable, using linear scaling\n");
+        }
     }
     if (cinema_lines) {
         if (kr_gl_hd_cinematics(cinema_lines)) {

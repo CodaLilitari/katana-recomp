@@ -19,6 +19,8 @@ static const char present_fragment[] =
     "in vec2 uv;\n"
     "out vec4 colour;\n"
     "uniform sampler2D picture;\n"
+    "uniform bool linearLight;\n"
+    "uniform float sharpness;\n"
     "uniform vec2 footprint;\n"         /* source pixels per window pixel */
     "vec3 at(ivec2 p) {\n"
     "    return texelFetch(picture, clamp(p, ivec2(0), textureSize(picture, 0)-1), 0).rgb;\n"
@@ -63,11 +65,49 @@ static const char present_fragment[] =
     "    float confidence = smoothstep(.055, .24, across - 1.6 * along);\n"
     "    return mix(c, .5 * (a+d), .22 * confidence);\n"
     "}\n"
+    /* Optional reduction in linear light. Treat the completed 8-bit image as
+     * sRGB. Integrate actual texel coverage, including the two partial borders
+     * on a non-integral fit. Bound the cost for a very small/minimised window. */
+    "vec3 decodeSRGB(vec3 rgb) {\n"
+    "    return mix(pow((rgb+.055)/1.055, vec3(2.4)), rgb/12.92, lessThanEqual(rgb, vec3(.04045)));\n"
+    "}\n"
+    "vec3 reduceLinear(vec2 size) {\n"
+    "    vec2 lo = uv*size - .5*footprint, hi = lo + footprint;\n"
+    "    vec3 sum = vec3(0);\n"
+    "    if (max(footprint.x, footprint.y) <= 8.) {\n"
+    "        ivec2 first = ivec2(floor(lo)), end = ivec2(ceil(hi));\n"
+    "        for (int j = first.y; j < end.y; ++j) for (int i = first.x; i < end.x; ++i) {\n"
+    "            vec2 p = vec2(i,j);\n"
+    "            vec2 w = min(hi, p+1.) - max(lo, p);\n"
+    "            sum += w.x*w.y * decodeSRGB(at(ivec2(i,j)));\n"
+    "        }\n"
+    "        sum /= footprint.x * footprint.y;\n"
+    "    } else {\n"
+    "        for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i)\n"
+    "            sum += decodeSRGB(at(ivec2(floor(lo + (vec2(i,j)+.5)*footprint/8.)))) / 64.;\n"
+    "    }\n"
+    "    return mix(1.055 * pow(max(sum, vec3(0)), vec3(1./2.4)) - .055,\n"
+    "               12.92 * sum, lessThanEqual(sum, vec3(.0031308)));\n"
+    "}\n"
+    /* One display-pixel radius when reducing, one source pixel when enlarging.
+     * Roll off at hard edges. Clamp each channel to the local range so a
+     * subtitle, a thin wire or a flat sky cannot acquire a bright/dark halo. */
+    "vec3 sharpen(vec3 c, vec2 stepUV) {\n"
+    "    vec2 x = vec2(stepUV.x, 0.), y = vec2(0., stepUV.y);\n"
+    "    vec3 a = texture(picture, uv-x).rgb, b = texture(picture, uv+x).rgb;\n"
+    "    vec3 d = texture(picture, uv-y).rgb, e = texture(picture, uv+y).rgb;\n"
+    "    vec3 lo = min(c, min(min(a,b), min(d,e)));\n"
+    "    vec3 hi = max(c, max(max(a,b), max(d,e)));\n"
+    "    float gain = sharpness * (1. - smoothstep(.25, .85, contrast(hi-lo)));\n"
+    "    return clamp(c + gain * (c - .25*(a+b+d+e)), lo, hi);\n"
+    "}\n"
     "void main() {\n"
     "    vec2 size = vec2(textureSize(picture, 0));\n"
     "    float f = max(footprint.x, footprint.y);\n"
     "    vec3 c;\n"
-    "    if (f > 3.) {\n"
+    "    if (linearLight && f > 1.001) {\n"
+    "        c = reduceLinear(size);\n"
+    "    } else if (f > 3.) {\n"
     /* A bounded grid for unusually small windows. */
     "        c = vec3(0);\n"
     "        for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++)\n"
@@ -76,6 +116,7 @@ static const char present_fragment[] =
     "        c = all(lessThan(abs(footprint-1.), vec2(.00001))) ? texture(picture, uv).rgb : scaleImage(uv*size-.5);\n"
     "        if (f <= 1.001) c = corner(c, 1./size);\n"
     "    }\n"
+    "    if (sharpness > 0.) c = sharpen(c, max(footprint, vec2(1.))/size);\n"
     "    colour = vec4(c, 1.);\n"
     "}\n";
 #endif
