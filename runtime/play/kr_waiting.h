@@ -49,6 +49,7 @@ typedef struct {
     kr_waiting_act chosen;          /* NOTHING: the first button, unless that is the one that leaves */
     int shows;                      /* the address */
     uint64_t copied;                /* until when it says so, in `ms` */
+    uint64_t copy_failed;           /* until when to offer another try, without revealing the address */
 } kr_waiting;
 
 void kr_waiting_draw(const kr_waiting *w);
@@ -57,6 +58,8 @@ void kr_waiting_draw(const kr_waiting *w);
 kr_waiting_act kr_waiting_key(kr_waiting *w, unsigned key);
 kr_waiting_act kr_waiting_mouse(kr_waiting *w, float x, float y, int clicked);
 kr_waiting_act kr_waiting_copy(kr_waiting *w);              /* by a key of its own. Nothing if there is nothing to copy. */
+
+void kr_waiting_copy_failed(kr_waiting *w);
 
 /* What a friend has to be told, as ADDRESS:PORT. "" if it is not known. */
 void kr_waiting_address(const kr_waiting *w, char out[32]);

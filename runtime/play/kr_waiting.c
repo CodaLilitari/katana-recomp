@@ -126,12 +126,17 @@ static void write_way_in(page *p, const kr_waiting *w) {
         if (w->said == KR_ROUTER_BEHIND || !is_known(w)) return;
     } else if (!is_known(w)) {
         write_lines(p, LIGHT, "It does not say its address. Search the web for \"what is my IP\" and send them that.");
+        if (w->outside_port) {
+            snprintf(text, sizeof text, "Send them PORT %u with it.", w->outside_port);
+            write_lines(p, LIGHT, text);
+        }
         return;
     } else {
         p->y += 10;
         write_address(p, w->shows ? w->outside : NULL, w->outside_port);
     }
-    add_button(p, KR_WAITING_COPY, w->ms < w->copied ? "Copied. Send it to them" : "Copy the address");
+    add_button(p, KR_WAITING_COPY, w->ms < w->copy_failed ? "Copy failed. Retry" :
+               w->ms < w->copied ? "Copied. Send it to them" : "Copy the address");
     if (open) add_button(p, KR_WAITING_SHOW, w->shows ? "Hide it" : "Show it");
 }
 
@@ -251,7 +256,10 @@ static kr_waiting_act press(kr_waiting *w, kr_waiting_act act) {
         w->shows = !w->shows;
         return KR_WAITING_NOTHING;
     }
-    if (act == KR_WAITING_COPY) w->copied = w->ms + 4000u;
+    if (act == KR_WAITING_COPY) {
+        w->copy_failed = 0;
+        w->copied = w->ms + 4000u;
+    }
     return act;
 }
 
@@ -285,6 +293,11 @@ kr_waiting_act kr_waiting_copy(kr_waiting *w) {
     for (unsigned i = 0; i < p.button_count; i++)
         if (p.buttons[i].act == KR_WAITING_COPY) return press(w, KR_WAITING_COPY);
     return KR_WAITING_NOTHING;
+}
+
+void kr_waiting_copy_failed(kr_waiting *w) {
+    w->copied = 0;
+    w->copy_failed = w->ms + 4000u;
 }
 
 void kr_waiting_address(const kr_waiting *w, char out[32]) {

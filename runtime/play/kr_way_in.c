@@ -11,8 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { SOONEST = 30, LATEST = 86400,        /* s: a port is asked for again after half its time, but not more often or later than this */
-       ONCE_MORE = 60000 };                 /* ms, after a router that had opened it has not answered, or has lost it */
+enum { ONCE_MORE = 60000 };   /* ms after a router that had opened the port no longer answers or has lost it */
 
 static struct {
     SDL_Thread *thread;
@@ -57,8 +56,7 @@ static int SDLCALL keep_open(void *unused) {
         if (said != before) tell_log(said, &r);
         before = said;
         once |= leads_in(said);
-        Sint32 ms = !leads_in(said) ? once ? ONCE_MORE : -1 : !r.lasts ? -1 :
-            (Sint32)(r.lasts < SOONEST ? SOONEST : r.lasts > LATEST ? LATEST : r.lasts) * 500;
+        Sint32 ms = leads_in(said) ? kr_way_in_renew_ms(r.lasts) : once ? ONCE_MORE : -1;
         SDL_LockMutex(way.lock);
         way.said = said;
         way.how = r;

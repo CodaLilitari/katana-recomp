@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0 (with the project's AI Attribution Addendum)
  */
 #include "../runtime/play/kr_waiting.h"
+#include "../runtime/play/kr_way_in.h"
 #include "kr/kr_overlay.h"
 
 #include <ctype.h>
@@ -201,6 +202,12 @@ static void presses(void) {
     CHECK(!strcmp(text, "203.0.113.7:7845"));
     draw(&w);
     CHECK(says("Copied"));
+    kr_waiting_copy_failed(&w);
+    draw(&w);
+    CHECK(!w.shows && !says("203.0.113.7") && !says("Copied") && says("Copy failed"));
+    CHECK(kr_waiting_copy(&w) == KR_WAITING_COPY);
+    draw(&w);
+    CHECK(says("Copied") && !says("Copy failed"));
     w.ms += 5000;
     draw(&w);
     CHECK(!says("Copied") && says("Copy the address"));
@@ -210,6 +217,14 @@ static void presses(void) {
     kr_waiting_address(&w, text);
     CHECK(!strcmp(text, "203.0.113.7:7846"));
     CHECK(kr_waiting_copy(&w) == KR_WAITING_COPY && w.copied > w.ms);
+
+    /* The router may grant a different port but leave the public address for the player to find. */
+    kr_waiting port_only = w;
+    port_only.outside[0] = 0;
+    draw(&port_only);
+    CHECK(says("PORT 7846") && says("PORT 7845") && !says("Copy the address"));
+    CHECK(kr_waiting_copy(&port_only) == KR_WAITING_NOTHING);
+    fits(&port_only);
 
     /* All the way round, both ways: copy, show, leave */
     w.chosen = KR_WAITING_NOTHING;
@@ -276,6 +291,11 @@ static void counts(void) {
 }
 
 int main(void) {
+    CHECK(kr_way_in_renew_ms(0) == -1);
+    CHECK(kr_way_in_renew_ms(1) == 500);
+    CHECK(kr_way_in_renew_ms(4) == 2000);
+    CHECK(kr_way_in_renew_ms(3600) == 1800000);
+    CHECK(kr_way_in_renew_ms(UINT32_MAX) == 43200000);
     everything_fits();
     hidden();
     presses();

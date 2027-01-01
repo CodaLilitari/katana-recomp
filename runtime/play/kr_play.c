@@ -2841,8 +2841,7 @@ static int wait_for_players(const meeting *m) {
             kr_waiting_address(&w, address);
             if (!SDL_SetClipboardText(address)) {
                 fprintf(stderr, "katana-recomp: the address cannot be copied: %s\n", SDL_GetError());
-                w.copied = 0;
-                w.shows = 1;
+                kr_waiting_copy_failed(&w);
             }
         }
         before.ms = w.ms;
