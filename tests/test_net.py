@@ -16,7 +16,9 @@ class NetTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             for name, more in (("plain", []), ("frame-clock", ["-DKR_FRAME_CLOCK"])):
                 program = str(Path(folder) / f"{name}.exe")
-                subprocess.run([CC, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", *more, str(ROOT / "tools/test_net.c"), str(ROOT / "runtime/play/kr_net.c"),
+                subprocess.run([CC, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+                                *(["-D_CRT_SECURE_NO_WARNINGS"] if os.name == "nt" else []),
+                                *more, str(ROOT / "tools/test_net.c"), str(ROOT / "runtime/play/kr_net.c"),
                                 *(["-lws2_32"] if os.name == "nt" else []), "-o", program], check=True, timeout=180)
                 for turn in range(2):                       # A busy machine may come too late once.
                     result = subprocess.run([program], capture_output=True, text=True, timeout=60)

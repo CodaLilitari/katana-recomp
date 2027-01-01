@@ -63,7 +63,7 @@ enum { UDP = 17, SMALL_PORT = 5351, SEARCH_PORT = 1900 };
 /* Where to ask. For tests KR_ROUTER_AT=ADDRESS:PORT:PORT names a router, its port for PCP and NAT-PMP and the one that is searched. */
 typedef struct {
     uint32_t gateway;
-    unsigned small, search;
+    unsigned mapping_port, search;
     int is_test;
 } where;
 
@@ -281,7 +281,7 @@ static kr_router_result ask_shortly(kr_router *r, const where *w, uint32_t secon
     static const uint8_t what_address[2] = {0, 0};
     sock_t s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == NO_SOCKET) return KR_ROUTER_SILENT;
-    struct sockaddr_in own = socket_address(r->own, 0), to = socket_address(w->gateway, w->small);
+    struct sockaddr_in own = socket_address(r->own, 0), to = socket_address(w->gateway, w->mapping_port);
     kr_router_result result = KR_ROUTER_SILENT;
     if (bind(s, (struct sockaddr *)&own, sizeof own) || connect(s, (struct sockaddr *)&to, sizeof to)) {
         close_socket(s);
@@ -770,7 +770,7 @@ static where find_router(void) {
     if (test) {
         w.is_test = 1;
         w.gateway = read_address(test, &end);
-        if (w.gateway && sscanf(end, ":%u:%u", &w.small, &w.search) != 2) w.gateway = 0;
+        if (w.gateway && sscanf(end, ":%u:%u", &w.mapping_port, &w.search) != 2) w.gateway = 0;
     } else {
         w.gateway = default_gateway();
     }

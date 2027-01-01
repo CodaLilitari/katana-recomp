@@ -41,6 +41,7 @@ class Router:
             s.bind((address, 0))
             s.settimeout(0.05)
         self.web.listen(16)
+        self.delayed = []
         self.threads = [threading.Thread(target=what, daemon=True) for what in (self.hear_small, self.hear_search, self.hear_web)]
 
     def __enter__(self):
@@ -52,6 +53,9 @@ class Router:
         self.over = True
         for t in self.threads:
             t.join()
+        for reply in self.delayed:                      # late replies must finish before the socket is closed
+            reply.cancel()
+            reply.join()
         for s in (self.small, self.search, self.web):
             s.close()
 
@@ -141,7 +145,9 @@ class Router:
             head = self.upnp.get("search", "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: {st}\r\nLocation:  {place} \r\nSERVER: A/1\r\n\r\n")
             answer = head.format(st=wanted, place=place).encode() if isinstance(head, str) else head
             if self.upnp.get("slow"):                       # so that its other pages come first
-                threading.Timer(self.upnp["slow"], self.search.sendto, (answer, whom)).start()
+                reply = threading.Timer(self.upnp["slow"], self.search.sendto, (answer, whom))
+                self.delayed.append(reply)
+                reply.start()
             else:
                 self.search.sendto(answer, whom)
 
@@ -253,7 +259,9 @@ class RouterTest(unittest.TestCase):
     def setUpClass(cls):
         cls.folder = tempfile.TemporaryDirectory()
         cls.program = str(Path(cls.folder.name) / "router_run.exe")
-        subprocess.run([compiler(), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "runtime/play"), str(ROOT / "tests/router_run.c"),
+        subprocess.run([compiler(), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+                        *(["-D_CRT_SECURE_NO_WARNINGS"] if os.name == "nt" else []),
+                        "-I", str(ROOT / "runtime/play"), str(ROOT / "tests/router_run.c"),
                         str(ROOT / "runtime/play/kr_router.c"), *(["-lws2_32"] if os.name == "nt" else []), "-o", cls.program], check=True, timeout=180)
 
     @classmethod
